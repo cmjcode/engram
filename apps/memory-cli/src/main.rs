@@ -230,6 +230,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ProjectsCmd,
     },
+    /// Kurasi entitas: cari dan gabungkan entitas yang sebenarnya sama.
+    Entities {
+        #[command(subcommand)]
+        cmd: EntitiesCmd,
+    },
     /// Hitung ulang semua embedding (setelah ganti model).
     Reembed,
     /// Statistik subjek.
@@ -519,6 +524,30 @@ fn repo_human(cmd: &RepoCmd, v: &serde_json::Value) -> String {
             out.join("\n")
         }
     }
+}
+
+#[derive(Subcommand)]
+enum EntitiesCmd {
+    /// Cari entitas berdasarkan nama atau alias.
+    Find {
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Gabungkan entitas FROM ke INTO (fakta, alias, cerita, metadata proyek ikut pindah).
+    /// Tanpa `--apply` hanya menampilkan pratinjau.
+    Merge {
+        from: String,
+        into: String,
+        /// Nama kanonik baru untuk INTO; nama lama menjadi alias.
+        #[arg(long)]
+        canonical: Option<String>,
+        /// Izinkan jenis entitas berbeda.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1307,6 +1336,42 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Entities { cmd } => match cmd {
+            EntitiesCmd::Find { query, limit } => {
+                let list = rt.pipeline.find_entities(&subject, &query, None, limit).await?;
+                print(j, &list, || {
+                    list.iter()
+                        .map(|e| format!("{}\t{:?}\t{}\t{}", e.id, e.kind, e.name, e.aliases.join(", ")))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+            }
+            EntitiesCmd::Merge { from, into, canonical, force, apply } => {
+                let req = memory_extract::curate::MergeEntitiesIn { from, into, canonical_name: canonical, dry_run: !apply, force };
+                let r = rt.pipeline.merge_entities_manual(&subject, &req).await?;
+                print(j, &r, || {
+                    let n = |e: &Option<memory_core::model::Entity>| e.as_ref().map(|x| format!("{} ({})", x.name, x.id)).unwrap_or_default();
+                    let mut s = format!(
+                        "{} {} -> {}\n  fakta dipindah: {}\n  kekerabatan: {}\n  episode: {}\n  fakta kembar diserap: {}\n  metadata proyek digabung: {}",
+                        if r.dry_run { "[pratinjau]" } else { "[selesai]" },
+                        n(&r.from),
+                        n(&r.into),
+                        r.facts_moved,
+                        r.kin_moved,
+                        r.episodes_moved,
+                        r.facts_deduped,
+                        if r.project_meta_merged.is_empty() { "-".to_string() } else { r.project_meta_merged.join(", ") }
+                    );
+                    if let Some(e) = &r.into {
+                        s.push_str(&format!("\n  alias {}: {}", e.name, e.aliases.join(", ")));
+                    }
+                    if r.dry_run {
+                        s.push_str("\nJalankan ulang dengan --apply untuk menyimpan.");
+                    }
+                    s
+                });
+            }
+        },
         Cmd::Projects { cmd } => match cmd {
             ProjectsCmd::Remap { plan, apply } => {
                 let plan: memory_jobs::remap::RemapPlan = serde_json::from_str(&std::fs::read_to_string(&plan)?)?;

@@ -311,6 +311,9 @@ async function showEntity(id) {
     ${w.history.length ? `<h3>${t("History")}</h3>${w.history.map(factLine).join("")}` : ""}
     ${kin ? `<h3>${t("Kinship")}</h3><ul>${kin}</ul>` : ""}
     ${["person", "org", "project"].includes(e.kind) ? `<div class="row"><button id="briefing-btn">${icon("book")} ${t("Briefing before meeting/working")}</button></div><pre class="src" id="briefing" hidden></pre>` : ""}
+    ${e.is_self ? "" : `<div class="row"><button id="merge-btn">${icon("link")} ${t("Merge into…")}</button></div>
+    <div id="merge-box" hidden><p class="small muted">${t("Pick the entity that is the same as {name}. Its facts, aliases, and stories move there; this entity is kept as merged.", { name: esc(e.name) })}</p>
+    <input id="merge-q" type="search" placeholder="${esc(t("Search name or alias"))}"><div id="merge-results"></div></div>`}
     <h3>${t("Stories ({n})", { n: w.episodes.length })}</h3>
     ${w.episodes.map((ep) => `<div class="tl-item" data-ep="${esc(ep.id)}"><span class="tl-time">${esc(ep.time)}</span><span>${esc(ep.title || ep.excerpt)}</span></div>`).join("") || `<p class="muted">${t("Nothing yet.")}</p>`}`);
   const bb = $("#briefing-btn");
@@ -325,6 +328,42 @@ async function showEntity(id) {
     const pre = $("#briefing"); pre.textContent = text; pre.hidden = false;
     copyText(text, t("Briefing copied"));
   };
+  const mb = $("#merge-btn");
+  if (mb) mb.onclick = () => {
+    $("#merge-box").hidden = false;
+    const q = $("#merge-q");
+    q.value = e.name;
+    q.focus();
+    let timer;
+    const search = async () => {
+      const term = q.value.trim();
+      const box = $("#merge-results");
+      if (!term) { box.innerHTML = ""; return; }
+      const list = (await api(`/api/subjects/${S()}/entities?q=${encodeURIComponent(term)}&limit=20`)).filter((x) => x.id !== e.id);
+      box.innerHTML = list.map((x) => `<div class="tl-item merge-pick" data-into="${esc(x.id)}"><span class="badge">${esc(x.kind)}</span><span><b>${esc(x.name)}</b>${x.aliases.length ? ` <span class="small muted">${esc(x.aliases.join(", "))}</span>` : ""}</span></div>`).join("") || `<p class="muted">${t("Nothing yet.")}</p>`;
+      box.querySelectorAll(".merge-pick").forEach((el) => { el.onclick = () => mergeEntity(e, el.dataset.into); });
+    };
+    q.oninput = () => { clearTimeout(timer); timer = setTimeout(() => search().catch((err) => toast(err.message)), 250); };
+    search().catch((err) => toast(err.message));
+  };
+}
+
+// Gabungkan entitas `from` ke `intoId`: pratinjau (dry run) dulu, lalu konfirmasi.
+async function mergeEntity(from, intoId) {
+  const url = `/api/subjects/${S()}/entities/merge`;
+  try {
+    const body = { from: from.id, into: intoId, force: true };
+    const p = await api(url, { method: "POST", json: Object.assign({ dry_run: true }, body) });
+    const msg = t("Merge \"{from}\" into \"{into}\"? {facts} facts, {episodes} stories, and {kin} kinship links move; {dups} duplicate facts are absorbed.", {
+      from: from.name, into: p.into?.name || intoId, facts: p.facts_moved, episodes: p.episodes_moved, kin: p.kin_moved, dups: p.facts_deduped,
+    });
+    if (!confirm(msg)) return;
+    const r = await api(url, { method: "POST", json: body });
+    toast(t("Merged into {name}", { name: r.into?.name || intoId }));
+    showEntity(intoId);
+  } catch (err) {
+    toast(err.message);
+  }
 }
 
 // Detail sesi: alur giliran (prompt -> tool -> observasi -> jawaban) + handoff.

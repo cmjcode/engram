@@ -7,6 +7,7 @@
 
 pub mod compact;
 pub mod consolidate;
+pub mod curate;
 pub mod distill;
 pub mod ingest;
 pub mod interview;

@@ -23,7 +23,7 @@ use surrealdb::engine::local::{Db, Mem, SurrealKv};
 
 use memory_core::config::IndexConfig;
 
-pub use repo::{EpisodeBrief, EpisodeFilter, EpisodeLinkRow, SubjectStats, alias_keys, entity_doc};
+pub use repo::{EpisodeBrief, EpisodeFilter, EpisodeLinkRow, SubjectStats, alias_keys, entity_doc, fact_doc};
 pub use tx::Tx;
 pub use vector::{SurrealVectorIndex, VectorHit, VectorIndex};
 
@@ -193,7 +193,13 @@ impl Store {
     }
 
     /// Gabungkan sebagian field (MERGE). Nilai null menghapus field.
-    pub async fn patch(&self, table: &str, id: &str, patch: Value) -> Result<()> {
+    pub async fn patch(&self, table: &str, id: &str, mut patch: Value) -> Result<()> {
+        // Record kurasi diberi `updated_at` agar perubahan lokal menang saat sync.
+        if matches!(table, "entity" | "fact" | "kin" | "episode")
+            && let Some(o) = patch.as_object_mut()
+        {
+            o.entry("updated_at").or_insert_with(|| Value::String(memory_core::ids::now_rfc3339()));
+        }
         self.execute(
             "UPDATE type::record($tb, $id) MERGE $p RETURN NONE;",
             binds! {"tb" => table, "id" => id, "p" => patch},

@@ -96,10 +96,19 @@ pub fn alias_keys(name: &str, aliases: &[String]) -> Vec<String> {
     keys
 }
 
-/// Dokumen entitas siap tulis (dengan `alias_keys` untuk pencarian alias).
+/// Dokumen entitas siap tulis (dengan `alias_keys` untuk pencarian alias) dan
+/// `updated_at` = sekarang, agar versi terbaru menang saat sync antar komputer.
 pub fn entity_doc(e: &Entity) -> Value {
     let mut v = serde_json::to_value(e).unwrap_or_default();
     v["alias_keys"] = json!(alias_keys(&e.name, &e.aliases));
+    v["updated_at"] = json!(memory_core::ids::now_rfc3339());
+    v
+}
+
+/// Dokumen fakta siap tulis dengan `updated_at` = sekarang (lihat [`entity_doc`]).
+pub fn fact_doc(f: &Fact) -> Value {
+    let mut v = serde_json::to_value(f).unwrap_or_default();
+    v["updated_at"] = json!(memory_core::ids::now_rfc3339());
     v
 }
 
@@ -577,7 +586,7 @@ impl Store {
 
     // ------------------------------------------------------------------- fact
     pub async fn put_fact(&self, f: &Fact) -> Result<()> {
-        self.upsert("fact", &f.id, f, None).await
+        self.upsert("fact", &f.id, &fact_doc(f), None).await
     }
 
     pub async fn get_fact(&self, id: &str) -> Result<Option<Fact>> {
@@ -634,13 +643,13 @@ impl Store {
     pub async fn repoint_entity(&self, from: &str, into: &str) -> Result<()> {
         self.execute(
             "BEGIN TRANSACTION;
-             UPDATE fact SET entity_id = $into WHERE entity_id = $from RETURN NONE;
-             UPDATE fact SET object_entity = $into WHERE object_entity = $from RETURN NONE;
-             UPDATE kin SET from = $into WHERE from = $from RETURN NONE;
-             UPDATE kin SET to = $into WHERE to = $from RETURN NONE;
-             UPDATE episode SET entity_ids = array::union(array::complement(entity_ids, [$from]), [$into]) WHERE entity_ids CONTAINS $from RETURN NONE;
+             UPDATE fact SET entity_id = $into, updated_at = $now WHERE entity_id = $from RETURN NONE;
+             UPDATE fact SET object_entity = $into, updated_at = $now WHERE object_entity = $from RETURN NONE;
+             UPDATE kin SET from = $into, updated_at = $now WHERE from = $from RETURN NONE;
+             UPDATE kin SET to = $into, updated_at = $now WHERE to = $from RETURN NONE;
+             UPDATE episode SET entity_ids = array::union(array::complement(entity_ids, [$from]), [$into]), updated_at = $now WHERE entity_ids CONTAINS $from RETURN NONE;
              COMMIT TRANSACTION;",
-            binds! {"from" => from, "into" => into},
+            binds! {"from" => from, "into" => into, "now" => memory_core::ids::now_rfc3339()},
         )
         .await?;
         Ok(())

@@ -484,14 +484,19 @@ async fn apply_row(rt: &Runtime, table: &str, remote: &Value, st: &mut SyncState
         if same(l, remote) {
             return Ok(());
         }
-        let newer_local = matches!((l["updated_at"].as_str(), remote["updated_at"].as_str()), (Some(a), Some(b)) if !a.is_empty() && a > b);
         // Sumber yang sedang diproses di sini jangan ditimpa di tengah jalan.
         let busy = table == "source" && l["status"].as_str() == Some("processing");
-        if newer_local || busy {
+        if busy {
             rep.kept_local += 1;
             return Ok(());
         }
-        row = merge(l, remote);
+        row = if local_is_newer(l, remote) {
+            // Lokal lebih baru (mis. hasil kurasi/merge): field skalar lokal menang,
+            // daftar nilai dari tarikan tetap digabung agar tidak ada yang hilang.
+            merge(remote, l)
+        } else {
+            merge(l, remote)
+        };
         if same(l, &row) {
             // Versi lokal sudah mencakup semuanya; dikirim balik saat push.
             rep.kept_local += 1;
@@ -514,6 +519,16 @@ async fn apply_row(rt: &Runtime, table: &str, remote: &Value, st: &mut SyncState
         rep.added += 1;
     }
     Ok(())
+}
+
+/// Versi lokal menang bila punya `updated_at` dan versi tarikan tidak punya atau lebih lama.
+/// Record lama tanpa `updated_at` di kedua sisi tetap memakai aturan "tarikan menang".
+pub(crate) fn local_is_newer(local: &Value, remote: &Value) -> bool {
+    match (local["updated_at"].as_str().filter(|s| !s.is_empty()), remote["updated_at"].as_str().filter(|s| !s.is_empty())) {
+        (Some(a), Some(b)) => a > b,
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 /// Bentuk baku untuk perbandingan: field `null` = tidak ada, daftar nilai

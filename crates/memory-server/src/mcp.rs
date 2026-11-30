@@ -366,7 +366,92 @@ fn all_tools() -> Vec<Value> {
             }),
             MUTATE,
         ),
+        tool(
+            "curate",
+            "Curate entities",
+            "Manually curate the knowledge graph. action='find_entities' searches entities by name/alias (query, optional kind). action='merge_entities' merges entity 'from' into 'into' when both are the same thing (e.g. project 'FOXLOGGER' and 'FOX'): aliases, facts, kinship, episodes and project metadata move to 'into', duplicate facts are absorbed, and 'from' is kept as status 'merged' (non-destructive). Run with dry_run=true first to preview; a real merge requires confirm=true.",
+            schema(json!({
+                "subject": subject_prop(),
+                "action": {"type": "string", "enum": ["find_entities", "merge_entities"], "description": "Curation action"},
+                "query": {"type": "string", "description": "find_entities: name or alias to search (substring)"},
+                "kind": {"type": "string", "description": "find_entities: optional entity kind filter (person, project, org, component, ...)"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "find_entities: max results (default 20)"},
+                "from": {"type": "string", "description": "merge_entities: ID of the entity to absorb"},
+                "into": {"type": "string", "description": "merge_entities: ID of the entity to keep"},
+                "canonical_name": {"type": "string", "description": "merge_entities: optional new canonical name for 'into'; the old name becomes an alias"},
+                "dry_run": {"type": "boolean", "description": "merge_entities: only preview the impact"},
+                "force": {"type": "boolean", "description": "merge_entities: allow merging entities of different kinds"},
+                "confirm": {"type": "boolean", "description": "merge_entities: must be true for a real (non dry-run) merge"}
+            }), &["action"]),
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string"},
+                    "entities": {"type": "array", "items": out_schema::<memory_core::model::Entity>()},
+                    "report": out_schema::<memory_extract::curate::MergeReport>()
+                },
+                "required": ["action"]
+            }),
+            MUTATE,
+        ),
     ]
+}
+
+fn entity_line(e: &memory_core::model::Entity) -> String {
+    let aliases = if e.aliases.is_empty() { String::new() } else { format!(" alias: {}", e.aliases.join(", ")) };
+    format!("- [{}] {} ({:?}, {} sebutan){aliases}", e.id, e.name, e.kind, e.mention_count)
+}
+
+async fn curate(st: &AppState, subject: &str, args: &Value) -> Result<Value, String> {
+    let s = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    match s("action").as_deref() {
+        Some("find_entities") => {
+            let q = s("query").ok_or("query wajib diisi")?;
+            let kind = s("kind").map(|k| memory_core::model::EntityKind::parse(&k));
+            let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 200) as usize;
+            let list = st.rt.pipeline.find_entities(subject, &q, kind, limit).await.map_err(|e| e.to_string())?;
+            let mut out = format!("{} entitas cocok dengan '{q}':\n", list.len());
+            for e in &list {
+                out.push_str(&entity_line(e));
+                out.push('\n');
+            }
+            Ok(text_result(out, Some(json!({"action": "find_entities", "entities": list}))))
+        }
+        Some("merge_entities") => {
+            let req = memory_extract::curate::MergeEntitiesIn {
+                from: s("from").ok_or("from wajib diisi")?,
+                into: s("into").ok_or("into wajib diisi")?,
+                canonical_name: s("canonical_name"),
+                dry_run: args["dry_run"].as_bool().unwrap_or(false),
+                force: args["force"].as_bool().unwrap_or(false),
+            };
+            if !req.dry_run && args["confirm"].as_bool() != Some(true) {
+                return Err("merge sungguhan wajib confirm=true (jalankan dry_run=true dulu untuk pratinjau)".into());
+            }
+            let r = st.rt.pipeline.merge_entities_manual(subject, &req).await.map_err(|e| e.to_string())?;
+            let name = |e: &Option<memory_core::model::Entity>, id: &str| e.as_ref().map(|x| x.name.clone()).unwrap_or_else(|| id.to_string());
+            let mut out = format!(
+                "{} '{}' → '{}': {} fakta, {} kekerabatan, {} episode dipindah; {} fakta kembar diserap",
+                if r.dry_run { "Pratinjau merge" } else { "Merge selesai" },
+                name(&r.from, &req.from),
+                name(&r.into, &req.into),
+                r.facts_moved,
+                r.kin_moved,
+                r.episodes_moved,
+                r.facts_deduped
+            );
+            if !r.project_meta_merged.is_empty() {
+                out.push_str(&format!("; metadata proyek digabung: {}", r.project_meta_merged.join(", ")));
+            }
+            out.push('.');
+            if let Some(e) = &r.into {
+                out.push_str("\n");
+                out.push_str(&entity_line(e));
+            }
+            Ok(text_result(out, Some(json!({"action": "merge_entities", "report": r}))))
+        }
+        _ => Err("action harus 'find_entities' atau 'merge_entities'".into()),
+    }
 }
 
 /// Daftar tool untuk `tools/list` sesuai profil.
@@ -578,6 +663,7 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
             let t = subs.iter().map(|s| format!("- {} ({})", s.name, s.id)).collect::<Vec<_>>().join("\n");
             Ok(text_result(t, Some(json!({"subjects": subs}))))
         }
+        "curate" => curate(st, &subject, args).await,
         "compact" => {
             let has_plan = args.get("plan").is_some_and(|v| !v.is_null());
             let mode = s("mode").unwrap_or_else(|| if has_plan { "apply".into() } else { "candidates".into() });
@@ -838,7 +924,7 @@ mod tests {
     #[test]
     fn coding_profile_exposes_only_coding_tools_in_priority_order() {
         assert_eq!(names(Profile::Coding), CODING_TOOLS);
-        assert_eq!(tools(Profile::Full).as_array().unwrap().len(), 12);
+        assert_eq!(tools(Profile::Full).as_array().unwrap().len(), 13);
         assert_eq!(Profile::parse("coding"), Some(Profile::Coding));
         assert_eq!(Profile::parse(""), Some(Profile::Full));
         assert_eq!(Profile::parse("nope"), None);
@@ -853,7 +939,7 @@ mod tests {
         assert_eq!(Profile::parse("operon"), Some(Profile::Operon));
         assert_eq!(Profile::parse("OPERON"), Some(Profile::Operon));
         assert_eq!(Profile::Operon.id(), "operon");
-        for t in ["family_tree", "compact", "memory_gaps", "list_subjects", "persona_context"] {
+        for t in ["family_tree", "compact", "curate", "memory_gaps", "list_subjects", "persona_context"] {
             assert!(!Profile::Operon.includes(t), "{t} tidak boleh ada di profil operon");
         }
         for t in OPERON_TOOLS {

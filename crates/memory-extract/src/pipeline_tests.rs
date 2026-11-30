@@ -463,3 +463,129 @@ async fn technical_entities_never_become_person_merge_reviews_and_auto_sanitize(
     let open_revs = p.store.list_reviews("budi", ReviewStatus::Open, None, 50).await.unwrap();
     assert!(open_revs.is_empty(), "tidak ada review EntityMerge palsu yang tersisa");
 }
+
+#[tokio::test]
+async fn manual_entity_merge_moves_facts_renames_dedups_and_merges_project_meta() {
+    use crate::curate::MergeEntitiesIn;
+    let (p, _d) = setup().await;
+    let base = Entity {
+        id: "ent_fox".into(),
+        subject: "budi".into(),
+        name: "FOX".into(),
+        aliases: vec!["PROJECT/FOX".into()],
+        kind: EntityKind::Project,
+        gender: None,
+        is_self: false,
+        description: String::new(),
+        status: EntityStatus::Confirmed,
+        merged_into: None,
+        mention_count: 3,
+        episode_ids: vec!["ep1".into()],
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+    let other = Entity {
+        id: "ent_foxlogger".into(),
+        name: "https://foxlogger.com".into(),
+        aliases: vec!["FoxLogger".into()],
+        mention_count: 5,
+        episode_ids: vec!["ep2".into()],
+        ..base.clone()
+    };
+    p.store.put_entity(&base, None).await.unwrap();
+    p.store.put_entity(&other, None).await.unwrap();
+    let sid = self_id(&p).await;
+    let f = |id: &str, obj_entity: &str, quote: &str, observed: &str| Fact {
+        id: id.into(),
+        subject: "budi".into(),
+        entity_id: sid.clone(),
+        predicate: "memiliki proyek".into(),
+        category: "kepemilikan".into(),
+        object_entity: Some(obj_entity.into()),
+        object_text: "FOXLOGGER".into(),
+        kind: FactKind::Fact,
+        exclusive: false,
+        time: memory_core::TimeRef::Unknown,
+        valid_from: None,
+        valid_to: None,
+        ongoing: true,
+        time_confidence: 1.0,
+        observed_at: observed.into(),
+        confidence: 0.8,
+        evidence: vec![Evidence { episode_id: id.into(), quote: quote.into() }],
+        status: FactStatus::Active,
+        superseded_by: None,
+        supersedes: None,
+        created_at: observed.into(),
+    };
+    p.store.put_fact(&f("f_a", "ent_fox", "q1", "2026-01-01")).await.unwrap();
+    p.store.put_fact(&f("f_b", "ent_foxlogger", "q2", "2026-02-01")).await.unwrap();
+    let mut on_from = f("f_c", "ent_foxlogger", "q3", "2026-02-02");
+    on_from.entity_id = "ent_foxlogger".into();
+    on_from.object_entity = None;
+    on_from.predicate = "menggunakan".into();
+    on_from.object_text = "Go".into();
+    p.store.put_fact(&on_from).await.unwrap();
+    p.store
+        .put_project_meta(&ProjectMeta::build("budi", "FoxLogger", Some("gitlab.com/FOXLOGGER"), "catatan foxlogger", &["FOX".into()], None))
+        .await
+        .unwrap();
+
+    // Validasi: entitas yang sama, jenis berbeda tanpa force.
+    let same = MergeEntitiesIn { from: "ent_fox".into(), into: "ent_fox".into(), ..Default::default() };
+    assert!(p.merge_entities_manual("budi", &same).await.is_err());
+
+    let req = MergeEntitiesIn {
+        from: "ent_foxlogger".into(),
+        into: "ent_fox".into(),
+        canonical_name: Some("FOX".into()),
+        dry_run: true,
+        force: false,
+    };
+    let preview = p.merge_entities_manual("budi", &req).await.unwrap();
+    assert!(preview.dry_run);
+    assert_eq!(preview.facts_moved, 2);
+    assert_eq!(preview.facts_deduped, 1);
+    assert_eq!(preview.project_meta_merged, vec!["FoxLogger".to_string()]);
+    assert_eq!(p.store.get_entity("ent_foxlogger").await.unwrap().unwrap().status, EntityStatus::Confirmed, "dry run tidak menulis");
+
+    let done = p.merge_entities_manual("budi", &MergeEntitiesIn { dry_run: false, ..req.clone() }).await.unwrap();
+    assert_eq!(done.facts_deduped, 1);
+    let from = p.store.get_entity("ent_foxlogger").await.unwrap().unwrap();
+    assert_eq!(from.status, EntityStatus::Merged);
+    assert_eq!(from.merged_into.as_deref(), Some("ent_fox"));
+    let into = p.store.get_entity("ent_fox").await.unwrap().unwrap();
+    assert_eq!(into.name, "FOX");
+    for a in ["PROJECT/FOX", "https://foxlogger.com", "FoxLogger"] {
+        assert!(into.aliases.iter().any(|x| x == a), "alias {a} ada: {:?}", into.aliases);
+    }
+    assert!(into.episode_ids.contains(&"ep2".to_string()));
+
+    // Alias lama kini menunjuk ke FOX (dipakai project_context("FOXLOGGER")).
+    let hits = p.store.entities_by_alias("budi", "FOXLOGGER").await.unwrap();
+    assert_eq!(hits.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["ent_fox"]);
+
+    // Fakta milik `from` pindah ke FOX; fakta kembar diserap ke yang paling lama.
+    let moved = p.store.get_fact("f_c").await.unwrap().unwrap();
+    assert_eq!(moved.entity_id, "ent_fox");
+    let keep = p.store.get_fact("f_a").await.unwrap().unwrap();
+    assert_eq!(keep.status, FactStatus::Active);
+    assert_eq!(keep.evidence.len(), 2);
+    let dup = p.store.get_fact("f_b").await.unwrap().unwrap();
+    assert_eq!(dup.status, FactStatus::Rejected);
+    assert_eq!(dup.superseded_by.as_deref(), Some("f_a"));
+
+    // Record yang disentuh punya updated_at (agar menang saat sync).
+    let raw: Option<Value> = p.store.get("fact", "f_c").await.unwrap();
+    assert!(raw.unwrap()["updated_at"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // Metadata proyek FoxLogger digabung ke FOX.
+    let meta = p.store.get_project_meta("budi", "FOX").await.unwrap().unwrap();
+    assert_eq!(meta.project, "FOX");
+    assert!(meta.tags.iter().any(|t| t == "FOX"));
+    assert_eq!(meta.repo.as_deref(), Some("gitlab.com/FOXLOGGER"));
+    assert!(meta.notes.contains("catatan foxlogger"));
+    assert!(p.store.list_project_meta("budi").await.unwrap().iter().all(|m| m.project != "FoxLogger"));
+
+    // Merge ulang dari entitas yang sudah tergabung ditolak.
+    assert!(p.merge_entities_manual("budi", &MergeEntitiesIn { dry_run: false, ..req }).await.is_err());
+}

@@ -314,6 +314,26 @@ fn merge_unions_id_lists_and_converges() {
     assert!(same(&json!({"id": "s", "error": null}), &json!({"id": "s"})));
 }
 
+#[test]
+fn newer_local_wins_scalars_but_keeps_remote_list_items() {
+    use crate::sync::{local_is_newer, merge};
+    // Lokal: hasil merge kurasi (status merged, updated_at baru). Remote: versi lama tanpa updated_at.
+    let local = json!({"id": "e1", "status": "merged", "merged_into": "e0", "episode_ids": ["x"], "updated_at": "2026-11-30T08:00:00Z"});
+    let remote = json!({"id": "e1", "status": "confirmed", "episode_ids": ["x", "y"]});
+    assert!(local_is_newer(&local, &remote));
+    assert!(!local_is_newer(&remote, &local));
+    let row = merge(&remote, &local);
+    assert_eq!(row["status"], "merged");
+    assert_eq!(row["merged_into"], "e0");
+    assert_eq!(row["episode_ids"].as_array().unwrap().len(), 2);
+    // Keduanya punya updated_at: yang lebih baru menang.
+    let older = json!({"id": "e1", "status": "confirmed", "updated_at": "2026-11-01T00:00:00Z"});
+    assert!(local_is_newer(&local, &older));
+    assert!(!local_is_newer(&older, &local));
+    // Keduanya tanpa updated_at: aturan lama (tarikan menang).
+    assert!(!local_is_newer(&json!({"id": "a"}), &json!({"id": "a"})));
+}
+
 #[tokio::test]
 async fn remap_projects_dry_run_then_apply() {
     use crate::remap::{RemapPlan, remap_projects};

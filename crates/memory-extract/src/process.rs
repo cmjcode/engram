@@ -21,7 +21,7 @@ use memory_core::text::{normalize, quote_supported, truncate_chars};
 use memory_core::time::{TimeRef, standard_phase_for_age};
 use memory_core::ids::now_rfc3339;
 use memory_llm::{ModelRole, complete_json};
-use memory_store::{VectorIndex, entity_doc};
+use memory_store::{VectorIndex, entity_doc, fact_doc};
 
 use crate::llm_types::ExtractionOut;
 use crate::reconcile::{Action, reconcile};
@@ -771,7 +771,7 @@ impl Pipeline {
         for a in &actions {
             match a {
                 Action::Insert(f) | Action::Update(f) => {
-                    tx.upsert("fact", &f.id, f.as_ref(), None)?;
+                    tx.upsert("fact", &f.id, &fact_doc(f.as_ref()), None)?;
                 }
                 Action::Review(r) => {
                     tx.upsert("review_item", &r.id, r.as_ref(), None)?;

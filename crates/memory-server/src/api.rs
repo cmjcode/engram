@@ -46,6 +46,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/sessions/{id}", get(session_detail))
         .route("/api/subjects/{s}/stream", get(stream_items))
         .route("/api/subjects/{s}/entities", get(entities))
+        .route("/api/subjects/{s}/entities/merge", post(entities_merge))
         .route("/api/subjects/{s}/entities/{id}", get(entity))
         .route("/api/subjects/{s}/facts", get(facts))
         .route("/api/subjects/{s}/kin", get(kin))
@@ -320,6 +321,9 @@ struct Page {
     session_id: Option<String>,
     #[serde(default)]
     newest_first: Option<bool>,
+    /// Cari entitas berdasarkan nama/alias (substring).
+    #[serde(default)]
+    q: Option<String>,
 }
 
 async fn entities(
@@ -334,6 +338,10 @@ async fn entities(
         .as_deref()
         .filter(|k| !k.is_empty())
         .map(EntityKind::parse);
+    if let Some(q) = p.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        let limit = p.limit.unwrap_or(50).min(1000);
+        return Ok(Json(st.rt.pipeline.find_entities(&s, q, kind, limit).await?));
+    }
     Ok(Json(
         st.rt
             .store
@@ -345,6 +353,20 @@ async fn entities(
             )
             .await?,
     ))
+}
+
+/// Gabungkan entitas `from` ke `into` (kurasi manual). `dry_run=true` hanya pratinjau.
+async fn entities_merge(
+    State(st): State<AppState>,
+    Path(s): Path<String>,
+    Json(b): Json<memory_extract::curate::MergeEntitiesIn>,
+) -> ApiResult<memory_extract::curate::MergeReport> {
+    check(&s)?;
+    match st.rt.pipeline.merge_entities_manual(&s, &b).await {
+        Ok(r) => Ok(Json(r)),
+        Err(memory_extract::ExtractError::Invalid(m)) => Err(ApiError::BadRequest(m)),
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn entity(
