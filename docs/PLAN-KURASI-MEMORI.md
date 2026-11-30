@@ -1,6 +1,12 @@
 # Plan: Kurasi Memori Manual (merge, edit, hapus, koreksi)
 
-Status: usulan · 2026-11-30
+Status: P0 selesai (2026-11-30) · P1/P2 usulan
+
+> P0 terpasang: `updated_at` + aturan sync, `Pipeline::merge_entities_manual`
+> (`crates/memory-extract/src/curate.rs`), `POST /api/subjects/{s}/entities/merge`,
+> `GET …/entities?q=`, tool MCP `curate`, tombol "Gabungkan ke…" di UI, dan CLI
+> `engram entities find|merge [--apply]`. Kasus FOX sudah diterapkan: 10 entitas duplikat
+> FOX/FOXLOGGER digabung ke `01m6n2hb3a32qketf33p01ym9q` (FOX).
 
 ## Latar belakang
 

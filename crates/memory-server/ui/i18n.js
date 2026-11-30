@@ -201,6 +201,7 @@ const I18N = {
     "Awaiting review": "Menunggu review",
     "Batch size": "Ukuran batch",
     "Born {date}": "Lahir {date}",
+    "Merge": "Gabungkan",
     "Merge into…": "Gabungkan ke…",
     "Pick the entity that is the same as {name}. Its facts, aliases, and stories move there; this entity is kept as merged.": "Pilih entitas yang sama dengan {name}. Fakta, alias, dan ceritanya pindah ke sana; entitas ini disimpan berstatus tergabung.",
     "Search name or alias": "Cari nama atau alias",

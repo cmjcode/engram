@@ -894,7 +894,7 @@ mod tests {
     #[test]
     fn every_tool_declares_title_annotations_and_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         for t in &tools {
             let name = t["name"].as_str().unwrap();
             assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name}: title");

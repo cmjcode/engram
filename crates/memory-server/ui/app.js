@@ -348,19 +348,28 @@ async function showEntity(id) {
   };
 }
 
-// Gabungkan entitas `from` ke `intoId`: pratinjau (dry run) dulu, lalu konfirmasi.
+// Gabungkan entitas `from` ke `intoId`: pratinjau (dry run) dulu, lalu konfirmasi di halaman
+// (WebView desktop tidak menampilkan dialog `confirm()`).
 async function mergeEntity(from, intoId) {
   const url = `/api/subjects/${S()}/entities/merge`;
+  const body = { from: from.id, into: intoId, force: true };
+  const box = $("#merge-results");
   try {
-    const body = { from: from.id, into: intoId, force: true };
     const p = await api(url, { method: "POST", json: Object.assign({ dry_run: true }, body) });
     const msg = t("Merge \"{from}\" into \"{into}\"? {facts} facts, {episodes} stories, and {kin} kinship links move; {dups} duplicate facts are absorbed.", {
       from: from.name, into: p.into?.name || intoId, facts: p.facts_moved, episodes: p.episodes_moved, kin: p.kin_moved, dups: p.facts_deduped,
     });
-    if (!confirm(msg)) return;
-    const r = await api(url, { method: "POST", json: body });
-    toast(t("Merged into {name}", { name: r.into?.name || intoId }));
-    showEntity(intoId);
+    box.innerHTML = `<div class="card"><p>${esc(msg)}</p><div class="row"><button class="primary" id="merge-ok">${icon("check")} ${t("Merge")}</button><button id="merge-cancel">${icon("x")} ${t("Cancel")}</button></div></div>`;
+    $("#merge-cancel").onclick = () => { box.innerHTML = ""; };
+    $("#merge-ok").onclick = async () => {
+      try {
+        const r = await api(url, { method: "POST", json: body });
+        toast(t("Merged into {name}", { name: r.into?.name || intoId }));
+        showEntity(intoId);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
   } catch (err) {
     toast(err.message);
   }
