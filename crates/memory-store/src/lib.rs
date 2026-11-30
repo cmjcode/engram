@@ -195,8 +195,10 @@ impl Store {
     /// Gabungkan sebagian field (MERGE). Nilai null menghapus field.
     pub async fn patch(&self, table: &str, id: &str, mut patch: Value) -> Result<()> {
         // Record kurasi diberi `updated_at` agar perubahan lokal menang saat sync.
+        // Patch yang hanya menulis embedding (dihitung ulang per komputer) bukan perubahan isi.
         if matches!(table, "entity" | "fact" | "kin" | "episode")
             && let Some(o) = patch.as_object_mut()
+            && o.keys().any(|k| k != "embedding")
         {
             o.entry("updated_at").or_insert_with(|| Value::String(memory_core::ids::now_rfc3339()));
         }
