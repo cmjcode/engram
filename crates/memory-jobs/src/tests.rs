@@ -441,3 +441,140 @@ async fn v3_rocksdb_vault_is_refused_then_migrated_from_backup() {
     }
     assert!(opened.unwrap().store.list_subjects().await.unwrap().iter().any(|s| s.id == "uji"));
 }
+
+#[test]
+fn entity_rename_survives_sync_against_a_newer_mention_bump() {
+    use crate::sync::{merge, reconcile_entity, local_is_newer};
+    // Perangkat A: pengguna mengganti nama (curated_at), lalu sync belakangan.
+    let a = json!({"id": "e1", "name": "Sukarno", "aliases": ["Pak Karno"], "kind": "person", "status": "confirmed",
+                   "mention_count": 2, "curated_at": "2026-11-30T08:00:00Z", "updated_at": "2026-11-30T08:00:00Z",
+                   "alias_keys": ["pak karno", "sukarno"]});
+    // Perangkat B: belum tahu rename, tetapi pipeline baru menaikkan mention_count (updated_at lebih baru).
+    let b = json!({"id": "e1", "name": "Pak Karno", "aliases": ["Karno"], "kind": "person", "status": "confirmed",
+                   "mention_count": 5, "updated_at": "2026-11-30T09:00:00Z", "alias_keys": ["karno", "pak karno"]});
+    for (local, remote) in [(&a, &b), (&b, &a)] {
+        let mut row = if local_is_newer(local, remote) { merge(remote, local) } else { merge(local, remote) };
+        reconcile_entity(local, remote, &mut row);
+        assert_eq!(row["name"], "Sukarno", "rename menang di kedua arah: {row}");
+        assert_eq!(row["mention_count"], 5);
+        let aliases: Vec<&str> = row["aliases"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(aliases.contains(&"Pak Karno") && aliases.contains(&"Karno"), "{aliases:?}");
+        assert!(!aliases.contains(&"Sukarno"), "nama tidak ikut jadi alias");
+        assert_eq!(row["alias_keys"], json!(["karno", "pak karno", "sukarno"]));
+    }
+}
+
+#[test]
+fn merged_entity_stays_merged_and_removed_alias_stays_removed_after_sync() {
+    use crate::sync::{merge, reconcile_entity, local_is_newer};
+    let local = json!({"id": "e1", "name": "FOX", "status": "merged", "merged_into": "e0", "aliases": [],
+                       "removed_aliases": ["foxlogger"], "curated_at": "2026-11-30T08:00:00Z", "updated_at": "2026-11-30T08:00:00Z"});
+    let remote = json!({"id": "e1", "name": "FOX", "status": "confirmed", "aliases": ["FoxLogger", "PROJECT/FOX"],
+                        "mention_count": 9, "updated_at": "2026-11-30T10:00:00Z"});
+    assert!(!local_is_newer(&local, &remote), "remote lebih baru menurut updated_at");
+    let mut row = merge(&local, &remote);
+    reconcile_entity(&local, &remote, &mut row);
+    assert_eq!(row["status"], "merged");
+    assert_eq!(row["merged_into"], "e0");
+    assert_eq!(row["aliases"], json!(["PROJECT/FOX"]), "alias yang dihapus pengguna tidak hidup lagi");
+    assert_eq!(row["removed_aliases"], json!(["foxlogger"]));
+}
+
+#[test]
+fn retracted_kin_is_sticky_in_sync() {
+    use crate::sync::{local_is_newer, merge, reconcile_kin};
+    let local = json!({"id": "k1", "from": "a", "to": "a", "retracted": true, "updated_at": "2026-11-30T08:00:00Z"});
+    let remote = json!({"id": "k1", "from": "a", "to": "a", "confidence": 0.9, "updated_at": "2026-11-30T09:00:00Z"});
+    for (l, r) in [(&local, &remote), (&remote, &local)] {
+        let mut row = if local_is_newer(l, r) { merge(r, l) } else { merge(l, r) };
+        reconcile_kin(l, r, &mut row);
+        assert_eq!(row["retracted"], json!(true), "tombstone menang di kedua arah");
+    }
+}
+
+#[tokio::test]
+async fn curated_rename_and_merge_survive_sync_with_a_stale_computer() {
+    use crate::sync::{self, SyncSettings};
+    use memory_core::model::{Entity, EntityKind, EntityStatus, Evidence, Fact, FactKind, FactStatus};
+    use memory_extract::curate::{EditStatus, EntityEdit};
+
+    let drive = tempfile::tempdir().unwrap();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (rt(da.path()).await, rt(db.path()).await);
+    for (r, name) in [(&a, "Laptop"), (&b, "PC")] {
+        sync::save_settings(&r.vault, SyncSettings { dir: Some(drive.path().to_path_buf()), interval_minutes: 0, device_name: Some(name.into()), server: None }).unwrap();
+        sync::set_passphrase(&r.vault, Some("rahasia-keluarga")).unwrap();
+        r.pipeline.ensure_subject("budi", Some("Budi")).await.unwrap();
+    }
+    let ent = |id: &str, name: &str, mentions: u32| Entity {
+        id: id.into(),
+        subject: "budi".into(),
+        kind: EntityKind::Person,
+        name: name.into(),
+        status: EntityStatus::Confirmed,
+        mention_count: mentions,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        ..Default::default()
+    };
+    let fact = |id: &str, entity: &str| Fact {
+        id: id.into(),
+        subject: "budi".into(),
+        entity_id: entity.into(),
+        predicate: "hobi".into(),
+        category: "umum".into(),
+        object_entity: None,
+        object_text: format!("hobi {id}"),
+        kind: FactKind::Fact,
+        exclusive: false,
+        time: memory_core::TimeRef::Unknown,
+        valid_from: None,
+        valid_to: None,
+        ongoing: true,
+        time_confidence: 1.0,
+        observed_at: "2026-01-01".into(),
+        confidence: 0.8,
+        evidence: vec![Evidence { episode_id: "ep".into(), quote: "q".into() }],
+        status: FactStatus::Active,
+        superseded_by: None,
+        supersedes: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+    };
+    a.store.put_entity(&ent("x", "Pak Karno", 1), None).await.unwrap();
+    a.store.put_entity(&ent("y", "Sukarno", 3), None).await.unwrap();
+    sync::sync_now(&a).await.unwrap();
+    sync::sync_now(&b).await.unwrap();
+    assert!(b.store.get_entity("x").await.unwrap().is_some(), "B punya data awal A");
+
+    // A: rename "Pak Karno" ke nama milik "Sukarno" -> satu ID (y), lalu rename y.
+    let o = a.pipeline.update_entity("budi", "x", &EntityEdit { name: Some("Sukarno".into()), merge: true, ..Default::default() }).await.unwrap();
+    assert_eq!(o.status, EditStatus::Merged);
+    let o = a.pipeline.update_entity("budi", "y", &EntityEdit { name: Some("Sukarno Hadi".into()), ..Default::default() }).await.unwrap();
+    assert_eq!(o.status, EditStatus::Updated);
+
+    // B (belum sync): pipeline menulis fakta baru ke x dan menaikkan sebutan x dan y (updated_at lebih baru).
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    b.store.put_fact(&fact("f_b", "x")).await.unwrap();
+    let mut bx = b.store.get_entity("x").await.unwrap().unwrap();
+    bx.mention_count += 1;
+    b.store.put_entity(&bx, None).await.unwrap();
+    let mut by = b.store.get_entity("y").await.unwrap().unwrap();
+    by.mention_count += 1;
+    b.store.put_entity(&by, None).await.unwrap();
+
+    sync::sync_now(&b).await.unwrap();
+    let ra = sync::sync_now(&a).await.unwrap();
+    sync::sync_now(&b).await.unwrap();
+    assert!(ra.repointed >= 1, "fakta B yang menunjuk x dialihkan di A: {ra:?}");
+
+    for (r, dev) in [(&a, "A"), (&b, "B")] {
+        let x = r.store.get_entity("x").await.unwrap().unwrap();
+        assert_eq!((x.status, x.merged_into.as_deref()), (EntityStatus::Merged, Some("y")), "{dev}: x tetap tergabung");
+        let y = r.store.get_entity("y").await.unwrap().unwrap();
+        assert_eq!(y.name, "Sukarno Hadi", "{dev}: rename A tidak tertimpa sebutan B");
+        assert!(y.aliases.iter().any(|n| n == "Pak Karno"), "{dev}: {:?}", y.aliases);
+        assert_eq!(r.store.get_fact("f_b").await.unwrap().unwrap().entity_id, "y", "{dev}: fakta B pindah ke y");
+        let names: Vec<String> = r.store.list_entities("budi", None, 100, 0).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert!(!names.iter().any(|n| n == "Pak Karno"), "{dev}: entitas tergabung tidak tampil: {names:?}");
+        assert_eq!(r.store.entities_by_alias("budi", "pak karno").await.unwrap().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["y"]);
+    }
+}

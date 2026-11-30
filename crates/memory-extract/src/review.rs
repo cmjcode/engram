@@ -108,41 +108,8 @@ impl Pipeline {
         Ok(r)
     }
 
-    /// Gabungkan entitas `from` ke `into`: alias, sebutan, fakta, kekerabatan.
-    pub async fn merge_entities(&self, from: &str, into: &str) -> Result<()> {
-        if from == into {
-            return Ok(());
-        }
-        let lock = self.subject_lock("__merge__").await;
-        let _g = lock.lock().await;
-        let mut a: Entity = self.store.get_entity(from).await?.ok_or_else(|| ExtractError::Invalid(format!("entitas {from} tidak ada")))?;
-        let mut b: Entity = self.store.get_entity(into).await?.ok_or_else(|| ExtractError::Invalid(format!("entitas {into} tidak ada")))?;
-        for n in std::iter::once(a.name.clone()).chain(a.aliases.clone()) {
-            if n != b.name && !b.aliases.contains(&n) {
-                b.aliases.push(n);
-            }
-        }
-        for e in &a.episode_ids {
-            if !b.episode_ids.contains(e) {
-                b.episode_ids.push(e.clone());
-            }
-        }
-        b.mention_count += a.mention_count;
-        b.status = EntityStatus::Confirmed;
-        if b.gender.is_none() {
-            b.gender = a.gender;
-        }
-        if b.description.is_empty() {
-            b.description = a.description.clone();
-        }
-        a.status = EntityStatus::Merged;
-        a.merged_into = Some(b.id.clone());
-        let emb = self.embedder.embed_one(&crate::resolve::entity_embed_text(&b)).await.ok();
-        self.store.put_entity(&b, emb.as_deref()).await?;
-        self.store.put_entity(&a, None).await?;
-        self.store.repoint_entity(from, into).await?;
-        Ok(())
-    }
+    // `merge_entities` ada di `curate.rs`: satu jalur merge (transaksional, di bawah kunci
+    // subjek) untuk approve review, kurasi manual, dan rename yang bentrok nama.
 
     /// Perbaiki otomatis entitas teknis (`Project`/`Component`) yang sempat tersimpan
     /// sebagai `Person` karena fallback lama, dan tolak otomatis item review `EntityMerge`

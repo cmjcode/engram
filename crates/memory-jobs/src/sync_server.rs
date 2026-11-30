@@ -157,7 +157,7 @@ pub(crate) async fn run(rt: &Runtime, url: &str, settings: &SyncSettings, st: &m
     }
 
     // 3. embedding record yang berubah
-    sync::embed_pending(rt, st, rep).await;
+    sync::finish_import(rt, st, rep).await;
 
     // 4. unggah snapshot komputer ini bila berubah
     std::fs::create_dir_all(rt.vault.exports_dir())?;
@@ -227,7 +227,7 @@ pub async fn import_snapshot(rt: &Runtime, gz: &[u8], device: &str, expected_has
     let mut rep = SyncReport::default();
     let got = sync::apply_lines(rt, flate2::read::GzDecoder::new(gz), &mut st, &mut rep).await;
     // Record yang sudah terbaca tetap valid walau snapshot terpotong: embedding tetap dihitung.
-    sync::embed_pending(rt, &mut st, &mut rep).await;
+    sync::finish_import(rt, &mut st, &mut rep).await;
     rep.pending_embed = st.pending_embed.len() as u64;
     sync::save_state(&rt.vault, &st)?;
     let got = got?;

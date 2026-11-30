@@ -567,7 +567,10 @@ pub enum EntityStatus {
 }
 
 /// Lapisan 2: entitas knowledge graph.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+///
+/// Nama dan alias bersifat unik per subjek (dibandingkan setelah `normalize`): satu nama
+/// = satu entitas. Mengganti nama ke nama milik entitas lain berarti menggabungkan keduanya.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Entity {
     pub id: String,
     pub subject: String,
@@ -592,6 +595,15 @@ pub struct Entity {
     pub episode_ids: Vec<String>,
     #[serde(default)]
     pub created_at: String,
+    /// Kapan pengguna terakhir mengedit nama/alias/jenis/deskripsi secara manual.
+    /// Saat sync, field kurasi diambil dari versi dengan `curated_at` terbaru sehingga
+    /// rename tidak tertimpa oleh perangkat lain yang hanya menaikkan `mention_count`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub curated_at: String,
+    /// Kunci alias (sudah dinormalisasi) yang sengaja dihapus pengguna; dipakai sync
+    /// agar alias itu tidak hidup lagi dari gabungan daftar milik perangkat lain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -710,6 +722,10 @@ pub struct Kin {
     pub evidence: Vec<Evidence>,
     #[serde(default)]
     pub created_at: String,
+    /// Edge kembar/tak bermakna (mis. orang menjadi kerabat dirinya sendiri setelah merge).
+    /// Tombstone, bukan `DELETE`, agar ikut tersinkron dan tidak hidup lagi dari perangkat lain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retracted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]

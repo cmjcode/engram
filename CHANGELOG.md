@@ -5,6 +5,33 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
 
 ## [Unreleased]
 
+### Changed
+- **People & organizations is now plain CRUD with the name as identity.** Entity names and aliases are unique
+  per subject (compared after normalisation). Renaming keeps the ID and turns the old name into an alias;
+  renaming (or adding an alias) to a name another entity already owns merges both into one ID after a
+  preview. The owner of the name survives; the subject's own entity always survives. Merged entities no
+  longer appear anywhere. The old "Merge into…" search box is replaced by the inline editor.
+- The extraction resolver reuses an existing entity with the same name even when the LLM guessed a different
+  kind (e.g. `FOX` as org vs project), and never attaches an alias that another entity owns or that the user
+  removed.
+- Entity merge (manual, review approval, rename) is computed first and written in **one transaction** under
+  the subject lock. It also rejects facts that become self-referential, retracts duplicate or
+  self-referencing kinship edges, and closes or redirects open `entity_merge` reviews.
+
+### Added
+- API: `POST /api/subjects/{s}/entities`, `PATCH /api/subjects/{s}/entities/{id}` (`merge=true` to confirm a
+  name clash), `GET|POST /api/subjects/{s}/entities/duplicates`. MCP `curate` gains `rename_entity`,
+  `create_entity`, `find_duplicates`. CLI: `engram entities rename <id> <name> [--apply]`,
+  `engram entities duplicates [--apply]`.
+- UI: "Duplicate names" panel listing entities that share a name/alias, with one-click merge into the
+  selected entity.
+
+### Fixed
+- Sync no longer undoes curation: a merged entity stays merged, name/kind/description come from the side with
+  the newest `curated_at` (not the side that merely bumped `mention_count`), removed aliases stay removed,
+  retracted kinship stays retracted, and references written by a stale computer to a merged entity are
+  redirected after import (`SyncReport.repointed`).
+
 ## [0.4.0] - 2026-11-12
 
 ### Breaking

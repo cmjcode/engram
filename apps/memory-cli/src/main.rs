@@ -548,6 +548,21 @@ enum EntitiesCmd {
         #[arg(long)]
         apply: bool,
     },
+    /// Ganti nama entitas ID menjadi NAME (nama lama menjadi alias). Nama unik: bila NAME
+    /// sudah dipakai entitas lain, keduanya digabung menjadi satu ID. Tanpa `--apply`
+    /// penggabungan hanya ditampilkan sebagai pratinjau.
+    Rename {
+        id: String,
+        name: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Daftar entitas yang berbagi nama/alias. Dengan `--apply`, setiap kelompok digabung
+    /// ke usulan entitas yang bertahan (diri subjek, lalu paling sering disebut).
+    Duplicates {
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1337,6 +1352,54 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Entities { cmd } => match cmd {
+            EntitiesCmd::Rename { id, name, apply } => {
+                use memory_extract::curate::{EditStatus, EntityEdit};
+                let edit = EntityEdit { name: Some(name), merge: apply, ..Default::default() };
+                let o = rt.pipeline.update_entity(&subject, &id, &edit).await?;
+                print(j, &o, || {
+                    let n = |e: &Option<memory_core::model::Entity>| e.as_ref().map(|x| format!("{} ({})", x.name, x.id)).unwrap_or_default();
+                    let mut s = match o.status {
+                        EditStatus::MergeRequired => "[pratinjau] nama sudah dipakai; akan digabung:".to_string(),
+                        EditStatus::Merged => "[selesai] digabung:".to_string(),
+                        EditStatus::Updated => format!("[selesai] {}", n(&o.entity)),
+                        _ => "tidak ada perubahan".to_string(),
+                    };
+                    for r in &o.merges {
+                        s.push_str(&format!("\n  {} -> {}: {} fakta, {} kekerabatan, {} episode", n(&r.from), n(&r.into), r.facts_moved, r.kin_moved, r.episodes_moved));
+                    }
+                    if o.status == EditStatus::MergeRequired {
+                        s.push_str("\nJalankan ulang dengan --apply untuk menggabungkan.");
+                    }
+                    s
+                });
+            }
+            EntitiesCmd::Duplicates { apply } => {
+                let groups = rt.pipeline.duplicate_entities(&subject).await?;
+                let mut merged = Vec::new();
+                if apply {
+                    for g in &groups {
+                        let ids: Vec<String> = g.entities.iter().map(|e| e.id.clone()).collect();
+                        merged.extend(rt.pipeline.merge_duplicate_group(&subject, &ids, Some(&g.survivor), false).await?);
+                    }
+                }
+                let out = serde_json::json!({"groups": groups, "merged": merged.len()});
+                print(j, &out, || {
+                    let mut s = format!("{} kelompok nama kembar", groups.len());
+                    for g in &groups {
+                        s.push_str(&format!("\n* {}", g.keys.join(", ")));
+                        for e in &g.entities {
+                            let mark = if e.id == g.survivor { "bertahan" } else { "diserap " };
+                            s.push_str(&format!("\n    [{mark}] {:?}\t{}\t{} ({} sebutan)", e.kind, e.id, e.name, e.mention_count));
+                        }
+                    }
+                    if apply {
+                        s.push_str(&format!("\n{} entitas digabung.", merged.len()));
+                    } else if !groups.is_empty() {
+                        s.push_str("\nJalankan ulang dengan --apply untuk menggabungkan semua kelompok.");
+                    }
+                    s
+                });
+            }
             EntitiesCmd::Find { query, limit } => {
                 let list = rt.pipeline.find_entities(&subject, &query, None, limit).await?;
                 print(j, &list, || {

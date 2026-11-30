@@ -134,6 +134,8 @@ pub struct SyncReport {
     pub pushed: bool,
     pub embedded: u64,
     pub pending_embed: u64,
+    /// Entitas tergabung yang rujukannya dialihkan ke entitas tujuan setelah impor.
+    pub repointed: u64,
     pub warnings: Vec<String>,
 }
 
@@ -409,7 +411,7 @@ async fn run(rt: &Runtime, dir: &Path, settings: &SyncSettings, st: &mut SyncSta
         }
     }
     rep.source_files_in += copy_missing(&dir.join("sources"), &rt.vault.sources_dir())?;
-    embed_pending(rt, st, rep).await;
+    finish_import(rt, st, rep).await;
     push(rt, dir, settings, pass.as_deref(), st, rep).await?;
     rep.source_files_out += copy_missing(&rt.vault.sources_dir(), &dir.join("sources"))?;
     Ok(())
@@ -497,6 +499,11 @@ async fn apply_row(rt: &Runtime, table: &str, remote: &Value, st: &mut SyncState
         } else {
             merge(l, remote)
         };
+        match table {
+            "entity" => reconcile_entity(l, remote, &mut row),
+            "kin" => reconcile_kin(l, remote, &mut row),
+            _ => {}
+        }
         if same(l, &row) {
             // Versi lokal sudah mencakup semuanya; dikirim balik saat push.
             rep.kept_local += 1;
@@ -529,6 +536,79 @@ pub(crate) fn local_is_newer(local: &Value, remote: &Value) -> bool {
         (Some(_), None) => true,
         _ => false,
     }
+}
+
+/// Aturan tambahan saat dua versi entitas digabung. `updated_at` entitas ikut berubah setiap
+/// kali pipeline menaikkan `mention_count`, jadi tidak cukup untuk melindungi hasil kurasi:
+/// - status `merged` lengket: entitas yang sudah digabung di satu perangkat tidak hidup lagi;
+/// - nama/jenis/deskripsi/alias-terhapus diambil dari versi dengan `curated_at` terbaru;
+/// - alias yang dihapus pengguna disaring dari gabungan daftar alias, dan `alias_keys`
+///   dihitung ulang agar pencarian nama sesuai isi akhir.
+pub(crate) fn reconcile_entity(local: &Value, remote: &Value, row: &mut Value) {
+    let merged = |v: &Value| v["status"].as_str() == Some("merged") && v["merged_into"].as_str().is_some_and(|s| !s.is_empty());
+    let merged_src = match (merged(local), merged(remote)) {
+        (true, true) => Some(if local_is_newer(local, remote) { local } else { remote }),
+        (true, false) => Some(local),
+        (false, true) => Some(remote),
+        (false, false) => None,
+    };
+    if let Some(m) = merged_src {
+        row["status"] = m["status"].clone();
+        row["merged_into"] = m["merged_into"].clone();
+    }
+    let curated = |v: &Value| v["curated_at"].as_str().unwrap_or("").to_string();
+    let cur = if curated(local) >= curated(remote) { local } else { remote };
+    if !curated(cur).is_empty()
+        && let Some(o) = row.as_object_mut()
+    {
+        for k in ["name", "kind", "description", "curated_at", "removed_aliases"] {
+            match cur.get(k).filter(|v| !v.is_null()) {
+                Some(v) => {
+                    o.insert(k.to_string(), v.clone());
+                }
+                None => {
+                    o.remove(k);
+                }
+            }
+        }
+    }
+    let name = row["name"].as_str().unwrap_or("").to_string();
+    let removed: Vec<String> = row["removed_aliases"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    let name_key = memory_core::text::normalize(&name);
+    let mut aliases: Vec<String> = Vec::new();
+    for a in row["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let k = memory_core::text::normalize(a);
+        if !k.is_empty() && k != name_key && !removed.contains(&k) && !aliases.iter().any(|x| memory_core::text::normalize(x) == k) {
+            aliases.push(a.to_string());
+        }
+    }
+    row["alias_keys"] = serde_json::json!(memory_store::alias_keys(&name, &aliases));
+    row["aliases"] = serde_json::json!(aliases);
+}
+
+/// Tombstone kekerabatan (`retracted`) lengket: edge yang ditarik di satu perangkat (kembar
+/// atau ke diri sendiri setelah merge) tidak hidup lagi dari versi perangkat lain.
+pub(crate) fn reconcile_kin(local: &Value, remote: &Value, row: &mut Value) {
+    if local["retracted"] == Value::Bool(true) || remote["retracted"] == Value::Bool(true) {
+        row["retracted"] = Value::Bool(true);
+    }
+}
+
+/// Setelah impor: alihkan rujukan ke entitas yang di sini sudah `merged` (ditulis perangkat
+/// lain yang belum tahu merge itu), lalu hitung embedding yang tertunda.
+pub(crate) async fn finish_import(rt: &Runtime, st: &mut SyncState, rep: &mut SyncReport) {
+    match rt.store.stale_entity_refs().await {
+        Ok(pairs) => {
+            for (from, into) in pairs {
+                match rt.store.repoint_entity(&from, &into).await {
+                    Ok(()) => rep.repointed += 1,
+                    Err(e) => rep.warnings.push(format!("alihkan rujukan entitas {from}: {e}")),
+                }
+            }
+        }
+        Err(e) => rep.warnings.push(format!("cek rujukan entitas tergabung: {e}")),
+    }
+    embed_pending(rt, st, rep).await;
 }
 
 /// Bentuk baku untuk perbandingan: field `null` = tidak ada, daftar nilai

@@ -286,8 +286,14 @@ impl Pipeline {
             return Ok(());
         }
         let found = self.store.entities_by_alias(subject, project).await?.into_iter().find(|e| e.kind == memory_core::model::EntityKind::Project);
+        let key = memory_core::text::normalize(alias);
+        // Nama unik per subjek: alias yang sudah milik entitas lain, atau yang sengaja
+        // dihapus pengguna, tidak ditempelkan lagi.
+        let owners = self.store.entities_by_alias(subject, alias).await?;
         if let Some(mut e) = found
-            && !e.aliases.iter().any(|a| a.eq_ignore_ascii_case(alias))
+            && !e.aliases.iter().any(|a| memory_core::text::normalize(a) == key)
+            && !e.removed_aliases.contains(&key)
+            && !owners.iter().any(|o| o.id != e.id)
         {
             e.aliases.push(alias.to_string());
             self.store.put_entity(&e, None).await?;

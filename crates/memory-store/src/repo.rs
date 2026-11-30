@@ -655,24 +655,60 @@ impl Store {
         Ok(())
     }
 
+    /// Entitas `merged` yang masih dirujuk fakta/kekerabatan/episode, beserta tujuan akhirnya.
+    /// Terjadi setelah sync: perangkat lain menulis rujukan ke entitas yang di sini sudah digabung.
+    pub async fn stale_entity_refs(&self) -> Result<Vec<(String, String)>> {
+        let merged: Vec<Value> = self
+            .rows("SELECT id, merged_into FROM entity WHERE status = 'merged' AND merged_into != NONE;", binds! {})
+            .await?;
+        let ids: Vec<String> = merged.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for r in self
+            .rows("SELECT entity_id, object_entity FROM fact WHERE entity_id IN $ids OR object_entity IN $ids;", binds! {"ids" => &ids})
+            .await?
+        {
+            used.extend(["entity_id", "object_entity"].iter().filter_map(|k| r[*k].as_str().map(str::to_string)));
+        }
+        for k in self.rows_as::<Kin>("SELECT * FROM kin WHERE from IN $ids OR to IN $ids;", binds! {"ids" => &ids}).await? {
+            used.insert(k.from);
+            used.insert(k.to);
+        }
+        for r in self.rows("SELECT entity_ids FROM episode WHERE entity_ids CONTAINSANY $ids;", binds! {"ids" => &ids}).await? {
+            used.extend(r["entity_ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)));
+        }
+        let mut out = Vec::new();
+        for id in ids.into_iter().filter(|i| used.contains(i)) {
+            if let Some(target) = self.resolve_entity(&id).await?
+                && target.id != id
+                && target.status != EntityStatus::Merged
+            {
+                out.push((id, target.id));
+            }
+        }
+        Ok(out)
+    }
+
     // -------------------------------------------------------------------- kin
     pub async fn put_kin(&self, k: &Kin) -> Result<()> {
         self.upsert("kin", &k.id, k, None).await
     }
 
     pub async fn kin_for_subject(&self, subject: &str) -> Result<Vec<Kin>> {
-        self.rows_as("SELECT * FROM kin WHERE subject = $s ORDER BY id;", binds! {"s" => subject}).await
+        self.rows_as("SELECT * FROM kin WHERE subject = $s AND retracted != true ORDER BY id;", binds! {"s" => subject}).await
     }
 
     pub async fn kin_touching(&self, entity_id: &str) -> Result<Vec<Kin>> {
-        self.rows_as("SELECT * FROM kin WHERE from = $e OR to = $e ORDER BY id;", binds! {"e" => entity_id}).await
+        self.rows_as("SELECT * FROM kin WHERE (from = $e OR to = $e) AND retracted != true ORDER BY id;", binds! {"e" => entity_id}).await
     }
 
     pub async fn kin_touching_any(&self, entity_ids: &[String]) -> Result<Vec<Kin>> {
         if entity_ids.is_empty() {
             return Ok(vec![]);
         }
-        self.rows_as("SELECT * FROM kin WHERE from IN $eids OR to IN $eids ORDER BY id;", binds! {"eids" => entity_ids}).await
+        self.rows_as("SELECT * FROM kin WHERE (from IN $eids OR to IN $eids) AND retracted != true ORDER BY id;", binds! {"eids" => entity_ids}).await
     }
 
     // ------------------------------------------------------------- reflective

@@ -93,19 +93,42 @@ impl<'a> Resolver<'a> {
         id
     }
 
-    fn add_aliases(e: &mut Entity, names: &[&str]) -> bool {
-        let mut changed = false;
+    /// Tambahkan sebutan sebagai alias `e`, kecuali nama yang sudah milik entitas lain
+    /// (nama unik per subjek) atau yang sengaja dihapus pengguna dari entitas ini.
+    async fn add_aliases(&self, e: &mut Entity, names: &[&str]) -> Result<bool> {
+        let own = normalize(&e.name);
+        let mut fresh: Vec<String> = Vec::new();
         for n in names {
             let n = n.trim();
-            if n.is_empty() || normalize(n) == normalize(&e.name) {
+            let k = normalize(n);
+            if k.is_empty() || k == own || e.removed_aliases.contains(&k) || e.aliases.iter().any(|a| normalize(a) == k) || fresh.iter().any(|f| normalize(f) == k) {
                 continue;
             }
-            if !e.aliases.iter().any(|a| normalize(a) == normalize(n)) {
-                e.aliases.push(n.to_string());
+            fresh.push(n.to_string());
+        }
+        if fresh.is_empty() {
+            return Ok(false);
+        }
+        let mut taken: std::collections::HashSet<String> = self
+            .p
+            .store
+            .entities_by_aliases(&self.subject.id, &fresh)
+            .await?
+            .into_iter()
+            .filter(|o| o.id != e.id)
+            .flat_map(|o| memory_store::alias_keys(&o.name, &o.aliases))
+            .collect();
+        for t in self.touched.values().filter(|t| t.entity.id != e.id) {
+            taken.extend(memory_store::alias_keys(&t.entity.name, &t.entity.aliases));
+        }
+        let mut changed = false;
+        for n in fresh {
+            if !taken.contains(&normalize(&n)) {
+                e.aliases.push(n);
                 changed = true;
             }
         }
-        changed
+        Ok(changed)
     }
 
     /// Cari entitas lewat edge kin ke subjek ("Pakde" -> satu-satunya pakde).
@@ -155,7 +178,7 @@ impl<'a> Resolver<'a> {
         if is_self || self.is_self_name(&key) {
             let id = self.self_id.clone();
             if let Some(mut e) = self.load(&id).await? {
-                let changed = !is_self_word(&key) && Self::add_aliases(&mut e, &names);
+                let changed = !is_self_word(&key) && self.add_aliases(&mut e, &names).await?;
                 self.touch(e, false, changed);
             }
             return Ok(id);
@@ -168,14 +191,24 @@ impl<'a> Resolver<'a> {
                     return Ok(self.touch(e, false, false));
                 }
 
-        // 3. Alias persis (termasuk entitas yang baru dibuat di episode ini).
-        for t in self.touched.values() {
-            let keys = memory_store::alias_keys(&t.entity.name, &t.entity.aliases);
-            if names.iter().any(|n| keys.contains(&normalize(n))) && t.entity.kind == kind {
-                let mut e = t.entity.clone();
-                let changed = Self::add_aliases(&mut e, &names);
-                return Ok(self.touch(e, false, changed));
-            }
+        // 3. Nama/alias persis (termasuk entitas yang baru dibuat di episode ini). Nama adalah
+        // identitas: entitas bernama sama dipakai ulang walau jenis tebakan LLM berbeda
+        // (mis. "FOX" sebagai org vs project), jenis yang sama hanya diutamakan.
+        let name_keys: Vec<String> = names.iter().map(|n| normalize(n)).collect();
+        let touched_hit = {
+            let hits: Vec<&Touched> = self
+                .touched
+                .values()
+                .filter(|t| {
+                    let keys = memory_store::alias_keys(&t.entity.name, &t.entity.aliases);
+                    name_keys.iter().any(|k| keys.contains(k))
+                })
+                .collect();
+            hits.iter().find(|t| t.entity.kind == kind).or(hits.first()).map(|t| t.entity.clone())
+        };
+        if let Some(mut e) = touched_hit {
+            let changed = self.add_aliases(&mut e, &names).await?;
+            return Ok(self.touch(e, false, changed));
         }
         let mut candidates: Vec<Entity> = Vec::new();
         for n in &names {
@@ -185,10 +218,23 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        candidates.retain(|c| c.kind == kind && !c.is_self);
-        if candidates.len() == 1 {
-            let mut e = candidates.remove(0);
-            let changed = Self::add_aliases(&mut e, &names);
+        // Alias milik diri subjek (mis. nama panggilan) merujuk diri subjek.
+        if kind == EntityKind::Person
+            && candidates.iter().any(|c| c.is_self)
+            && let Some(mut e) = self.load(&self.self_id.clone()).await?
+        {
+            let changed = self.add_aliases(&mut e, &names).await?;
+            return Ok(self.touch(e, false, changed));
+        }
+        candidates.retain(|c| !c.is_self);
+        let same_kind: Vec<Entity> = candidates.iter().filter(|c| c.kind == kind).cloned().collect();
+        let single = match (same_kind.len(), candidates.len()) {
+            (1, _) => same_kind.into_iter().next(),
+            (0, 1) => candidates.first().cloned(),
+            _ => None,
+        };
+        if let Some(mut e) = single {
+            let changed = self.add_aliases(&mut e, &names).await?;
             return Ok(self.touch(e, false, changed));
         }
 
@@ -207,6 +253,7 @@ impl<'a> Resolver<'a> {
             mention_count: 0,
             episode_ids: vec![],
             created_at: now_rfc3339(),
+            ..Default::default()
         };
         let hits = match self.p.embedder.embed_one(&entity_embed_text(&probe)).await {
             Ok(emb) => self.p.store.vector_index().search("entity", &self.subject.id, &emb, 3, "status != 'merged' AND is_self != true").await?,
@@ -243,7 +290,7 @@ impl<'a> Resolver<'a> {
             match verdict {
                 Adjudication::Same => {
                     let mut e = cand;
-                    let changed = Self::add_aliases(&mut e, &names);
+                    let changed = self.add_aliases(&mut e, &names).await?;
                     return Ok(self.touch(e, false, changed));
                 }
                 Adjudication::Different => {

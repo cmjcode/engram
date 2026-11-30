@@ -408,6 +408,7 @@ mod tests {
             mention_count: 1,
             episode_ids: vec![],
             created_at: String::new(),
+            ..Default::default()
         }
     }
     fn edge<'a>(g: &'a ProjectGraph, from: &str, to: &str, kind: &str) -> Option<&'a GraphEdge> {

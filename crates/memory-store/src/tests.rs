@@ -216,6 +216,7 @@ mod repo_tests {
             mention_count: 2,
             episode_ids: vec![],
             created_at: String::new(),
+            ..Default::default()
         };
         s.put_entity(&e, Some(&[1.0, 0.0, 0.0, 0.0])).await.unwrap();
         assert_eq!(s.entities_by_alias("s", "pakde  KARNO").await.unwrap().len(), 1);

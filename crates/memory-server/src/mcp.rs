@@ -369,26 +369,31 @@ fn all_tools() -> Vec<Value> {
         tool(
             "curate",
             "Curate entities",
-            "Manually curate the knowledge graph. action='find_entities' searches entities by name/alias (query, optional kind). action='merge_entities' merges entity 'from' into 'into' when both are the same thing (e.g. project 'FOXLOGGER' and 'FOX'): aliases, facts, kinship, episodes and project metadata move to 'into', duplicate facts are absorbed, and 'from' is kept as status 'merged' (non-destructive). Run with dry_run=true first to preview; a real merge requires confirm=true.",
+            "Manually curate the knowledge graph. Entity names are unique identities: one name (or alias) = one entity. action='find_entities' searches entities by name/alias (query, optional kind). action='rename_entity' renames entity 'id' to 'name' (optionally replacing 'aliases' or changing 'kind'); the old name becomes an alias. If the new name or an alias already belongs to another entity, the result is a merge preview, and calling again with confirm=true merges them into one ID (the existing owner of the name survives; the subject's own entity always survives). action='create_entity' adds an entity (name, kind); an existing name returns its owner instead. action='find_duplicates' lists groups of entities that share a name/alias. action='merge_entities' merges entity 'from' into 'into' when both are the same thing although named differently: aliases, facts, kinship, episodes and project metadata move to 'into', duplicate facts are absorbed, and 'from' is kept as status 'merged' (non-destructive). Run with dry_run=true first to preview; a real merge requires confirm=true.",
             schema(json!({
                 "subject": subject_prop(),
-                "action": {"type": "string", "enum": ["find_entities", "merge_entities"], "description": "Curation action"},
+                "action": {"type": "string", "enum": ["find_entities", "rename_entity", "create_entity", "find_duplicates", "merge_entities"], "description": "Curation action"},
+                "id": {"type": "string", "description": "rename_entity: ID of the entity to edit"},
+                "name": {"type": "string", "description": "rename_entity/create_entity: the (new) unique name"},
+                "aliases": {"type": "array", "items": {"type": "string"}, "description": "rename_entity: full replacement alias list (omit to keep); create_entity: initial aliases"},
                 "query": {"type": "string", "description": "find_entities: name or alias to search (substring)"},
-                "kind": {"type": "string", "description": "find_entities: optional entity kind filter (person, project, org, component, ...)"},
+                "kind": {"type": "string", "description": "find_entities: optional kind filter; rename_entity/create_entity: entity kind (person, project, org, component, tool, place, event, object, concept)"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "find_entities: max results (default 20)"},
                 "from": {"type": "string", "description": "merge_entities: ID of the entity to absorb"},
                 "into": {"type": "string", "description": "merge_entities: ID of the entity to keep"},
                 "canonical_name": {"type": "string", "description": "merge_entities: optional new canonical name for 'into'; the old name becomes an alias"},
                 "dry_run": {"type": "boolean", "description": "merge_entities: only preview the impact"},
                 "force": {"type": "boolean", "description": "merge_entities: allow merging entities of different kinds"},
-                "confirm": {"type": "boolean", "description": "merge_entities: must be true for a real (non dry-run) merge"}
+                "confirm": {"type": "boolean", "description": "merge_entities: must be true for a real (non dry-run) merge; rename_entity: true to merge when the name is already taken"}
             }), &["action"]),
             json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string"},
                     "entities": {"type": "array", "items": out_schema::<memory_core::model::Entity>()},
-                    "report": out_schema::<memory_extract::curate::MergeReport>()
+                    "report": out_schema::<memory_extract::curate::MergeReport>(),
+                    "outcome": out_schema::<memory_extract::curate::EditOutcome>(),
+                    "duplicates": {"type": "array", "items": out_schema::<memory_extract::curate::DuplicateGroup>()}
                 },
                 "required": ["action"]
             }),
@@ -450,7 +455,64 @@ async fn curate(st: &AppState, subject: &str, args: &Value) -> Result<Value, Str
             }
             Ok(text_result(out, Some(json!({"action": "merge_entities", "report": r}))))
         }
-        _ => Err("action harus 'find_entities' atau 'merge_entities'".into()),
+        Some("rename_entity") => {
+            use memory_extract::curate::{EditStatus, EntityEdit};
+            let id = s("id").ok_or("id wajib diisi")?;
+            let aliases = args["aliases"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+            let edit = EntityEdit {
+                name: s("name"),
+                aliases,
+                kind: s("kind").map(|k| memory_core::model::EntityKind::parse(&k)),
+                description: None,
+                merge: args["confirm"].as_bool() == Some(true),
+            };
+            let o = st.rt.pipeline.update_entity(subject, &id, &edit).await.map_err(|e| e.to_string())?;
+            let mut out = match o.status {
+                EditStatus::MergeRequired => {
+                    let mut t = String::from("Nama/alias sudah dipakai entitas lain. Penggabungan yang akan terjadi:\n");
+                    for r in &o.merges {
+                        let n = |e: &Option<memory_core::model::Entity>| e.as_ref().map(|x| format!("{} [{}]", x.name, x.id)).unwrap_or_default();
+                        t.push_str(&format!("- {} → {}: {} fakta, {} kekerabatan, {} episode\n", n(&r.from), n(&r.into), r.facts_moved, r.kin_moved, r.episodes_moved));
+                    }
+                    t.push_str("Panggil lagi dengan confirm=true untuk menggabungkan.");
+                    t
+                }
+                EditStatus::Merged => format!("Digabung ({} entitas diserap).", o.merges.len()),
+                EditStatus::Updated => "Diperbarui.".into(),
+                _ => "Tidak ada perubahan.".into(),
+            };
+            if let Some(e) = &o.entity {
+                out.push('\n');
+                out.push_str(&entity_line(e));
+            }
+            Ok(text_result(out, Some(json!({"action": "rename_entity", "outcome": o}))))
+        }
+        Some("create_entity") => {
+            let req = memory_extract::curate::EntityCreate {
+                name: s("name").ok_or("name wajib diisi")?,
+                kind: s("kind").map(|k| memory_core::model::EntityKind::parse(&k)).unwrap_or_default(),
+                aliases: args["aliases"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                description: String::new(),
+            };
+            let o = st.rt.pipeline.create_entity(subject, &req).await.map_err(|e| e.to_string())?;
+            let head = if o.status == memory_extract::curate::EditStatus::Exists { "Nama sudah dipakai; entitas yang ada:" } else { "Dibuat:" };
+            let line = o.entity.as_ref().map(entity_line).unwrap_or_default();
+            Ok(text_result(format!("{head}\n{line}"), Some(json!({"action": "create_entity", "outcome": o}))))
+        }
+        Some("find_duplicates") => {
+            let groups = st.rt.pipeline.duplicate_entities(subject).await.map_err(|e| e.to_string())?;
+            let mut out = format!("{} kelompok entitas berbagi nama/alias:\n", groups.len());
+            for g in &groups {
+                out.push_str(&format!("* {} (usulan bertahan: {})\n", g.keys.join(", "), g.survivor));
+                for e in &g.entities {
+                    out.push_str("  ");
+                    out.push_str(&entity_line(e));
+                    out.push('\n');
+                }
+            }
+            Ok(text_result(out, Some(json!({"action": "find_duplicates", "duplicates": groups}))))
+        }
+        _ => Err("action harus 'find_entities', 'rename_entity', 'create_entity', 'find_duplicates', atau 'merge_entities'".into()),
     }
 }
 

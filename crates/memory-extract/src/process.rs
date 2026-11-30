@@ -563,6 +563,7 @@ impl Pipeline {
                         confidence: k.confidence.unwrap_or(0.8).clamp(0.0, 1.0),
                         evidence: vec![],
                         created_at: now.clone(),
+                        retracted: false,
                     },
                 },
             };

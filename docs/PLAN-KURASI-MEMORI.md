@@ -1,6 +1,17 @@
 # Plan: Kurasi Memori Manual (merge, edit, hapus, koreksi)
 
-Status: P0 selesai (2026-11-30) · P1/P2 usulan
+Status: P0 selesai (2026-11-30) · CRUD entitas (nama = identitas) selesai (2026-11-30) · sisa P1/P2 usulan
+
+> **CRUD entitas, nama sebagai identitas** (keputusan pengguna 2026-11-30): nama + alias unik per subjek.
+> Rename ke nama bebas = ID tetap, nama lama jadi alias. Rename/tambah alias ke nama milik entitas lain =
+> merge menjadi satu ID (pemilik nama bertahan; entitas diri subjek selalu bertahan), dengan pratinjau.
+> Terpasang: `update_entity`/`create_entity`/`duplicate_entities`/`merge_duplicate_group` di `curate.rs`;
+> merge transaksional di bawah `subject_lock` (juga jalur review); kin kembar/ke-diri `retracted`; fakta
+> rujukan-diri ditolak; review `entity_merge` yang menggantung dialihkan/ditutup; resolver memakai ulang
+> entitas bernama sama lintas jenis dan tidak menempel alias milik entitas lain; sync: `merged` lengket,
+> field kurasi dari `curated_at` terbaru, `removed_aliases`, `retracted` lengket, rujukan basi dialihkan
+> setelah impor. Ini menyelesaikan 1.1, 1.2, 1.3, dan sebagian 2.5/2.6 di bawah.
+> Belum: unmerge (1.4), edit/tolak fakta (1.5–1.6), forget (1.7), audit log (1.9), hapus/arsip entitas.
 
 > P0 terpasang: `updated_at` + aturan sync, `Pipeline::merge_entities_manual`
 > (`crates/memory-extract/src/curate.rs`), `POST /api/subjects/{s}/entities/merge`,

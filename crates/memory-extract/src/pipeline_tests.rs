@@ -401,6 +401,7 @@ async fn technical_entities_never_become_person_merge_reviews_and_auto_sanitize(
         mention_count: 2,
         episode_ids: vec![],
         created_at: "2026-01-01T00:00:00Z".into(),
+        ..Default::default()
     };
     let e2 = Entity {
         id: "ent_project".into(),
@@ -482,6 +483,7 @@ async fn manual_entity_merge_moves_facts_renames_dedups_and_merges_project_meta(
         mention_count: 3,
         episode_ids: vec!["ep1".into()],
         created_at: "2026-01-01T00:00:00Z".into(),
+        ..Default::default()
     };
     let other = Entity {
         id: "ent_foxlogger".into(),
@@ -588,4 +590,265 @@ async fn manual_entity_merge_moves_facts_renames_dedups_and_merges_project_meta(
 
     // Merge ulang dari entitas yang sudah tergabung ditolak.
     assert!(p.merge_entities_manual("budi", &MergeEntitiesIn { dry_run: false, ..req }).await.is_err());
+}
+
+// ------------------------------------------------------------- CRUD entitas (nama = identitas)
+
+fn person(id: &str, name: &str, mentions: u32, created: &str) -> Entity {
+    Entity {
+        id: id.into(),
+        subject: "budi".into(),
+        kind: EntityKind::Person,
+        name: name.into(),
+        status: EntityStatus::Confirmed,
+        mention_count: mentions,
+        created_at: created.into(),
+        ..Default::default()
+    }
+}
+
+fn fact_on(id: &str, entity: &str, pred: &str, obj_text: &str, obj_entity: Option<&str>, observed: &str) -> Fact {
+    Fact {
+        id: id.into(),
+        subject: "budi".into(),
+        entity_id: entity.into(),
+        predicate: pred.into(),
+        category: "umum".into(),
+        object_entity: obj_entity.map(str::to_string),
+        object_text: obj_text.into(),
+        kind: FactKind::Fact,
+        exclusive: false,
+        time: memory_core::TimeRef::Unknown,
+        valid_from: None,
+        valid_to: None,
+        ongoing: true,
+        time_confidence: 1.0,
+        observed_at: observed.into(),
+        confidence: 0.8,
+        evidence: vec![Evidence { episode_id: format!("ep_{id}"), quote: id.into() }],
+        status: FactStatus::Active,
+        superseded_by: None,
+        supersedes: None,
+        created_at: observed.into(),
+    }
+}
+
+fn kin_edge(id: &str, from: &str, to: &str, relation: memory_core::kin::KinRelation) -> Kin {
+    Kin {
+        id: id.into(),
+        subject: "budi".into(),
+        from: from.into(),
+        to: to.into(),
+        relation,
+        gender: None,
+        older: None,
+        term: String::new(),
+        lineage: None,
+        inferred: false,
+        confidence: 0.8,
+        evidence: vec![Evidence { episode_id: format!("ep_{id}"), quote: id.into() }],
+        created_at: "2026-01-01T00:00:00Z".into(),
+        retracted: false,
+    }
+}
+
+#[tokio::test]
+async fn rename_to_free_name_keeps_id_relations_and_old_name_as_alias() {
+    use crate::curate::{EditStatus, EntityEdit};
+    let (p, _d) = setup().await;
+    let sid = self_id(&p).await;
+    p.store.put_entity(&person("ent_budi_s", "Budi Santoso", 2, "2026-01-01T00:00:00Z"), None).await.unwrap();
+    p.store.put_fact(&fact_on("f1", &sid, "kenal", "Budi Santoso", Some("ent_budi_s"), "2026-01-01")).await.unwrap();
+
+    let o = p.update_entity("budi", "ent_budi_s", &EntityEdit { name: Some("Pak Budi".into()), ..Default::default() }).await.unwrap();
+    assert_eq!(o.status, EditStatus::Updated);
+    let e = o.entity.unwrap();
+    assert_eq!((e.id.as_str(), e.name.as_str()), ("ent_budi_s", "Pak Budi"), "ID tetap, nama berubah");
+    assert!(e.aliases.contains(&"Budi Santoso".to_string()), "nama lama jadi alias: {:?}", e.aliases);
+    assert!(!e.curated_at.is_empty());
+    assert_eq!(p.store.get_fact("f1").await.unwrap().unwrap().object_entity.as_deref(), Some("ent_budi_s"), "relasi tetap");
+    assert_eq!(p.store.entities_by_alias("budi", "budi santoso").await.unwrap()[0].id, "ent_budi_s");
+
+    // Mengganti kapitalisasi saja tidak menambah alias kembar.
+    let o = p.update_entity("budi", "ent_budi_s", &EntityEdit { name: Some("PAK BUDI".into()), ..Default::default() }).await.unwrap();
+    assert_eq!(o.entity.unwrap().aliases, vec!["Budi Santoso".to_string()]);
+
+    // Menghapus alias diingat (untuk sync), dan alias itu tidak lagi menunjuk entitas ini.
+    let o = p.update_entity("budi", "ent_budi_s", &EntityEdit { aliases: Some(vec![]), ..Default::default() }).await.unwrap();
+    let e = o.entity.unwrap();
+    assert!(e.aliases.is_empty());
+    assert!(e.removed_aliases.contains(&"budi santoso".to_string()));
+    assert!(p.store.entities_by_alias("budi", "Budi Santoso").await.unwrap().is_empty());
+
+    // Tanpa perubahan -> unchanged; nama kosong ditolak.
+    let o = p.update_entity("budi", "ent_budi_s", &EntityEdit { name: Some("PAK BUDI".into()), ..Default::default() }).await.unwrap();
+    assert_eq!(o.status, EditStatus::Unchanged);
+    assert!(p.update_entity("budi", "ent_budi_s", &EntityEdit { name: Some("  ".into()), ..Default::default() }).await.is_err());
+}
+
+#[tokio::test]
+async fn rename_to_taken_name_previews_then_merges_into_one_id_and_keeps_relations_clean() {
+    use crate::curate::{EditStatus, EntityEdit};
+    use memory_core::kin::KinRelation;
+    let (p, _d) = setup().await;
+    let sid = self_id(&p).await;
+    // "Pak Karno" dan "Sukarno" orang yang sama, tercatat dua kali.
+    p.store.put_entity(&person("ent_karno", "Pak Karno", 1, "2026-02-01T00:00:00Z"), None).await.unwrap();
+    let mut sukarno = person("ent_sukarno", "Sukarno", 4, "2026-01-01T00:00:00Z");
+    sukarno.aliases = vec!["Pakde Sukarno".into()];
+    p.store.put_entity(&sukarno, None).await.unwrap();
+    // Fakta kembar, fakta yang menjadi rujukan diri setelah merge, dan fakta unik.
+    p.store.put_fact(&fact_on("f_k1", "ent_karno", "lahir di", "Klaten", None, "2026-02-01")).await.unwrap();
+    p.store.put_fact(&fact_on("f_s1", "ent_sukarno", "lahir di", "Klaten", None, "2026-01-05")).await.unwrap();
+    p.store.put_fact(&fact_on("f_same", "ent_karno", "adalah", "Sukarno", Some("ent_sukarno"), "2026-02-02")).await.unwrap();
+    p.store.put_fact(&fact_on("f_k2", "ent_karno", "bekerja di", "Pertamina", None, "2026-02-03")).await.unwrap();
+    // Kekerabatan: dua edge "pakde dari subjek" (kembar setelah merge) + edge di antara keduanya.
+    p.store.put_kin(&kin_edge("k_karno", "ent_karno", &sid, KinRelation::ParentSibling)).await.unwrap();
+    p.store.put_kin(&kin_edge("k_sukarno", "ent_sukarno", &sid, KinRelation::ParentSibling)).await.unwrap();
+    p.store.put_kin(&kin_edge("k_loop", "ent_karno", "ent_sukarno", KinRelation::Sibling)).await.unwrap();
+
+    // Tanpa merge=true: hanya pratinjau, tidak ada yang ditulis.
+    let edit = EntityEdit { name: Some("sukarno".into()), ..Default::default() };
+    let o = p.update_entity("budi", "ent_karno", &edit).await.unwrap();
+    assert_eq!(o.status, EditStatus::MergeRequired);
+    assert_eq!(o.conflicts.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["ent_sukarno"]);
+    assert_eq!(o.merges.len(), 1);
+    assert!(o.merges[0].dry_run);
+    assert_eq!(o.merges[0].facts_moved, 3);
+    assert_eq!(p.store.get_entity("ent_karno").await.unwrap().unwrap().status, EntityStatus::Confirmed, "pratinjau tidak menulis");
+
+    // Dengan merge=true: pemilik nama ("Sukarno") bertahan dengan nama baru yang diketik.
+    let o = p.update_entity("budi", "ent_karno", &EntityEdit { merge: true, ..edit }).await.unwrap();
+    assert_eq!(o.status, EditStatus::Merged);
+    let s = o.entity.unwrap();
+    assert_eq!(s.id, "ent_sukarno");
+    assert_eq!(s.name, "sukarno");
+    for a in ["Pak Karno", "Pakde Sukarno"] {
+        assert!(s.aliases.iter().any(|x| x == a), "alias {a}: {:?}", s.aliases);
+    }
+    assert_eq!(s.mention_count, 5);
+    let karno = p.store.get_entity("ent_karno").await.unwrap().unwrap();
+    assert_eq!((karno.status, karno.merged_into.as_deref()), (EntityStatus::Merged, Some("ent_sukarno")));
+    // Yang sudah digabung tidak muncul lagi di daftar maupun pencarian nama.
+    let listed: Vec<String> = p.store.list_entities("budi", None, 100, 0).await.unwrap().into_iter().map(|e| e.id).collect();
+    assert!(!listed.contains(&"ent_karno".to_string()));
+    assert_eq!(p.store.entities_by_alias("budi", "Pak Karno").await.unwrap()[0].id, "ent_sukarno");
+
+    // Fakta: pindah, kembar diserap ke yang paling lama, rujukan-diri ditolak.
+    let f_k2 = p.store.get_fact("f_k2").await.unwrap().unwrap();
+    assert_eq!((f_k2.entity_id.as_str(), f_k2.status), ("ent_sukarno", FactStatus::Active));
+    let keep = p.store.get_fact("f_s1").await.unwrap().unwrap();
+    assert_eq!(keep.status, FactStatus::Active);
+    assert_eq!(keep.evidence.len(), 2);
+    let dup = p.store.get_fact("f_k1").await.unwrap().unwrap();
+    assert_eq!((dup.status, dup.superseded_by.as_deref()), (FactStatus::Rejected, Some("f_s1")));
+    assert_eq!(p.store.get_fact("f_same").await.unwrap().unwrap().status, FactStatus::Rejected);
+
+    // Kekerabatan: satu edge pakde (ID deterministik diutamakan), tanpa edge ke diri sendiri.
+    let kin = p.store.kin_for_subject("budi").await.unwrap();
+    assert!(kin.iter().all(|k| k.from != k.to), "tidak ada edge ke diri sendiri: {kin:?}");
+    let pakde: Vec<&Kin> = kin.iter().filter(|k| k.relation == KinRelation::ParentSibling).collect();
+    assert_eq!(pakde.len(), 1, "edge kembar ditarik: {pakde:?}");
+    assert_eq!(pakde[0].from, "ent_sukarno");
+    assert_eq!(pakde[0].evidence.len(), 2, "bukti edge kembar digabung");
+    // Tombstone tetap tersimpan (untuk sync), hanya disembunyikan dari query.
+    let loop_raw: Value = p.store.get("kin", "k_loop").await.unwrap().unwrap();
+    assert_eq!(loop_raw["retracted"], json!(true));
+    assert!(loop_raw["updated_at"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn self_entity_always_survives_a_name_merge() {
+    use crate::curate::{EditStatus, EntityEdit};
+    let (p, _d) = setup().await;
+    let sid = self_id(&p).await;
+    // Entitas lain yang ternyata diri subjek sendiri.
+    p.store.put_entity(&person("ent_jay", "Jayuda", 3, "2026-01-01T00:00:00Z"), None).await.unwrap();
+    p.store.put_fact(&fact_on("f_j", "ent_jay", "tinggal di", "Bandung", None, "2026-01-02")).await.unwrap();
+
+    // Rename entitas lain ke nama subjek: diri subjek yang bertahan.
+    let o = p.update_entity("budi", "ent_jay", &EntityEdit { name: Some("Budi".into()), merge: true, ..Default::default() }).await.unwrap();
+    assert_eq!(o.status, EditStatus::Merged);
+    assert_eq!(o.entity.as_ref().unwrap().id, sid);
+    assert!(o.entity.unwrap().is_self);
+    assert_eq!(p.store.get_fact("f_j").await.unwrap().unwrap().entity_id, sid);
+
+    // Diri subjek tidak boleh diserap atau diubah jenisnya.
+    p.store.put_entity(&person("ent_other", "Andi", 1, "2026-01-01T00:00:00Z"), None).await.unwrap();
+    let o = p.update_entity("budi", &sid, &EntityEdit { name: Some("Andi".into()), merge: true, ..Default::default() }).await.unwrap();
+    assert_eq!(o.entity.as_ref().unwrap().id, sid, "diri subjek menyerap Andi");
+    assert_eq!(p.store.get_entity("ent_other").await.unwrap().unwrap().status, EntityStatus::Merged);
+    assert!(p.update_entity("budi", &sid, &EntityEdit { kind: Some(EntityKind::Org), ..Default::default() }).await.is_err());
+}
+
+#[tokio::test]
+async fn create_is_unique_and_duplicate_groups_can_be_merged() {
+    use crate::curate::{EditStatus, EntityCreate};
+    let (p, _d) = setup().await;
+    let o = p.create_entity("budi", &EntityCreate { name: "FOX".into(), kind: EntityKind::Project, aliases: vec!["FoxLogger".into()], ..Default::default() }).await.unwrap();
+    assert_eq!(o.status, EditStatus::Created);
+    let fox = o.entity.unwrap();
+    // Nama yang sama (beda huruf) atau alias yang sama -> pemilik yang ada.
+    for n in ["fox", "FOXLOGGER"] {
+        let o = p.create_entity("budi", &EntityCreate { name: n.into(), ..Default::default() }).await.unwrap();
+        assert_eq!(o.status, EditStatus::Exists);
+        assert_eq!(o.entity.unwrap().id, fox.id);
+    }
+
+    // Data lama: dua entitas berbagi nama (jenis berbeda), satu lagi lewat alias.
+    let mut a = person("dup_a", "Engram", 5, "2026-01-01T00:00:00Z");
+    a.kind = EntityKind::Project;
+    let mut b = person("dup_b", "engram", 1, "2026-03-01T00:00:00Z");
+    b.kind = EntityKind::Tool;
+    b.aliases = vec!["engram-cli".into()];
+    let mut c = person("dup_c", "Engram CLI", 1, "2026-03-02T00:00:00Z");
+    c.aliases = vec!["engram-cli".into()];
+    for e in [&a, &b, &c] {
+        p.store.put_entity(e, None).await.unwrap();
+    }
+    let groups = p.duplicate_entities("budi").await.unwrap();
+    assert_eq!(groups.len(), 1, "A~B lewat 'engram', B~C lewat 'engram-cli': {groups:?}");
+    let g = &groups[0];
+    assert_eq!(g.entities.len(), 3);
+    assert_eq!(g.survivor, "dup_a", "paling sering disebut");
+    assert!(g.keys.contains(&"engram".to_string()));
+
+    let ids: Vec<String> = g.entities.iter().map(|e| e.id.clone()).collect();
+    let preview = p.merge_duplicate_group("budi", &ids, None, true).await.unwrap();
+    assert!(preview.iter().all(|r| r.dry_run));
+    assert_eq!(p.duplicate_entities("budi").await.unwrap().len(), 1, "pratinjau tidak menulis");
+    let done = p.merge_duplicate_group("budi", &ids, Some("dup_a"), false).await.unwrap();
+    assert_eq!(done.len(), 2);
+    assert!(p.duplicate_entities("budi").await.unwrap().is_empty());
+    let kept = p.store.get_entity("dup_a").await.unwrap().unwrap();
+    assert_eq!(kept.kind, EntityKind::Project, "jenis entitas yang bertahan dipakai");
+    assert!(kept.aliases.iter().any(|x| x == "Engram CLI"));
+}
+
+#[tokio::test]
+async fn approving_a_merge_review_uses_the_same_transactional_merge() {
+    let (p, _d) = setup().await;
+    p.store.put_entity(&person("r_a", "Karno", 1, "2026-01-01T00:00:00Z"), None).await.unwrap();
+    p.store.put_entity(&person("r_b", "Sukarno Hadi", 2, "2026-01-01T00:00:00Z"), None).await.unwrap();
+    p.store.put_fact(&fact_on("rf", "r_a", "hobi", "memancing", None, "2026-01-01")).await.unwrap();
+    // Review lain yang menyebut r_a ikut dialihkan/ditutup.
+    let other = ReviewItem {
+        id: "rev_other".into(),
+        subject: "budi".into(),
+        kind: ReviewKind::EntityMerge,
+        summary: "sama?".into(),
+        targets: vec!["r_a".into(), "r_b".into()],
+        payload: json!({"new": "r_a", "existing": "r_b"}),
+        status: ReviewStatus::Open,
+        note: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        resolved_at: None,
+    };
+    p.store.put_review(&other).await.unwrap();
+    p.merge_entities("r_a", "r_b").await.unwrap();
+    assert_eq!(p.store.get_fact("rf").await.unwrap().unwrap().entity_id, "r_b");
+    let r = p.store.get_review("rev_other").await.unwrap().unwrap();
+    assert_eq!(r.status, ReviewStatus::Approved, "review yang kini membandingkan entitas sama ditutup");
+    // Idempoten: merge ulang dari entitas yang sudah tergabung tidak error.
+    p.merge_entities("r_a", "r_b").await.unwrap();
 }

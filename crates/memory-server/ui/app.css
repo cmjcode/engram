@@ -1543,3 +1543,48 @@ main:has(.page--graph) {
 .hub-table th, .hub-table td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line, rgba(127, 127, 127, 0.2)); vertical-align: top; }
 .hub-key pre { white-space: pre-wrap; word-break: break-all; }
 .proj-hub-login { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+/* People & organizations: CRUD entitas (nama unik = identitas). */
+.ent-editor {
+  display: grid;
+  gap: 8px;
+  max-width: 560px;
+}
+
+.ent-editor label {
+  display: grid;
+  gap: 4px;
+}
+
+.ent-editor input,
+.ent-editor select {
+  width: 100%;
+}
+
+.ent-table td.ent-actions {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.ent-edit-row td {
+  background: var(--accent-soft);
+}
+
+.warn-card {
+  border-color: var(--warn, #c98a00);
+}
+
+.dup-group {
+  border-top: 1px solid var(--line);
+  padding: 8px 0;
+}
+
+.dup-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 2px 0;
+  cursor: pointer;
+}

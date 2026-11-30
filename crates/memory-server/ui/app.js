@@ -311,9 +311,8 @@ async function showEntity(id) {
     ${w.history.length ? `<h3>${t("History")}</h3>${w.history.map(factLine).join("")}` : ""}
     ${kin ? `<h3>${t("Kinship")}</h3><ul>${kin}</ul>` : ""}
     ${["person", "org", "project"].includes(e.kind) ? `<div class="row"><button id="briefing-btn">${icon("book")} ${t("Briefing before meeting/working")}</button></div><pre class="src" id="briefing" hidden></pre>` : ""}
-    ${e.is_self ? "" : `<div class="row"><button id="merge-btn">${icon("link")} ${t("Merge into…")}</button></div>
-    <div id="merge-box" hidden><p class="small muted">${t("Pick the entity that is the same as {name}. Its facts, aliases, and stories move there; this entity is kept as merged.", { name: esc(e.name) })}</p>
-    <input id="merge-q" type="search" placeholder="${esc(t("Search name or alias"))}"><div id="merge-results"></div></div>`}
+    <div class="row"><button id="ent-edit-btn">${icon("edit")} ${t("Edit")}</button></div>
+    <div id="ent-edit-box" hidden></div>
     <h3>${t("Stories ({n})", { n: w.episodes.length })}</h3>
     ${w.episodes.map((ep) => `<div class="tl-item" data-ep="${esc(ep.id)}"><span class="tl-time">${esc(ep.time)}</span><span>${esc(ep.title || ep.excerpt)}</span></div>`).join("") || `<p class="muted">${t("Nothing yet.")}</p>`}`);
   const bb = $("#briefing-btn");
@@ -328,51 +327,76 @@ async function showEntity(id) {
     const pre = $("#briefing"); pre.textContent = text; pre.hidden = false;
     copyText(text, t("Briefing copied"));
   };
-  const mb = $("#merge-btn");
-  if (mb) mb.onclick = () => {
-    $("#merge-box").hidden = false;
-    const q = $("#merge-q");
-    q.value = e.name;
-    q.focus();
-    let timer;
-    const search = async () => {
-      const term = q.value.trim();
-      const box = $("#merge-results");
-      if (!term) { box.innerHTML = ""; return; }
-      const list = (await api(`/api/subjects/${S()}/entities?q=${encodeURIComponent(term)}&limit=20`)).filter((x) => x.id !== e.id);
-      box.innerHTML = list.map((x) => `<div class="tl-item merge-pick" data-into="${esc(x.id)}"><span class="badge">${esc(x.kind)}</span><span><b>${esc(x.name)}</b>${x.aliases.length ? ` <span class="small muted">${esc(x.aliases.join(", "))}</span>` : ""}</span></div>`).join("") || `<p class="muted">${t("Nothing yet.")}</p>`;
-      box.querySelectorAll(".merge-pick").forEach((el) => { el.onclick = () => mergeEntity(e, el.dataset.into); });
-    };
-    q.oninput = () => { clearTimeout(timer); timer = setTimeout(() => search().catch((err) => toast(err.message)), 250); };
-    search().catch((err) => toast(err.message));
+  const eb = $("#ent-edit-btn");
+  if (eb) eb.onclick = () => {
+    const box = $("#ent-edit-box");
+    box.hidden = false;
+    eb.hidden = true;
+    entityEditor(box, e, (r) => showEntity(r.entity?.id || e.id), () => { box.hidden = true; eb.hidden = false; });
   };
 }
 
-// Gabungkan entitas `from` ke `intoId`: pratinjau (dry run) dulu, lalu konfirmasi di halaman
-// (WebView desktop tidak menampilkan dialog `confirm()`).
-async function mergeEntity(from, intoId) {
-  const url = `/api/subjects/${S()}/entities/merge`;
-  const body = { from: from.id, into: intoId, force: true };
-  const box = $("#merge-results");
-  try {
-    const p = await api(url, { method: "POST", json: Object.assign({ dry_run: true }, body) });
-    const msg = t("Merge \"{from}\" into \"{into}\"? {facts} facts, {episodes} stories, and {kin} kinship links move; {dups} duplicate facts are absorbed.", {
-      from: from.name, into: p.into?.name || intoId, facts: p.facts_moved, episodes: p.episodes_moved, kin: p.kin_moved, dups: p.facts_deduped,
-    });
-    box.innerHTML = `<div class="card"><p>${esc(msg)}</p><div class="row"><button class="primary" id="merge-ok">${icon("check")} ${t("Merge")}</button><button id="merge-cancel">${icon("x")} ${t("Cancel")}</button></div></div>`;
-    $("#merge-cancel").onclick = () => { box.innerHTML = ""; };
-    $("#merge-ok").onclick = async () => {
-      try {
-        const r = await api(url, { method: "POST", json: body });
-        toast(t("Merged into {name}", { name: r.into?.name || intoId }));
-        showEntity(intoId);
-      } catch (err) {
-        toast(err.message);
+const ENTITY_KINDS = ["person", "org", "project", "component", "tool", "place", "event", "object", "concept"];
+const kindLabel = (k) => ({ person: t("People"), project: t("Projects & services"), component: t("Components & files"), tool: t("Tools & technology"), place: t("Places"), org: t("Organizations"), event: t("Events"), object: t("Objects"), concept: t("Concepts") }[k] || k);
+const splitAliases = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
+
+// Editor entitas (nama, alias, jenis). Nama adalah identitas: bila nama/alias baru sudah dipakai
+// entitas lain, server membalas `merge_required` beserta pratinjau, dan pengguna mengonfirmasi
+// penggabungan di halaman (WebView desktop tidak menampilkan dialog `confirm()`).
+function entityEditor(box, e, onDone, onCancel) {
+  box.innerHTML = `<div class="ent-editor">
+      <label class="small muted">${t("Name")}<input type="text" class="ee-name" value="${esc(e.name)}"></label>
+      <label class="small muted">${t("Aliases (comma-separated)")}<input type="text" class="ee-aliases" value="${esc(e.aliases.join(", "))}"></label>
+      <label class="small muted">${t("Kind")}<select class="ee-kind" ${e.is_self ? "disabled" : ""}>${ENTITY_KINDS.map((k) => `<option value="${k}" ${k === e.kind ? "selected" : ""}>${esc(kindLabel(k))}</option>`).join("")}</select></label>
+      <div class="row"><button class="primary ee-save">${icon("check")} ${t("Save")}</button><button class="ee-cancel">${icon("x")} ${t("Cancel")}</button></div>
+      <p class="small muted">${t("Names are unique. Renaming to a name that already exists merges both into one entity.")}</p>
+      <div class="ee-confirm"></div>
+    </div>`;
+  const nameIn = $(".ee-name", box), aliasIn = $(".ee-aliases", box), kindIn = $(".ee-kind", box), confirmBox = $(".ee-confirm", box);
+  const body = () => {
+    const b = {};
+    const name = nameIn.value.trim();
+    if (name !== e.name) b.name = name;
+    const aliases = splitAliases(aliasIn.value);
+    if (aliases.join("\u0001") !== e.aliases.join("\u0001")) b.aliases = aliases;
+    if (!e.is_self && kindIn.value !== e.kind) b.kind = kindIn.value;
+    return b;
+  };
+  const url = `/api/subjects/${S()}/entities/${encodeURIComponent(e.id)}`;
+  const save = async (merge) => {
+    const b = body();
+    if (!Object.keys(b).length) { onCancel(); return; }
+    if (b.name === "") { toast(t("Name cannot be empty")); return; }
+    try {
+      const r = await api(url, { method: "PATCH", json: Object.assign({ merge }, b) });
+      if (r.status === "merge_required") {
+        const lines = r.merges.map((m) => `<li>${esc(t("\"{from}\" into \"{into}\": {facts} facts, {episodes} stories, {kin} kinship links", {
+          from: m.from?.name || "?", into: m.into?.name || "?", facts: m.facts_moved, episodes: m.episodes_moved, kin: m.kin_moved,
+        }))}</li>`).join("");
+        confirmBox.innerHTML = `<div class="card warn-card"><p>${icon("alert")} ${esc(t("The name is already used by: {names}. Merge them into one entity?", { names: r.conflicts.map((c) => `${c.name} (${kindLabel(c.kind)})`).join(", ") }))}</p>
+          <ul class="small">${lines}</ul>
+          <div class="row"><button class="primary ee-merge">${icon("link")} ${t("Merge")}</button><button class="ee-merge-cancel">${icon("x")} ${t("Cancel")}</button></div></div>`;
+        $(".ee-merge", confirmBox).onclick = () => save(true);
+        $(".ee-merge-cancel", confirmBox).onclick = () => { confirmBox.innerHTML = ""; };
+        return;
       }
+      if (r.status === "merged") toast(t("Merged into {name}", { name: r.entity?.name || "" }));
+      else if (r.status === "updated") toast(t("Saved"));
+      onDone(r);
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  $(".ee-save", box).onclick = () => save(false);
+  $(".ee-cancel", box).onclick = () => onCancel();
+  for (const input of [nameIn, aliasIn]) {
+    input.onkeydown = (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); save(false); }
+      if (ev.key === "Escape") { ev.preventDefault(); onCancel(); }
     };
-  } catch (err) {
-    toast(err.message);
   }
+  nameIn.focus();
+  nameIn.select();
 }
 
 // Detail sesi: alur giliran (prompt -> tool -> observasi -> jawaban) + handoff.
@@ -1179,7 +1203,12 @@ async function viewTimeline(el) {
 }
 
 async function viewPeople(el) {
-  const [tree, ents] = await Promise.all([api(`/api/subjects/${S()}/family`), api(`/api/subjects/${S()}/entities?limit=500`)]);
+  const [tree, ents0, dups0] = await Promise.all([
+    api(`/api/subjects/${S()}/family`),
+    api(`/api/subjects/${S()}/entities?limit=1000`),
+    api(`/api/subjects/${S()}/entities/duplicates`).catch(() => []),
+  ]);
+  let ents = ents0, dups = dups0;
   const self = tree.nodes.find((n) => n.is_self);
   const rel = new Map();
   if (self) for (const e of tree.edges) if (e.to === self.id && !rel.has(e.from)) rel.set(e.from, e);
@@ -1199,7 +1228,6 @@ async function viewPeople(el) {
   }
   const order = Object.keys(rows).map(Number).sort((a, b) => b - a);
   const person = ({ n, e }) => `<div class="person ${e.inferred ? "inferred" : ""}" data-entity="${esc(n.id)}"><b>${esc(n.name)}</b><small>${esc(e.label)}</small></div>`;
-  const kinds = { person: t("People"), project: t("Projects & services"), component: t("Components & files"), tool: t("Tools & technology"), place: t("Places"), org: t("Organizations"), event: t("Events"), object: t("Objects"), concept: t("Concepts") };
   el.innerHTML = `<h1>${t("Entities & relations")}</h1>
     <div class="card">
       ${order.filter((l) => l > 0).map((l) => `<div class="tree-gen">${rows[l].map(person).join("")}</div>`).join("")}
@@ -1207,18 +1235,115 @@ async function viewPeople(el) {
       ${order.filter((l) => l < 0).map((l) => `<div class="tree-gen">${rows[l].map(person).join("")}</div>`).join("")}
       ${tree.edges.length ? `<p class="muted small">${t("Dashed boxes = inferred relations (derived from other relations).")}</p>` : `<p class="empty">${t("No family relations yet.")}</p>`}
     </div>
-    <div class="row"><input type="search" id="ent-q" placeholder="${t("Filter names...")}"></div>
+    <div id="ent-dups"></div>
+    <div class="row">
+      <input type="search" id="ent-q" placeholder="${t("Filter names...")}">
+      <select id="ent-kind"><option value="">${t("All kinds")}</option>${ENTITY_KINDS.map((k) => `<option value="${k}">${esc(kindLabel(k))}</option>`).join("")}</select>
+      <button id="ent-add">${icon("plus")} ${t("Add")}</button>
+    </div>
+    <div id="ent-new" hidden class="card"></div>
     <div id="ent-list"></div>`;
-  const entQ = $("#ent-q", el), entList = $("#ent-list", el);
+  const entQ = $("#ent-q", el), entKind = $("#ent-kind", el), entList = $("#ent-list", el), dupBox = $("#ent-dups", el), newBox = $("#ent-new", el);
+  const reload = async () => {
+    [ents, dups] = await Promise.all([
+      api(`/api/subjects/${S()}/entities?limit=1000`),
+      api(`/api/subjects/${S()}/entities/duplicates`).catch(() => []),
+    ]);
+    drawDups();
+    draw();
+  };
+
+  const drawDups = () => {
+    if (!dups.length) { dupBox.innerHTML = ""; return; }
+    dupBox.innerHTML = `<div class="card warn-card"><h2>${icon("alert")} ${t("Duplicate names ({n})", { n: dups.length })}</h2>
+      <p class="small muted">${t("These entities share a name or alias. Names are unique, so each group should become one entity. Pick the one to keep.")}</p>
+      ${dups.map((g, gi) => `<div class="dup-group" data-gi="${gi}">
+        <div class="small"><b>${esc(g.keys.join(", "))}</b></div>
+        ${g.entities.map((x) => `<label class="dup-pick"><input type="radio" name="dup-${gi}" value="${esc(x.id)}" ${x.id === g.survivor ? "checked" : ""}>
+          <a class="cite" data-entity="${esc(x.id)}"><b>${esc(x.name)}</b></a> <span class="badge">${esc(kindLabel(x.kind))}</span>
+          <span class="small muted">${esc(x.aliases.join(", "))}</span> <span class="small">${t("{n} stories", { n: x.mention_count })}</span></label>`).join("")}
+        <div class="row"><button class="dup-merge">${icon("link")} ${t("Merge into selected")}</button></div>
+      </div>`).join("")}</div>`;
+    dupBox.querySelectorAll(".dup-group").forEach((box) => {
+      const g = dups[Number(box.dataset.gi)];
+      $(".dup-merge", box).onclick = async () => {
+        const survivor = box.querySelector("input[type=radio]:checked")?.value || g.survivor;
+        try {
+          const r = await api(`/api/subjects/${S()}/entities/duplicates`, { method: "POST", json: { ids: g.entities.map((x) => x.id), survivor } });
+          toast(t("Merged {n} entities", { n: r.length }));
+          await reload();
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    });
+    bindCites(dupBox);
+  };
+
   const draw = () => {
-    const q = entQ.value.toLowerCase();
-    const list = ents.filter((e) => !q || e.name.toLowerCase().includes(q) || e.aliases.some((a) => a.toLowerCase().includes(q)));
+    const q = entQ.value.toLowerCase(), kind = entKind.value;
+    const list = ents.filter((e) => (!kind || e.kind === kind) && (!q || e.name.toLowerCase().includes(q) || e.aliases.some((a) => a.toLowerCase().includes(q))));
     const by = {};
     for (const e of list) (by[e.kind] ||= []).push(e);
-    entList.innerHTML = Object.entries(by).map(([k, xs]) => `<h2>${kinds[k] || k} (${xs.length})</h2><table>${xs.map((e) => `<tr data-entity="${esc(e.id)}" style="cursor:pointer"><td><b>${esc(e.name)}</b> ${e.status === "provisional" ? `<span class="badge warn">${t("mentioned once")}</span>` : ""}</td><td class="small muted">${esc(e.aliases.join(", "))}</td><td class="small">${t("{n} stories", { n: e.mention_count })}</td></tr>`).join("")}</table>`).join("");
+    entList.innerHTML = Object.entries(by).map(([k, xs]) => `<h2>${esc(kindLabel(k))} (${xs.length})</h2><table class="ent-table">
+      <thead><tr><th>${t("Name")}</th><th>${t("Aliases")}</th><th>${t("Stories")}</th><th></th></tr></thead><tbody>
+      ${xs.map((e) => `<tr data-row="${esc(e.id)}">
+        <td><a class="cite" data-entity="${esc(e.id)}"><b>${esc(e.name)}</b></a> ${e.is_self ? `<span class="badge">${t("subject")}</span>` : ""}${e.status === "provisional" ? `<span class="badge warn">${t("mentioned once")}</span>` : ""}</td>
+        <td class="small muted">${esc(e.aliases.join(", "))}</td>
+        <td class="small">${t("{n} stories", { n: e.mention_count })}</td>
+        <td class="ent-actions"><button class="small ent-edit" data-id="${esc(e.id)}" title="${esc(t("Edit"))}" aria-label="${esc(t("Edit"))}">${icon("edit")}</button></td>
+      </tr>`).join("")}</tbody></table>`).join("") || `<p class="empty">${t("Nothing yet.")}</p>`;
+    entList.querySelectorAll(".ent-edit").forEach((b) => {
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        const e = ents.find((x) => x.id === b.dataset.id);
+        const tr = b.closest("tr");
+        const edit = document.createElement("tr");
+        edit.className = "ent-edit-row";
+        edit.innerHTML = `<td colspan="4"></td>`;
+        tr.after(edit);
+        tr.hidden = true;
+        entityEditor(edit.firstChild, e, () => reload().catch((err) => toast(err.message)), () => { edit.remove(); tr.hidden = false; });
+      };
+    });
     bindCites(entList);
   };
+
+  $("#ent-add", el).onclick = () => {
+    newBox.hidden = false;
+    newBox.innerHTML = `<div class="ent-editor">
+      <label class="small muted">${t("Name")}<input type="text" class="en-name"></label>
+      <label class="small muted">${t("Kind")}<select class="en-kind">${ENTITY_KINDS.map((k) => `<option value="${k}" ${k === (entKind.value || "person") ? "selected" : ""}>${esc(kindLabel(k))}</option>`).join("")}</select></label>
+      <label class="small muted">${t("Aliases (comma-separated)")}<input type="text" class="en-aliases"></label>
+      <div class="row"><button class="primary en-save">${icon("check")} ${t("Add")}</button><button class="en-cancel">${icon("x")} ${t("Cancel")}</button></div>
+    </div>`;
+    const nameIn = $(".en-name", newBox);
+    const close = () => { newBox.hidden = true; newBox.innerHTML = ""; };
+    const save = async () => {
+      const name = nameIn.value.trim();
+      if (!name) { toast(t("Name cannot be empty")); return; }
+      try {
+        const r = await api(`/api/subjects/${S()}/entities`, { method: "POST", json: { name, kind: $(".en-kind", newBox).value, aliases: splitAliases($(".en-aliases", newBox).value) } });
+        if (r.status === "exists") toast(t("\"{name}\" already exists", { name: r.entity?.name || name }));
+        else toast(t("Saved"));
+        close();
+        await reload();
+        if (r.status === "exists" && r.entity) showEntity(r.entity.id);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+    $(".en-save", newBox).onclick = save;
+    $(".en-cancel", newBox).onclick = close;
+    nameIn.onkeydown = (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); save(); }
+      if (ev.key === "Escape") { ev.preventDefault(); close(); }
+    };
+    nameIn.focus();
+  };
   entQ.oninput = draw;
+  entKind.onchange = draw;
+  drawDups();
   draw();
   bindCites(el);
 }

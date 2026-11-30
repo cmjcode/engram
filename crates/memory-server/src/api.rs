@@ -45,9 +45,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/subjects/{s}/projects/share", get(project_share_get).post(project_share_post))
         .route("/api/sessions/{id}", get(session_detail))
         .route("/api/subjects/{s}/stream", get(stream_items))
-        .route("/api/subjects/{s}/entities", get(entities))
+        .route("/api/subjects/{s}/entities", get(entities).post(entity_create))
         .route("/api/subjects/{s}/entities/merge", post(entities_merge))
-        .route("/api/subjects/{s}/entities/{id}", get(entity))
+        .route("/api/subjects/{s}/entities/duplicates", get(entity_duplicates).post(entity_duplicates_merge))
+        .route("/api/subjects/{s}/entities/{id}", get(entity).patch(entity_update))
         .route("/api/subjects/{s}/facts", get(facts))
         .route("/api/subjects/{s}/kin", get(kin))
         .route("/api/subjects/{s}/family", get(family))
@@ -367,6 +368,59 @@ async fn entities_merge(
         Err(memory_extract::ExtractError::Invalid(m)) => Err(ApiError::BadRequest(m)),
         Err(e) => Err(e.into()),
     }
+}
+
+fn curate_err(e: memory_extract::ExtractError) -> ApiError {
+    match e {
+        memory_extract::ExtractError::Invalid(m) => ApiError::BadRequest(m),
+        e => e.into(),
+    }
+}
+
+/// Buat entitas. Nama unik: bila sudah dipakai, kembalikan pemiliknya (`status=exists`).
+async fn entity_create(
+    State(st): State<AppState>,
+    Path(s): Path<String>,
+    Json(b): Json<memory_extract::curate::EntityCreate>,
+) -> ApiResult<memory_extract::curate::EditOutcome> {
+    check(&s)?;
+    st.rt.pipeline.create_entity(&s, &b).await.map(Json).map_err(curate_err)
+}
+
+/// Ubah nama/alias/jenis/deskripsi. Nama milik entitas lain -> `status=merge_required`
+/// (pratinjau); kirim ulang dengan `merge=true` untuk menggabungkan menjadi satu ID.
+async fn entity_update(
+    State(st): State<AppState>,
+    Path((s, id)): Path<(String, String)>,
+    Json(b): Json<memory_extract::curate::EntityEdit>,
+) -> ApiResult<memory_extract::curate::EditOutcome> {
+    check(&s)?;
+    st.rt.pipeline.update_entity(&s, &id, &b).await.map(Json).map_err(curate_err)
+}
+
+/// Kelompok entitas yang berbagi nama/alias (melanggar aturan nama unik).
+async fn entity_duplicates(State(st): State<AppState>, Path(s): Path<String>) -> ApiResult<Vec<memory_extract::curate::DuplicateGroup>> {
+    check(&s)?;
+    st.rt.pipeline.duplicate_entities(&s).await.map(Json).map_err(curate_err)
+}
+
+#[derive(Deserialize)]
+struct DuplicateMergeIn {
+    ids: Vec<String>,
+    #[serde(default)]
+    survivor: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Gabungkan satu kelompok nama kembar ke `survivor` (atau usulan otomatis).
+async fn entity_duplicates_merge(
+    State(st): State<AppState>,
+    Path(s): Path<String>,
+    Json(b): Json<DuplicateMergeIn>,
+) -> ApiResult<Vec<memory_extract::curate::MergeReport>> {
+    check(&s)?;
+    st.rt.pipeline.merge_duplicate_group(&s, &b.ids, b.survivor.as_deref(), b.dry_run).await.map(Json).map_err(curate_err)
 }
 
 async fn entity(

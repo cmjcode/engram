@@ -104,6 +104,7 @@ impl Pipeline {
                 mention_count: 0,
                 episode_ids: vec![],
                 created_at: memory_core::ids::now_rfc3339(),
+                ..Default::default()
             };
             // Membuat subjek tidak boleh gagal hanya karena server embedding mati.
             // Tanpa vektor, entitas tetap tersimpan; `memory reembed` melengkapinya nanti.

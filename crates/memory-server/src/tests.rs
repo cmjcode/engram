@@ -1023,3 +1023,49 @@ async fn vault_sync_through_server_with_hub_login() {
     assert_eq!(sync::status(&a).devices.len(), 1);
     assert!(sync::load_settings(&a.vault).server.is_some());
 }
+
+#[tokio::test]
+async fn entity_crud_api_name_is_identity() {
+    let (base, _st, _d) = spawn(None).await;
+    let c = reqwest::Client::new();
+    post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi"})).await;
+    let ents = format!("{base}/api/subjects/budi/entities");
+    let a = post(&c, ents.clone(), json!({"name": "Pak Karno", "kind": "person"})).await;
+    assert_eq!(a["status"], "created");
+    let b = post(&c, ents.clone(), json!({"name": "Sukarno", "kind": "person"})).await;
+    let (a_id, b_id) = (a["entity"]["id"].as_str().unwrap().to_string(), b["entity"]["id"].as_str().unwrap().to_string());
+    // Nama yang sudah ada -> pemiliknya, bukan entitas baru.
+    assert_eq!(post(&c, ents.clone(), json!({"name": "SUKARNO"})).await["status"], "exists");
+
+    // Rute statis /duplicates tidak tertangkap sebagai /{id}.
+    let dups: Value = c.get(format!("{ents}/duplicates")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(dups, json!([]));
+
+    // Rename ke nama bebas: ID tetap.
+    let patch = |id: &str, body: Value| {
+        let (c, url) = (c.clone(), format!("{ents}/{id}"));
+        async move {
+            let r = c.patch(&url).json(&body).send().await.unwrap();
+            assert!(r.status().is_success(), "{url}: {}", r.status());
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let r = patch(&a_id, json!({"name": "Karno"})).await;
+    assert_eq!((r["status"].as_str(), r["entity"]["id"].as_str()), (Some("updated"), Some(a_id.as_str())));
+    assert_eq!(r["entity"]["aliases"], json!(["Pak Karno"]));
+
+    // Rename ke nama milik entitas lain: pratinjau dulu, lalu digabung jadi satu ID.
+    let r = patch(&a_id, json!({"name": "Sukarno"})).await;
+    assert_eq!(r["status"], "merge_required");
+    assert_eq!(r["conflicts"][0]["id"], b_id.as_str());
+    let r = patch(&a_id, json!({"name": "Sukarno", "merge": true})).await;
+    assert_eq!(r["status"], "merged");
+    assert_eq!(r["entity"]["id"], b_id.as_str());
+    let list: Value = c.get(ents.clone()).send().await.unwrap().json().await.unwrap();
+    let names: Vec<&str> = list.as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+    assert!(names.contains(&"Sukarno") && !names.contains(&"Karno"), "{names:?}");
+
+    // Mengedit entitas yang sudah digabung ditolak dengan 400, bukan 500.
+    let r = c.patch(format!("{ents}/{a_id}")).json(&json!({"name": "X"})).send().await.unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+}
