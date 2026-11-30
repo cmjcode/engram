@@ -338,6 +338,7 @@ async fn project_context_and_recall_cover_project_group() {
         mention_count: 1,
         episode_ids: vec![],
         created_at: String::new(),
+        ..Default::default()
     };
     store.put_entity(&ent("ent-b", "api-b", EntityKind::Project), None).await.unwrap();
     store.put_entity(&ent("ent-v", "VOLTUNES", EntityKind::Org), None).await.unwrap();
