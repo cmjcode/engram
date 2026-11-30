@@ -239,6 +239,22 @@ Semua memori (database, berkas sumber, inbox, ekspor) ada di satu folder vault.
 - Jangan taruh vault di folder Google Drive/Dropbox/OneDrive/iCloud: database bisa rusak
   karena disalin setengah jadi. Untuk berbagi antar komputer pakai Sinkronisasi di bawah.
 
+## Sinkronisasi lewat server engram (paling mudah)
+
+1. Pengaturan > **Data & Sync** > *Sync dengan server engram*: isi alamat server (mis. `engram.operon.id`).
+2. Klik **Sync**. Pertama kali browser terbuka untuk login GitHub; sesudahnya sync berjalan
+   otomatis sesuai jadwal (default tiap 10 menit).
+
+Server menggabungkan data tiap komputer ke vault-nya sendiri, jadi semua komputer (dan agent AI
+yang memakai MCP server itu) melihat memori yang sama. Aturan gabung sama dengan sync Google Drive
+di bawah (penghapusan tidak ikut tersinkron; embedding dihitung ulang di penerima). Login disimpan
+di `<vault>/sync_server.json`, terpisah dari login hub tim. Sync server dan Google Drive boleh
+aktif bersamaan.
+
+Menyiapkan server: `engram serve --hub` dengan login GitHub (lihat *Memori tim lewat hub*), lalu
+isi email akun pemilik di `[server] sync_owners` atau env `ENGRAM_SYNC_OWNERS` (pisah koma). Akun lain
+yang login ke hub itu ditolak untuk sync vault.
+
 ## Sinkronisasi antar komputer (Google Drive)
 
 1. Pasang **Google Drive for desktop** di setiap komputer dan login ke akun yang sama.

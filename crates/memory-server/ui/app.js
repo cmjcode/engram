@@ -758,6 +758,7 @@ async function projectSharePanel(box, name) {
 // Panel, layout 3D/2D, dan interaksi graf ada di graph.js (dimuat sebelum app.js).
 // URL: #graf = graf global; #graf/<proyek terenkode>[?depth=N] = graf lokal satu proyek.
 async function viewGraph(el) {
+  el.classList.add("page--graph");
   // `route()` sudah men-decode argumen; baca hash mentah agar `?depth=` tidak tertukar dengan nama proyek.
   const [raw = "", qs = ""] = (location.hash.slice(1).split("/")[1] || "").split("?");
   let project = "";

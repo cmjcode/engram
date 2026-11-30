@@ -126,6 +126,7 @@ retry_failed_max = 20       # batas proses ulang otomatis per sumber
 
 [server]
 bind = "127.0.0.1:7878"
+# sync_owners = ["anda@example.com"]  # email login hub yang boleh sync vault ke server ini (atau env ENGRAM_SYNC_OWNERS)
 token_env = "MEMORY_TOKEN"  # bila env ini diisi, API & MCP wajib Bearer token (global: semua subjek)
 subject_tokens_env = "MEMORY_SUBJECT_TOKENS"  # token per subjek: "subjekA=tokenA,subjekB=tokenB" (isolasi tenant)
 max_upload_mb = 512

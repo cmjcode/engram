@@ -777,7 +777,7 @@ function mountGraph(canvas, g, prefs, tip, hooks = {}) {
   };
   const resize = () => {
     const r = canvas.getBoundingClientRect();
-    if (!r.width) return;
+    if (!r.width || !r.height) return;
     const first = !scr.W;
     scr.W = r.width; scr.H = r.height; scr.dpr = window.devicePixelRatio || 1;
     canvas.width = Math.round(scr.W * scr.dpr); canvas.height = Math.round(scr.H * scr.dpr);
@@ -803,7 +803,7 @@ function mountGraph(canvas, g, prefs, tip, hooks = {}) {
     } else {
       tip.innerHTML = `<b>${esc(e.s.label)}</b> &rarr; <b>${esc(e.t.label)}</b><br><span class="muted">${esc(graphEdgeReason(e))}</span>`;
     }
-    tip.style.left = `${Math.min(sx + 14, scr.W - 220)}px`; tip.style.top = `${Math.min(sy + 14, scr.H - 50)}px`; tip.hidden = false;
+    tip.style.left = `${Math.max(8, Math.min(sx + 14, scr.W - 220))}px`; tip.style.top = `${Math.max(8, Math.min(sy + 14, scr.H - 50))}px`; tip.hidden = false;
   };
   const open = (n) => {
     if (hooks.onOpen) return hooks.onOpen(n);
