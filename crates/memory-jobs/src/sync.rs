@@ -433,6 +433,7 @@ async fn pull_device(rt: &Runtime, dir: &Path, m: &Manifest, pass: Option<&str>,
 /// Gabungkan isi snapshot (jsonl, sudah didekompresi) ke store; mengembalikan hash isinya.
 pub(crate) async fn apply_lines(rt: &Runtime, reader: impl Read, st: &mut SyncState, rep: &mut SyncReport) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
+    let mut merged = MergedRefs::load(rt).await?;
     for line in BufReader::new(reader).lines() {
         let line = line.map_err(|e| JobError::Invalid(format!("snapshot rusak/belum lengkap: {e}")))?;
         if line.trim().is_empty() {
@@ -445,9 +446,80 @@ pub(crate) async fn apply_lines(rt: &Runtime, reader: impl Read, st: &mut SyncSt
         if !TABLES.contains(&table) || LOCAL_TABLES.contains(&table) {
             continue;
         }
-        apply_row(rt, table, row, st, rep).await?;
+        apply_row(rt, table, row, &mut merged, st, rep).await?;
     }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Entitas yang sudah `merged` di komputer ini beserta tujuan akhirnya.
+///
+/// Snapshot perangkat/server lain bisa masih merujuk entitas lama. Rujukan itu dialihkan
+/// pada baris tarikan *sebelum* dibandingkan, sehingga baris yang isinya sudah sama tidak
+/// ditulis lagi. Tanpa ini, penggabungan daftar (union) menyisipkan kembali ID lama,
+/// `finish_import` membuangnya lagi, dan episode besar ditulis ulang setiap sync
+/// (value log SurrealKV sempat membengkak puluhan GB karenanya).
+pub(crate) struct MergedRefs {
+    next: std::collections::HashMap<String, String>,
+    target: std::collections::HashMap<String, String>,
+}
+
+impl MergedRefs {
+    async fn load(rt: &Runtime) -> Result<Self> {
+        let rows = rt
+            .store
+            .rows("SELECT id, merged_into FROM entity WHERE status = 'merged' AND merged_into != NONE;", memory_store::binds! {})
+            .await?;
+        let next = rows
+            .iter()
+            .filter_map(|r| Some((r["id"].as_str()?.to_string(), r["merged_into"].as_str().filter(|s| !s.is_empty())?.to_string())))
+            .collect();
+        Ok(Self::from_next(next))
+    }
+
+    pub(crate) fn from_next(next: std::collections::HashMap<String, String>) -> Self {
+        let target = memory_store::repo::resolve_merge_chains(&next);
+        Self { next, target }
+    }
+
+    /// Catat entitas yang baru saja tersimpan; bila `merged`, peta tujuan dihitung ulang.
+    fn note_entity(&mut self, row: &Value) {
+        let (Some(id), Some(into)) = (row["id"].as_str(), row["merged_into"].as_str().filter(|s| !s.is_empty())) else { return };
+        if row["status"].as_str() == Some("merged") && self.next.get(id).map(String::as_str) != Some(into) {
+            self.next.insert(id.to_string(), into.to_string());
+            self.target = memory_store::repo::resolve_merge_chains(&self.next);
+        }
+    }
+
+    /// Alihkan rujukan entitas tergabung di satu baris (episode/fact/kin) ke tujuan akhirnya.
+    /// `true` bila ada rujukan yang dialihkan.
+    pub(crate) fn repoint(&self, table: &str, row: &mut Value) -> bool {
+        if self.target.is_empty() {
+            return false;
+        }
+        let fields: &[&str] = match table {
+            "fact" => &["entity_id", "object_entity"],
+            "kin" => &["from", "to"],
+            "episode" => {
+                if let Some(ids) = row["entity_ids"].as_array()
+                    && ids.iter().any(|v| v.as_str().is_some_and(|s| self.target.contains_key(s)))
+                {
+                    let new = memory_store::repo::remap_ids(ids.iter().filter_map(Value::as_str), &self.target);
+                    row["entity_ids"] = json!(new);
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
+        };
+        let mut changed = false;
+        for f in fields {
+            if let Some(to) = row[*f].as_str().and_then(|s| self.target.get(s)) {
+                row[*f] = Value::String(to.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 fn open_snapshot(path: &Path, pass: Option<&str>) -> Result<Box<dyn Read + Send>> {
@@ -474,12 +546,19 @@ pub(crate) fn embed_text(table: &str, row: &Value) -> String {
     }
 }
 
-async fn apply_row(rt: &Runtime, table: &str, remote: &Value, st: &mut SyncState, rep: &mut SyncReport) -> Result<()> {
+async fn apply_row(rt: &Runtime, table: &str, remote: &Value, merged: &mut MergedRefs, st: &mut SyncState, rep: &mut SyncReport) -> Result<()> {
     let Some(id) = remote["id"].as_str() else { return Ok(()) };
     if table == "source" && !matches!(remote["status"].as_str(), Some("done" | "skipped")) {
         rep.deferred += 1;
         return Ok(());
     }
+    // Rujukan ke entitas yang di sini sudah digabung dialihkan dulu, agar baris yang isinya
+    // sudah sama dengan lokal terdeteksi `same` dan tidak ditulis ulang.
+    let mut remote_fixed = remote.clone();
+    if merged.repoint(table, &mut remote_fixed) {
+        rep.repointed += 1;
+    }
+    let remote = &remote_fixed;
     let local: Option<Value> = rt.store.get(table, id).await?;
     let mut row = remote.clone();
     if let Some(l) = &local {
@@ -504,6 +583,9 @@ async fn apply_row(rt: &Runtime, table: &str, remote: &Value, st: &mut SyncState
             "kin" => reconcile_kin(l, remote, &mut row),
             _ => {}
         }
+        if merged.repoint(table, &mut row) {
+            rep.repointed += 1;
+        }
         if same(l, &row) {
             // Versi lokal sudah mencakup semuanya; dikirim balik saat push.
             rep.kept_local += 1;
@@ -517,6 +599,9 @@ async fn apply_row(rt: &Runtime, table: &str, remote: &Value, st: &mut SyncState
         _ => None,
     };
     rt.store.upsert(table, id, &row, keep.as_deref()).await?;
+    if table == "entity" {
+        merged.note_entity(&row);
+    }
     if is_vec && keep.is_none() {
         st.pending_embed.push((table.to_string(), id.to_string()));
     }
@@ -598,14 +683,12 @@ pub(crate) fn reconcile_kin(local: &Value, remote: &Value, row: &mut Value) {
 /// lain yang belum tahu merge itu), lalu hitung embedding yang tertunda.
 pub(crate) async fn finish_import(rt: &Runtime, st: &mut SyncState, rep: &mut SyncReport) {
     match rt.store.stale_entity_refs().await {
-        Ok(pairs) => {
-            for (from, into) in pairs {
-                match rt.store.repoint_entity(&from, &into).await {
-                    Ok(()) => rep.repointed += 1,
-                    Err(e) => rep.warnings.push(format!("alihkan rujukan entitas {from}: {e}")),
-                }
-            }
-        }
+        // Sekaligus: tiap episode terdampak ditulis sekali, bukan sekali per pasangan.
+        Ok(pairs) if !pairs.is_empty() => match rt.store.repoint_entities(&pairs).await {
+            Ok(()) => rep.repointed += pairs.len() as u64,
+            Err(e) => rep.warnings.push(format!("alihkan rujukan {} entitas tergabung: {e}", pairs.len())),
+        },
+        Ok(_) => {}
         Err(e) => rep.warnings.push(format!("cek rujukan entitas tergabung: {e}")),
     }
     embed_pending(rt, st, rep).await;

@@ -593,6 +593,14 @@ enum VaultCmd {
         #[arg(long)]
         identity: Option<PathBuf>,
     },
+    /// Padatkan database (buang versi lama yang tertimpa) dan hapus ekspor otomatis lama.
+    /// Hentikan dulu `engram serve`/`worker`/aplikasi desktop yang memakai vault ini.
+    Compact,
+    /// Tulis ulang seluruh database ke berkas baru (embedding ikut tersalin) untuk mengembalikan
+    /// ruang yang tertahan versi lama. Database baru dipasang saat vault dibuka berikutnya;
+    /// yang lama dipindah ke `db-skv.pre-rebuild-*` untuk dihapus setelah yakin.
+    /// Hentikan dulu `engram serve`/`worker`/aplikasi desktop yang memakai vault ini.
+    Rebuild,
 }
 
 #[derive(Subcommand)]
@@ -827,6 +835,46 @@ async fn main() -> Result<()> {
                 Ok(())
             }
             VaultCmd::Move { to } => move_vault(&cli.config, &cfg, to),
+            VaultCmd::Rebuild => {
+                let rt = Runtime::open(cfg).await?;
+                let t0 = std::time::Instant::now();
+                let rep = memory_jobs::storage::rebuild_db(&rt).await?;
+                drop(rt);
+                let total: u64 = rep.rows.values().sum();
+                print(cli.json, &rep, || {
+                    format!(
+                        "Database baru siap: {} baris tersalin & terverifikasi dalam {} detik.\nUkuran: {:.0} MB -> {:.0} MB\nDipasang otomatis saat vault dibuka berikutnya (mis. buka aplikasi engram); database lama dipindah ke db-skv.pre-rebuild-* untuk dihapus setelah yakin.",
+                        total,
+                        t0.elapsed().as_secs(),
+                        rep.old_bytes as f64 / 1_048_576.0,
+                        rep.new_bytes as f64 / 1_048_576.0
+                    )
+                });
+                Ok(())
+            }
+            VaultCmd::Compact => {
+                let keep = cfg.schedule.export_keep;
+                let rt = Runtime::open(cfg).await?;
+                let size = |p: &std::path::Path| memory_jobs::storage::dir_size(p);
+                let (db, exports) = (rt.vault.db_dir(), rt.vault.exports_dir());
+                let (db_before, ex_before) = (size(&db), size(&exports));
+                let t0 = std::time::Instant::now();
+                rt.store.compact_storage().await?;
+                let removed = memory_jobs::archive::prune_exports(&exports, keep)?;
+                let rep = serde_json::json!({
+                    "db_before_bytes": db_before, "db_after_bytes": size(&db),
+                    "exports_before_bytes": ex_before, "exports_after_bytes": size(&exports),
+                    "exports_removed": removed, "secs": t0.elapsed().as_secs(),
+                });
+                let mb = |k: &str| rep[k].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
+                print(cli.json, &rep, || {
+                    format!(
+                        "Database: {:.0} MB -> {:.0} MB\nEkspor: {:.0} MB -> {:.0} MB ({} folder lama dihapus)\nSelesai dalam {} detik.",
+                        mb("db_before_bytes"), mb("db_after_bytes"), mb("exports_before_bytes"), mb("exports_after_bytes"), removed, rep["secs"]
+                    )
+                });
+                Ok(())
+            }
             VaultCmd::MigrateV3 { backup, identity } => {
                 let rt = Runtime::open_for_migration(cfg).await?;
                 let rep = memory_jobs::archive::migrate_v3(&rt, backup, identity.as_deref()).await?;

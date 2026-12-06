@@ -27,6 +27,16 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
   selected entity.
 
 ### Fixed
+- **Vault no longer grows without bound (seen at 38 GB for ~100 MB of data).** A pulled snapshot that still
+  referenced merged entities had its `entity_ids` unioned back into local episodes, then `finish_import`
+  removed them again with one full rewrite of the episode *per merged entity*. That cycle repeated on every
+  sync, and SurrealKV kept every overwritten version in its value log. Pulled rows are now repointed to the
+  final merge target before they are compared, so unchanged rows are not written at all. Leftover references
+  are repointed in one transaction that writes each episode once.
+- Old physical versions are reclaimed: the scheduler runs `ALTER SYSTEM COMPACT` every
+  `schedule.storage_compact_hours` (default 24, 0 = off), and automatic exports keep only the newest
+  `schedule.export_keep` folders (default 7, 0 = keep all). New CLI: `engram vault compact` (stop the
+  server/desktop app first) compacts the database and prunes old exports right away.
 - Sync no longer undoes curation: a merged entity stays merged, name/kind/description come from the side with
   the newest `curated_at` (not the side that merely bumped `mention_count`), removed aliases stay removed,
   retracted kinship stays retracted, and references written by a stale computer to a merged entity are

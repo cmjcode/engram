@@ -351,3 +351,85 @@ async fn episode_link_rows_tolerates_old_episodes() {
     assert_eq!(Store::episode_backlinks(&rows, "LLM-MEMORY"), vec!["TABULAR".to_string()]);
     assert!(s.entities_by_ids(&["tidak-ada".to_string()]).await.unwrap().is_empty());
 }
+
+// ------------------------------------------------- repoint & pemadatan storage
+
+/// Banyak entitas tergabung yang dirujuk satu episode: episodenya ditulis sekali saja,
+/// fakta & kekerabatan ikut dialihkan, urutan & keunikan `entity_ids` terjaga.
+#[tokio::test]
+async fn repoint_entities_rewrites_each_episode_once() {
+    let s = mem().await;
+    s.upsert("episode", "e1", &json!({"id": "e1", "subject": "s", "text": "x", "entity_ids": ["a", "old1", "b", "old2", "new"]}), None)
+        .await
+        .unwrap();
+    s.upsert("episode", "e2", &json!({"id": "e2", "subject": "s", "text": "y", "entity_ids": ["c"]}), None).await.unwrap();
+    s.upsert("fact", "f1", &json!({"id": "f1", "subject": "s", "entity_id": "old1", "object_entity": "old2"}), None).await.unwrap();
+    s.upsert("kin", "k1", &json!({"id": "k1", "subject": "s", "from": "old2", "to": "a"}), None).await.unwrap();
+
+    let pairs = vec![("old1".to_string(), "new".to_string()), ("old2".to_string(), "new".to_string())];
+    s.repoint_entities(&pairs).await.unwrap();
+
+    let e1: serde_json::Value = s.require("episode", "e1").await.unwrap();
+    assert_eq!(e1["entity_ids"], json!(["a", "new", "b"]), "dipetakan, duplikat dibuang, urutan tetap");
+    assert!(e1["updated_at"].is_string(), "episode yang berubah diberi updated_at");
+    let e2: serde_json::Value = s.require("episode", "e2").await.unwrap();
+    assert!(e2.get("updated_at").is_none_or(|v| v.is_null()), "episode tak terdampak tidak ditulis");
+    let f1: serde_json::Value = s.require("fact", "f1").await.unwrap();
+    assert_eq!((f1["entity_id"].as_str(), f1["object_entity"].as_str()), (Some("new"), Some("new")));
+    let k1: serde_json::Value = s.require("kin", "k1").await.unwrap();
+    assert_eq!(k1["from"], "new");
+
+    // Tidak ada yang perlu dialihkan: tidak ada tulisan sama sekali.
+    s.repoint_entities(&[]).await.unwrap();
+    s.repoint_entity("x", "x").await.unwrap();
+}
+
+#[test]
+fn merge_chains_follow_to_final_target_and_drop_cycles() {
+    use std::collections::HashMap;
+    let next: HashMap<String, String> =
+        [("a", "b"), ("b", "c"), ("x", "y"), ("y", "x")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let t = repo::resolve_merge_chains(&next);
+    assert_eq!(t.get("a").map(String::as_str), Some("c"));
+    assert_eq!(t.get("b").map(String::as_str), Some("c"));
+    assert!(!t.contains_key("x") && !t.contains_key("y"), "rantai berputar tidak dipakai");
+    assert_eq!(repo::remap_ids(["a", "c", "z", "b"], &t), vec!["c", "z"]);
+}
+
+/// `ALTER SYSTEM COMPACT` diterima SurrealDB versi yang dipakai, pada engine persisten.
+#[tokio::test]
+async fn compact_storage_runs_on_surrealkv() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&dir.path().join("db"), 4, &IndexConfig::default()).await.unwrap();
+    for round in 0..3 {
+        for i in 0..20 {
+            let id = format!("e{i}");
+            let d = Doc { id: id.clone(), subject: "s".into(), text: format!("versi {round} {}", "x".repeat(8000)), valid_to: None, status: "active".into() };
+            s.upsert("episode", &id, &d, None).await.unwrap();
+        }
+    }
+    s.compact_storage().await.unwrap();
+    let back: Doc = s.require("episode", "e7").await.unwrap();
+    assert!(back.text.starts_with("versi 2 "), "data terbaru utuh setelah pemadatan");
+}
+
+/// Database baru tidak memakai value log: nilai besar tetap di SSTable (dirapikan kompaksi).
+#[tokio::test]
+async fn new_surrealkv_store_has_no_value_log_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let s = Store::open(&db, 4, &IndexConfig::default()).await.unwrap();
+    for i in 0..50 {
+        let id = format!("e{i}");
+        let d = Doc { id: id.clone(), subject: "s".into(), text: "x".repeat(20_000), valid_to: None, status: "active".into() };
+        s.upsert("episode", &id, &d, Some(&[1.0, 0.0, 0.0, 0.0])).await.unwrap();
+    }
+    s.compact_storage().await.unwrap();
+    let vlogs = std::fs::read_dir(db.join("vlog"))
+        .map(|rd| rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "vlog")).count())
+        .unwrap_or(0);
+    assert_eq!(vlogs, 0, "tidak ada berkas .vlog");
+    assert!(!dir.path().read_dir().unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains('?')), "parameter path tidak jadi nama folder");
+    let back: Doc = s.require("episode", "e3").await.unwrap();
+    assert_eq!(back.text.len(), 20_000);
+}

@@ -33,6 +33,7 @@ fn slug(s: &str) -> String {
 /// Ekspor seluruh vault ke folder baru. Mengembalikan path folder.
 pub async fn export(rt: &Runtime, dir: Option<PathBuf>) -> Result<PathBuf> {
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let auto = dir.is_none();
     let dir = dir.unwrap_or_else(|| rt.vault.exports_dir().join(&stamp));
     let tables_dir = dir.join("tables");
     std::fs::create_dir_all(&tables_dir)?;
@@ -68,7 +69,59 @@ pub async fn export(rt: &Runtime, dir: Option<PathBuf>) -> Result<PathBuf> {
         "note": "Embedding tidak disertakan; hitung ulang dengan `memory reembed` setelah restore.",
     });
     std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap_or_default())?;
+    if auto {
+        match prune_exports(&rt.vault.exports_dir(), rt.cfg.schedule.export_keep) {
+            Ok(n) if n > 0 => tracing::info!(removed = n, keep = rt.cfg.schedule.export_keep, "ekspor lama dihapus"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "gagal menghapus ekspor lama"),
+        }
+    }
     Ok(dir)
+}
+
+/// Folder ekspor otomatis bernama cap waktu `YYYYMMDDTHHMMSSZ` (atau `restore-…`).
+fn export_stamp(name: &str) -> Option<&str> {
+    let s = name.strip_prefix("restore-").unwrap_or(name);
+    let b = s.as_bytes();
+    (b.len() == 16 && b[8] == b'T' && b[15] == b'Z' && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit)).then_some(s)
+}
+
+/// Simpan `keep` folder ekspor otomatis terbaru di `exports/`, hapus sisanya (0 = simpan semua).
+/// Folder staging restore (`restore-…`) ikut dihitung sebagai ekspor lama. Folder lain
+/// (mis. tujuan `engram export` yang dipilih pengguna) tidak disentuh.
+pub fn prune_exports(exports: &Path, keep: usize) -> Result<usize> {
+    if keep == 0 {
+        return Ok(0);
+    }
+    let Ok(rd) = std::fs::read_dir(exports) else { return Ok(0) };
+    let mut found: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            export_stamp(&name).map(|s| (s.to_string(), e.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut removed = 0;
+    for (_, path) in found.into_iter().skip(keep) {
+        // Finder bisa menulis `.DS_Store` di tengah penghapusan (ENOTEMPTY): ulangi sebentar,
+        // lalu lewati folder itu agar folder lain tetap dipangkas; dicoba lagi pada ekspor berikutnya.
+        let mut res = std::fs::remove_dir_all(&path);
+        for _ in 0..3 {
+            if res.is_ok() || !path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            res = std::fs::remove_dir_all(&path);
+        }
+        match res {
+            Ok(()) => removed += 1,
+            Err(_) if !path.exists() => removed += 1,
+            Err(e) => tracing::warn!(path = %path.display(), error = %e, "folder ekspor lama belum bisa dihapus"),
+        }
+    }
+    Ok(removed)
 }
 
 async fn export_markdown(rt: &Runtime, subject: &Subject, dir: &Path) -> Result<()> {

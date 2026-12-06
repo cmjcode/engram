@@ -175,3 +175,78 @@ mod tests {
         assert!(plan_move(&from, &from).is_err());
     }
 }
+
+/// Total ukuran berkas di bawah `dir` (byte), rekursif; berkas yang tak terbaca dilewati.
+pub fn dir_size(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Folder database baru hasil `engram vault rebuild`, di samping `db-skv/`.
+pub const REBUILD_DIR: &str = "db-skv.rebuild";
+/// Penanda di [`REBUILD_DIR`]: salinan lengkap & terverifikasi, siap menggantikan `db-skv/`.
+pub const REBUILD_MARKER: &str = "REBUILD_COMPLETE";
+
+/// Hasil [`rebuild_db`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RebuildReport {
+    pub rows: std::collections::BTreeMap<String, u64>,
+    pub old_bytes: u64,
+    pub new_bytes: u64,
+    pub target: PathBuf,
+}
+
+/// Tulis ulang seluruh database ke folder baru tanpa value log (embedding ikut tersalin,
+/// tidak perlu dihitung ulang). Penggantinya dipasang saat vault dibuka berikutnya
+/// ([`apply_pending_rebuild`]), ketika belum ada handle database yang terbuka.
+pub async fn rebuild_db(rt: &crate::Runtime) -> Result<RebuildReport> {
+    let target = rt.vault.root().join(REBUILD_DIR);
+    if target.exists() {
+        // Sisa percobaan yang terputus: mulai dari awal.
+        std::fs::remove_dir_all(&target)?;
+    }
+    let dst = memory_store::Store::open(&target, rt.cfg.embedding.dimension, &rt.cfg.index).await?;
+    let rows = rt.store.copy_into(&dst).await?;
+    for (table, n) in &rows {
+        let (src_n, dst_n) = (rt.store.count_rows(table).await?, dst.count_rows(table).await?);
+        if src_n != *n || dst_n != *n {
+            return Err(JobError::Invalid(format!(
+                "verifikasi gagal untuk tabel {table}: sumber {src_n}, tersalin {n}, tujuan {dst_n}; database lama tidak diubah"
+            )));
+        }
+    }
+    dst.compact_storage().await?;
+    drop(dst);
+    std::fs::write(target.join(REBUILD_MARKER), chrono::Utc::now().to_rfc3339())?;
+    Ok(RebuildReport { old_bytes: dir_size(&rt.vault.db_dir()), new_bytes: dir_size(&target), rows, target })
+}
+
+/// Pasang hasil [`rebuild_db`] bila ada: `db-skv/` lama dipindah ke
+/// `db-skv.pre-rebuild-<waktu>/` (hapus sendiri setelah yakin), lalu salinan baru menjadi
+/// `db-skv/`. Dipanggil sebelum database dibuka. Mengembalikan lokasi database lama.
+pub fn apply_pending_rebuild(root: &Path) -> Result<Option<PathBuf>> {
+    let staged = root.join(REBUILD_DIR);
+    if !staged.join(REBUILD_MARKER).is_file() {
+        return Ok(None);
+    }
+    let live = root.join("db-skv");
+    let old = root.join(format!("db-skv.pre-rebuild-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ")));
+    if live.exists() {
+        std::fs::rename(&live, &old)?;
+    }
+    if let Err(e) = std::fs::rename(&staged, &live) {
+        // Kembalikan database lama agar vault tetap bisa dibuka.
+        if old.exists() {
+            let _ = std::fs::rename(&old, &live);
+        }
+        return Err(e.into());
+    }
+    let _ = std::fs::remove_file(live.join(REBUILD_MARKER));
+    Ok(Some(old).filter(|p| p.exists()))
+}

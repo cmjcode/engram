@@ -159,6 +159,8 @@ const FIELDS: &[(&str, &str, Ty)] = &[
     ("schedule", "watch_poll_secs", Ty::Int(0, 3600)),
     ("schedule", "retry_failed_minutes", Ty::Int(0, 10080)),
     ("schedule", "retry_failed_max", Ty::Int(0, 10000)),
+    ("schedule", "storage_compact_hours", Ty::Int(0, 8760)),
+    ("schedule", "export_keep", Ty::Int(0, 10000)),
     ("score", "stream_ttl_days", Ty::Int(1, 36500)),
     ("retrieval", "top_k", Ty::Int(1, 100)),
     ("retrieval", "tool_budget_tokens", Ty::Int(200, 50_000)),

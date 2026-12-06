@@ -123,6 +123,8 @@ export_hours = 24
 inbox_poll_secs = 10
 retry_failed_minutes = 10   # proses ulang otomatis sumber gagal bila server LLM/embedding sudah hidup (0 = mati)
 retry_failed_max = 20       # batas proses ulang otomatis per sumber
+storage_compact_hours = 24  # pemadatan fisik database (buang versi lama di db-skv/), 0 = mati
+export_keep = 7             # folder ekspor otomatis terbaru yang disimpan di exports/ (0 = semua)
 
 [server]
 bind = "127.0.0.1:7878"

@@ -578,3 +578,106 @@ async fn curated_rename_and_merge_survive_sync_with_a_stale_computer() {
         assert_eq!(r.store.entities_by_alias("budi", "pak karno").await.unwrap().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["y"]);
     }
 }
+
+/// Regresi "vault 38 GB": snapshot server/perangkat lain yang masih merujuk entitas yang di
+/// sini sudah `merged` tidak boleh membuat episode ditulis ulang di setiap sync. Dulu union
+/// daftar `entity_ids` menyisipkan kembali ID lama, `finish_import` membuangnya lagi
+/// (satu tulisan per entitas), dan siklus itu berulang tiap 10 menit.
+#[tokio::test]
+async fn stale_merged_refs_in_pulled_snapshot_do_not_rewrite_episodes() {
+    use crate::sync::{self, SyncReport, SyncState};
+    use memory_core::model::{Entity, EntityKind, EntityStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = rt(dir.path()).await;
+    a.pipeline.ensure_subject("budi", Some("Budi")).await.unwrap();
+    let ent = |id: &str, status: EntityStatus, into: Option<&str>| Entity {
+        id: id.into(),
+        subject: "budi".into(),
+        kind: EntityKind::Person,
+        name: format!("Nama {id}"),
+        status,
+        merged_into: into.map(Into::into),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        ..Default::default()
+    };
+    a.store.put_entity(&ent("y", EntityStatus::Confirmed, None), None).await.unwrap();
+    a.store.put_entity(&ent("z", EntityStatus::Confirmed, None), None).await.unwrap();
+    a.store.put_entity(&ent("x", EntityStatus::Merged, Some("y")), None).await.unwrap();
+    // Lokal sudah bersih (x → y), lebih baru dari salinan di server.
+    let local = json!({"id": "e1", "subject": "budi", "text": "cerita panjang", "status": "active",
+                       "entity_ids": ["y", "z"], "updated_at": "2026-02-01T00:00:00Z"});
+    a.store.upsert("episode", "e1", &local, None).await.unwrap();
+    // Server: masih menyimpan x (hub menggabungkan daftar secara union, tak pernah membuang).
+    let stale = json!({"id": "e1", "subject": "budi", "text": "cerita panjang", "status": "active",
+                       "entity_ids": ["x", "z", "y"], "updated_at": "2026-01-15T00:00:00Z"});
+    let snapshot = format!("{}\n", json!({"t": "episode", "r": stale}));
+
+    let mut st = SyncState::default();
+    for round in 0..3 {
+        let mut rep = SyncReport::default();
+        sync::apply_lines(&a, snapshot.as_bytes(), &mut st, &mut rep).await.unwrap();
+        sync::finish_import(&a, &mut st, &mut rep).await;
+        assert_eq!(rep.updated, 0, "putaran {round}: episode tidak ditulis ulang: {rep:?}");
+        let e1: serde_json::Value = a.store.require("episode", "e1").await.unwrap();
+        assert_eq!(e1["updated_at"], "2026-02-01T00:00:00Z", "putaran {round}: tidak ada tulisan dari repoint");
+        let ids: Vec<&str> = e1["entity_ids"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(!ids.contains(&"x"), "putaran {round}: rujukan lama tidak kembali: {ids:?}");
+    }
+}
+
+#[test]
+fn prune_exports_keeps_newest_stamped_folders_only() {
+    let d = tempfile::tempdir().unwrap();
+    for n in ["20261101T000000Z", "20261102T000000Z", "20261103T000000Z", "restore-20261001T000000Z", "pilihan-pengguna", "2026-bukan-cap"] {
+        std::fs::create_dir_all(d.path().join(n).join("tables")).unwrap();
+    }
+    std::fs::write(d.path().join(".sync-snapshot.gz"), b"x").unwrap();
+    assert_eq!(crate::archive::prune_exports(d.path(), 2).unwrap(), 2);
+    let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    left.sort();
+    assert_eq!(left, vec![".sync-snapshot.gz", "2026-bukan-cap", "20261102T000000Z", "20261103T000000Z", "pilihan-pengguna"]);
+    assert_eq!(crate::archive::prune_exports(d.path(), 0).unwrap(), 0, "0 = simpan semua");
+}
+
+/// `vault rebuild`: salinan lengkap (termasuk embedding) dipasang saat vault dibuka lagi.
+#[tokio::test]
+async fn vault_rebuild_copies_everything_and_swaps_on_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    // SurrealKV melepas kuncinya di latar setelah handle terakhir di-drop; di dunia nyata
+    // `engram vault rebuild` adalah proses terpisah yang sudah keluar.
+    let open = || async {
+        let mut cfg = MemoryConfig::for_tests(DIM);
+        cfg.vault.path = dir.path().to_path_buf();
+        cfg.vault.engine = "surrealkv".into();
+        for _ in 0..100 {
+            match Runtime::open_with(cfg.clone(), Arc::new(ScriptedLlm::new(llm)), Arc::new(HashEmbedder::new(DIM))).await {
+                Ok(r) => return r,
+                Err(e) if e.to_string().contains("already locked") => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("kunci database tidak pernah dilepas");
+    };
+    {
+        let a = open().await;
+        a.pipeline.ensure_subject("budi", Some("Budi")).await.unwrap();
+        let emb: Vec<f32> = (0..DIM).map(|i| i as f32 / 100.0).collect();
+        a.store.upsert("episode", "e1", &json!({"id": "e1", "subject": "budi", "text": "cerita", "status": "active"}), Some(&emb)).await.unwrap();
+        let rep = crate::storage::rebuild_db(&a).await.unwrap();
+        assert_eq!(rep.rows["episode"], 1);
+        assert_eq!(rep.rows["subject"], 1);
+        assert!(dir.path().join(crate::storage::REBUILD_DIR).join(crate::storage::REBUILD_MARKER).is_file());
+    }
+    // Dibuka ulang: Runtime memasang database baru sebelum membukanya.
+    let b = open().await;
+    assert!(!dir.path().join(crate::storage::REBUILD_DIR).exists(), "salinan sudah dipasang");
+    let olds: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("db-skv.pre-rebuild-")).collect();
+    assert_eq!(olds.len(), 1, "database lama disimpan: {olds:?}");
+    assert!(!dir.path().join("db-skv").join(crate::storage::REBUILD_MARKER).exists());
+    let e: serde_json::Value = b.store.require("episode", "e1").await.unwrap();
+    assert_eq!(e["text"], "cerita");
+    assert_eq!(b.store.embedding_of("episode", "e1").await.unwrap().map(|v| v.len()), Some(DIM));
+    assert!(b.store.get_subject("budi").await.unwrap().is_some());
+    assert!(crate::storage::apply_pending_rebuild(dir.path()).unwrap().is_none(), "idempoten");
+}

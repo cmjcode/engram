@@ -641,18 +641,61 @@ impl Store {
 
     /// Alihkan semua rujukan entitas `from` ke `into` (setelah merge disetujui).
     pub async fn repoint_entity(&self, from: &str, into: &str) -> Result<()> {
-        self.execute(
-            "BEGIN TRANSACTION;
-             UPDATE fact SET entity_id = $into, updated_at = $now WHERE entity_id = $from RETURN NONE;
-             UPDATE fact SET object_entity = $into, updated_at = $now WHERE object_entity = $from RETURN NONE;
-             UPDATE kin SET from = $into, updated_at = $now WHERE from = $from RETURN NONE;
-             UPDATE kin SET to = $into, updated_at = $now WHERE to = $from RETURN NONE;
-             UPDATE episode SET entity_ids = array::union(array::complement(entity_ids, [$from]), [$into]), updated_at = $now WHERE entity_ids CONTAINS $from RETURN NONE;
-             COMMIT TRANSACTION;",
-            binds! {"from" => from, "into" => into, "now" => memory_core::ids::now_rfc3339()},
-        )
-        .await?;
-        Ok(())
+        self.repoint_entities(&[(from.to_string(), into.to_string())]).await
+    }
+
+    /// Alihkan rujukan banyak entitas sekaligus dalam satu transaksi.
+    ///
+    /// Setiap episode yang terdampak ditulis **sekali**, berapa pun jumlah pasangan yang
+    /// mengenainya. Dulu tiap pasangan menulis ulang episodenya sendiri, sehingga episode
+    /// kanonik besar (ratusan KB, ratusan `entity_ids`) ditulis puluhan kali per sync dan
+    /// value log SurrealKV membengkak puluhan GB.
+    pub async fn repoint_entities(&self, pairs: &[(String, String)]) -> Result<()> {
+        let map: std::collections::HashMap<&str, &str> =
+            pairs.iter().filter(|(f, i)| f != i).map(|(f, i)| (f.as_str(), i.as_str())).collect();
+        if map.is_empty() {
+            return Ok(());
+        }
+        let froms: Vec<&str> = map.keys().copied().collect();
+        let now = memory_core::ids::now_rfc3339();
+        let mut tx = self.tx();
+        // Fakta & kekerabatan kecil: satu statement per pasangan cukup.
+        // (`map` tidak kosong, jadi `$rp_now` selalu terikat lewat loop ini.)
+        for (i, (from, into)) in map.iter().enumerate() {
+            tx.raw(
+                &format!(
+                    "UPDATE fact SET entity_id = $rp_i{i}, updated_at = $rp_now WHERE entity_id = $rp_f{i} RETURN NONE;
+                     UPDATE fact SET object_entity = $rp_i{i}, updated_at = $rp_now WHERE object_entity = $rp_f{i} RETURN NONE;
+                     UPDATE kin SET from = $rp_i{i}, updated_at = $rp_now WHERE from = $rp_f{i} RETURN NONE;
+                     UPDATE kin SET to = $rp_i{i}, updated_at = $rp_now WHERE to = $rp_f{i} RETURN NONE;"
+                ),
+                binds! {format!("rp_f{i}") => from, format!("rp_i{i}") => into, "rp_now" => &now},
+            );
+        }
+        let rows = self
+            .rows("SELECT id, entity_ids FROM episode WHERE entity_ids CONTAINSANY $ids;", binds! {"ids" => &froms})
+            .await?;
+        for (i, r) in rows.iter().enumerate() {
+            let (Some(id), Some(old)) = (r["id"].as_str(), r["entity_ids"].as_array()) else { continue };
+            let ids = remap_ids(old.iter().filter_map(Value::as_str), &map);
+            tx.raw(
+                &format!("UPDATE type::record('episode', $rp_e{i}) SET entity_ids = $rp_ids{i}, updated_at = $rp_now RETURN NONE;"),
+                binds! {format!("rp_e{i}") => id, format!("rp_ids{i}") => ids},
+            );
+        }
+        tx.commit().await
+    }
+
+    /// Peta entitas `merged` → tujuan akhirnya (rantai merge diikuti), dari satu query.
+    pub async fn merged_entity_targets(&self) -> Result<std::collections::HashMap<String, String>> {
+        let rows = self
+            .rows("SELECT id, merged_into FROM entity WHERE status = 'merged' AND merged_into != NONE;", binds! {})
+            .await?;
+        let next: std::collections::HashMap<String, String> = rows
+            .iter()
+            .filter_map(|r| Some((r["id"].as_str()?.to_string(), r["merged_into"].as_str().filter(|s| !s.is_empty())?.to_string())))
+            .collect();
+        Ok(resolve_merge_chains(&next))
     }
 
     /// Entitas `merged` yang masih dirujuk fakta/kekerabatan/episode, beserta tujuan akhirnya.
@@ -933,6 +976,47 @@ impl Store {
         self.rows(&format!("SELECT *{omit} FROM {table} ORDER BY id LIMIT {limit} START {offset};"), binds! {}).await
     }
 
+    /// Salin seluruh isi vault (semua tabel termasuk embedding, plus `_meta`) ke `dst`
+    /// yang masih kosong. Mengembalikan jumlah baris per tabel yang tersalin.
+    pub async fn copy_into(&self, dst: &Store) -> Result<std::collections::BTreeMap<String, u64>> {
+        const BATCH: usize = 200;
+        let mut counts = std::collections::BTreeMap::new();
+        for table in crate::TABLES {
+            let mut offset = 0;
+            let mut n = 0u64;
+            loop {
+                let rows = self.dump_table(table, true, BATCH, offset).await?;
+                let mut tx = dst.tx();
+                for r in &rows {
+                    let Some(id) = r["id"].as_str() else { continue };
+                    tx.upsert(table, id, r, None)?;
+                    n += 1;
+                }
+                tx.commit().await?;
+                if rows.len() < BATCH {
+                    break;
+                }
+                offset += BATCH;
+            }
+            counts.insert((*table).to_string(), n);
+        }
+        for r in self.rows("SELECT * FROM _meta;", binds! {}).await? {
+            if let Some(id) = r["id"].as_str() {
+                dst.upsert("_meta", id, &r, None).await?;
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Jumlah baris sebuah tabel.
+    pub async fn count_rows(&self, table: &str) -> Result<u64> {
+        if !crate::TABLES.contains(&table) {
+            return Err(StoreError::Invalid(format!("tabel tidak dikenal: {table}")));
+        }
+        let rows = self.rows(&format!("SELECT count() AS n FROM {table} GROUP ALL;"), binds! {}).await?;
+        Ok(rows.first().and_then(|r| r["n"].as_u64()).unwrap_or(0))
+    }
+
     pub async fn restore_row(&self, table: &str, row: &Value) -> Result<()> {
         if !crate::TABLES.contains(&table) {
             return Err(StoreError::Invalid(format!("tabel tidak dikenal: {table}")));
@@ -940,4 +1024,57 @@ impl Store {
         let id = row["id"].as_str().ok_or_else(|| StoreError::Invalid("baris tanpa id".into()))?.to_string();
         self.upsert(table, &id, row, None).await
     }
+}
+
+/// Ganti ID lewat `map` (yang tidak ada di peta tetap), buang duplikat, pertahankan urutan.
+pub fn remap_ids<'a, M>(ids: impl IntoIterator<Item = &'a str>, map: &M) -> Vec<String>
+where
+    M: MergeLookup,
+{
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let to = map.target(id).unwrap_or(id);
+        if !out.iter().any(|x| x == to) {
+            out.push(to.to_string());
+        }
+    }
+    out
+}
+
+/// Peta ID → ID tujuan; dipakai [`remap_ids`] untuk peta milik maupun pinjaman.
+pub trait MergeLookup {
+    fn target(&self, id: &str) -> Option<&str>;
+}
+
+impl MergeLookup for std::collections::HashMap<&str, &str> {
+    fn target(&self, id: &str) -> Option<&str> {
+        self.get(id).copied()
+    }
+}
+
+impl MergeLookup for std::collections::HashMap<String, String> {
+    fn target(&self, id: &str) -> Option<&str> {
+        self.get(id).map(String::as_str)
+    }
+}
+
+/// Ikuti rantai `merged_into` sampai entitas yang tidak lagi tergabung (maks. 8 langkah).
+/// Rantai yang berputar dibuang agar tidak ada rujukan yang dipindah ke entitas `merged`.
+pub fn resolve_merge_chains(next: &std::collections::HashMap<String, String>) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for from in next.keys() {
+        let mut cur = from.as_str();
+        let mut steps = 0;
+        while let Some(n) = next.get(cur) {
+            cur = n.as_str();
+            steps += 1;
+            if steps > 8 || cur == from {
+                break;
+            }
+        }
+        if !next.contains_key(cur) && cur != from {
+            out.insert(from.clone(), cur.to_string());
+        }
+    }
+    out
 }

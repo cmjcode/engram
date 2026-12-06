@@ -101,7 +101,7 @@ impl Store {
     /// Buka database persisten SurrealKV di `dir`.
     pub async fn open(dir: &Path, dim: usize, index: &IndexConfig) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|e| StoreError::Invalid(e.to_string()))?;
-        let db = Surreal::new::<SurrealKv>(dir.to_string_lossy().as_ref()).await?;
+        let db = Surreal::new::<SurrealKv>(kv_path(dir).as_str()).await?;
         Self::init(db, dim, index).await
     }
 
@@ -135,6 +135,15 @@ impl Store {
 
     pub fn vector_index(&self) -> SurrealVectorIndex {
         SurrealVectorIndex::new(self.clone())
+    }
+
+    /// Pemadatan fisik storage (`ALTER SYSTEM COMPACT`): membuang versi lama & tombstone
+    /// yang tak lagi terlihat pembaca, sehingga berkas value log SurrealKV yang tidak
+    /// dirujuk lagi bisa dihapus. Tanpa ini, data yang sering ditimpa membuat `db-skv/`
+    /// tumbuh terus jauh melebihi isi logisnya. Baca/tulis tetap berjalan selama proses.
+    pub async fn compact_storage(&self) -> Result<()> {
+        self.execute("ALTER SYSTEM COMPACT;", binds! {}).await?;
+        Ok(())
     }
 
     /// Jalankan query; galat statement mana pun dikembalikan.
@@ -239,6 +248,17 @@ impl Store {
 
 /// Dokumen yang ditulis: tanpa `id` (kunci record), tanpa field null
 /// (absen = NONE), plus `embedding` bila ada.
+/// Path SurrealKV dengan value log dimatikan.
+///
+/// Value log SurrealKV hanya menghapus berkas 256 MB yang sudah tidak dirujuk sama sekali dan
+/// tidak pernah memindahkan nilai yang masih hidup, sehingga satu record lama menahan satu
+/// berkas utuh. Tanpa value log, semua nilai ada di SSTable yang dirapikan kompaksi biasa.
+/// Database lama yang sudah berisi berkas `.vlog` tetap memakainya (SurrealKV menyalakannya
+/// kembali otomatis); `engram vault rebuild` memindahkannya ke database tanpa value log.
+fn kv_path(dir: &Path) -> String {
+    format!("{}?enable_vlog=false", dir.to_string_lossy())
+}
+
 pub(crate) fn content_of<T: Serialize>(rec: &T, embedding: Option<&[f32]>) -> Result<Value> {
     let mut v = serde_json::to_value(rec)?;
     let obj = v.as_object_mut().ok_or_else(|| StoreError::Invalid("record harus berupa objek".into()))?;
@@ -280,7 +300,7 @@ impl Store {
 
     /// Buka vault yang dimensinya berbeda tanpa validasi (hanya untuk reembed).
     pub async fn open_for_reembed(dir: &Path, dim: usize, index: &IndexConfig) -> Result<Self> {
-        let db = Surreal::new::<SurrealKv>(dir.to_string_lossy().as_ref()).await?;
+        let db = Surreal::new::<SurrealKv>(kv_path(dir).as_str()).await?;
         db.use_ns(NAMESPACE).use_db(DATABASE).await?;
         Ok(Self { db, dim, index: index.clone() })
     }

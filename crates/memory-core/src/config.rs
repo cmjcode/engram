@@ -265,6 +265,11 @@ pub struct ScheduleConfig {
     pub retry_failed_minutes: u64,
     /// Batas proses ulang otomatis per sumber; setelahnya hanya manual.
     pub retry_failed_max: u32,
+    /// Interval pemadatan fisik database (`ALTER SYSTEM COMPACT`, jam; 0 = mati).
+    /// Membuang versi lama yang tertimpa agar `db-skv/` tidak tumbuh tanpa batas.
+    pub storage_compact_hours: u64,
+    /// Jumlah folder ekspor otomatis terbaru yang disimpan di `exports/` (0 = simpan semua).
+    pub export_keep: usize,
 }
 
 impl Default for ScheduleConfig {
@@ -279,6 +284,8 @@ impl Default for ScheduleConfig {
             watch_poll_secs: 30,
             retry_failed_minutes: 10,
             retry_failed_max: 20,
+            storage_compact_hours: 24,
+            export_keep: 7,
         }
     }
 }

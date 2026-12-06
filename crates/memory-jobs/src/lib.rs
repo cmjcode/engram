@@ -37,6 +37,11 @@ pub const EXPORT: &str = "export";
 pub const REVIEW: &str = "review";
 pub const AUTO_REVIEW: &str = "auto_review";
 
+/// Berkas di root vault yang mencatat pemadatan storage terakhir.
+const STORAGE_COMPACT_FILE: &str = "storage_compact.json";
+/// Pemadatan storage tidak dijalankan di menit-menit awal agar aplikasi cepat siap.
+const STORAGE_COMPACT_WARMUP: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Debug, thiserror::Error)]
 pub enum JobError {
     #[error(transparent)]
@@ -141,6 +146,11 @@ impl Runtime {
     ) -> Result<Self> {
         let vault = Vault::new(&cfg.vault.path);
         vault.init()?;
+        if cfg.vault.engine != "mem"
+            && let Some(old) = storage::apply_pending_rebuild(vault.root())?
+        {
+            tracing::info!(old = %old.display(), "database hasil `engram vault rebuild` dipasang; database lama boleh dihapus");
+        }
         let store = match cfg.vault.engine.as_str() {
             "mem" => Store::memory(cfg.embedding.dimension, &cfg.index).await?,
             engine => {
@@ -468,6 +478,7 @@ impl Runtime {
         let mut last_retry: Option<std::time::Instant> = None;
         let mut last_sync: Option<std::time::Instant> = None;
         let mut last_repo_share: Option<std::time::Instant> = None;
+        let started = std::time::Instant::now();
         loop {
             if let Err(e) = self.schedule_due().await {
                 tracing::error!(error = %e, "scheduler error");
@@ -493,6 +504,9 @@ impl Runtime {
             }
             self.sync_if_due(&mut last_sync).await;
             self.repo_share_if_due(&mut last_repo_share).await;
+            if started.elapsed() >= STORAGE_COMPACT_WARMUP {
+                self.storage_compact_if_due().await;
+            }
             // Tiap menit: pengaturan sync bisa diubah dari UI kapan saja.
             let tick = if retry_every.is_zero() {
                 Duration::from_secs(60)
@@ -526,6 +540,36 @@ impl Runtime {
                 }
             }
             Err(e) => tracing::warn!(error = %e, "sinkronisasi gagal"),
+        }
+    }
+
+    /// Pemadatan fisik database bila jatuh tempo. Waktu terakhir disimpan di vault
+    /// (`storage_compact.json`) agar jadwalnya tetap berlaku walau aplikasi sering ditutup.
+    pub async fn storage_compact_if_due(&self) {
+        let hours = self.cfg.schedule.storage_compact_hours;
+        if hours == 0 {
+            return;
+        }
+        let marker = self.vault.root().join(STORAGE_COMPACT_FILE);
+        let last = std::fs::read(&marker)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["at"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()));
+        if last.is_some_and(|t| chrono::Utc::now().signed_duration_since(t) < chrono::Duration::hours(hours as i64)) {
+            return;
+        }
+        let before = storage::dir_size(&self.vault.db_dir());
+        let t0 = std::time::Instant::now();
+        match self.store.compact_storage().await {
+            Ok(()) => {
+                let after = storage::dir_size(&self.vault.db_dir());
+                tracing::info!(before_bytes = before, after_bytes = after, secs = t0.elapsed().as_secs(), "pemadatan storage selesai");
+                let body = json!({"at": memory_core::ids::now_rfc3339(), "before_bytes": before, "after_bytes": after});
+                if let Err(e) = std::fs::write(&marker, body.to_string()) {
+                    tracing::warn!(error = %e, "gagal mencatat waktu pemadatan storage");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "pemadatan storage gagal"),
         }
     }
 
