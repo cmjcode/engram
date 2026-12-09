@@ -290,14 +290,15 @@ impl Store {
     }
 
     /// Episode yang menyentuh berkas (dibaca/diubah). `path` dicocokkan persis dan
-    /// sebagai akhiran path (relatif vs absolut).
+    /// sebagai akhiran path (relatif vs absolut). `?? []`: episode lama/non-sesi tidak punya
+    /// `files_read`/`files_modified` (NONE) dan `array::any(NONE)` membuat seluruh query galat.
     pub async fn episodes_touching_file(&self, subject: &str, path: &str, limit: usize) -> Result<Vec<Episode>> {
         let p = path.replace('\\', "/");
         let tail = p.rsplit('/').next().unwrap_or(&p).to_string();
         let rows: Vec<Episode> = self
             .rows_as(
                 &format!(
-                    "{EP} WHERE subject = $s AND status = 'active' AND (array::any(files_modified, |$f| string::ends_with($f, $tail)) OR array::any(files_read, |$f| string::ends_with($f, $tail))) ORDER BY created_at DESC, id LIMIT {};",
+                    "{EP} WHERE subject = $s AND status = 'active' AND (array::any(files_modified ?? [], |$f| string::ends_with($f, $tail)) OR array::any(files_read ?? [], |$f| string::ends_with($f, $tail))) ORDER BY created_at DESC, id LIMIT {};",
                     (limit * 3).max(10)
                 ),
                 binds! {"s" => subject, "tail" => tail},

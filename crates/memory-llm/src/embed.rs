@@ -36,7 +36,14 @@ pub struct OpenAiEmbedder {
 
 impl OpenAiEmbedder {
     pub fn new(cfg: &EmbeddingConfig) -> Self {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(120)).build().unwrap_or_default();
+        // connect_timeout pendek: server embedding yang mati/terblokir firewall tidak boleh
+        // menahan pemanggil sampai batas koneksi TCP OS (~75 detik di macOS). Hook konteks
+        // awal sesi dan tool MCP ikut menunggu embedding, jadi gagal cepat lalu fallback.
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_default();
         let api_key = cfg.resolved_api_key();
         Self { http, cfg: cfg.clone(), api_key }
     }

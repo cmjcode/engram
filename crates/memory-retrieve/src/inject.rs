@@ -201,9 +201,19 @@ impl Retriever {
         };
         let princ_fut = async {
             match project {
-                Some(p) => Ok::<_, crate::RetrieveError>(
-                    self.principles(subject, Some(p)).await?.into_iter().take(3).map(|v| v.principle).collect::<Vec<_>>(),
-                ),
+                // Urutan relevansi butuh embedding. Konteks awal sesi dibatasi waktu oleh hook
+                // (client ~2,5 detik), jadi bila embedding lambat/mati pakai urutan keyakinan.
+                Some(p) => {
+                    let ranked = tokio::time::timeout(std::time::Duration::from_millis(1200), self.principles(subject, Some(p))).await;
+                    let views = match ranked {
+                        Ok(r) => r?,
+                        Err(_) => {
+                            tracing::warn!("embedding prinsip melewati batas waktu; konteks awal sesi memakai urutan keyakinan");
+                            self.principles(subject, None).await?
+                        }
+                    };
+                    Ok::<_, crate::RetrieveError>(views.into_iter().take(3).map(|v| v.principle).collect::<Vec<_>>())
+                }
                 None => Ok(vec![]),
             }
         };

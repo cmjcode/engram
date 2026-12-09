@@ -528,7 +528,7 @@ impl Retriever {
                 .collect();
             if !all.is_empty() {
                 if let Some(qv) = &qvec
-                    && let Ok(vecs) = self.embedder.embed(&all.iter().map(|p| p.statement.clone()).collect::<Vec<_>>()).await
+                    && let Ok(vecs) = self.embed_cached(&all.iter().map(|p| p.statement.clone()).collect::<Vec<_>>()).await
                 {
                     let mut scored: Vec<(Principle, f32)> = all.into_iter().zip(vecs).map(|(p, v)| (p, cosine(&v, qv))).filter(|(_, s)| *s >= 0.3).collect();
                     scored.sort_by(|a, b| b.1.total_cmp(&a.1));

@@ -462,12 +462,37 @@ impl Retriever {
         Ok(Timeline { items, phases: vec![], undated: vec![] })
     }
 
+    /// Embedding teks yang jarang berubah (pernyataan prinsip) dengan cache proses. Tanpa
+    /// cache, setiap `principles(situation)` dan setiap konteks awal sesi meng-embed ulang
+    /// ratusan pernyataan yang sama.
+    pub(crate) async fn embed_cached(&self, texts: &[String]) -> std::result::Result<Vec<Vec<f32>>, memory_llm::LlmError> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        let missing: Vec<String> = {
+            let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = HashSet::new();
+            texts.iter().filter(|t| !c.contains_key(*t) && seen.insert((*t).clone())).cloned().collect()
+        };
+        if !missing.is_empty() {
+            let vs = self.embedder.embed(&missing).await?;
+            let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if c.len() > 20_000 {
+                c.clear();
+            }
+            for (t, v) in missing.into_iter().zip(vs) {
+                c.insert(t, v);
+            }
+        }
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(texts.iter().map(|t| c.get(t).cloned().unwrap_or_default()).collect())
+    }
+
     pub async fn principles(&self, subject: &str, situation: Option<&str>) -> Result<Vec<PrincipleView>> {
         let all = self.store.list_principles(subject, Some(ReflectiveStatus::Active)).await?;
         let rel: Vec<f32> = match situation.filter(|s| !s.trim().is_empty()) {
             Some(s) if !all.is_empty() => {
                 if let Ok(q) = self.embedder.embed_one(s).await
-                    && let Ok(vs) = self.embedder.embed(&all.iter().map(|p| p.statement.clone()).collect::<Vec<_>>()).await
+                    && let Ok(vs) = self.embed_cached(&all.iter().map(|p| p.statement.clone()).collect::<Vec<_>>()).await
                 {
                     vs.iter().map(|v| cosine(v, &q)).collect()
                 } else {

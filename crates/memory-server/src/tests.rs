@@ -289,6 +289,15 @@ async fn hook_session_lifecycle_inject_and_file_context() {
     assert!(fc["text"].as_str().unwrap().contains("[diubah]"));
     let fc2 = hook("file-context", json!({"session_id": "s2", "file_path": "/tmp/x/src/lain.rs"})).await;
     assert_eq!(fc2["found"], false);
+    // Regresi: episode lama/non-sesi tanpa files_read/files_modified (NONE) dulu membuat
+    // array::any() galat dan seluruh file-context mengembalikan 500.
+    st.rt
+        .store
+        .execute("UPDATE episode SET files_read = NONE, files_modified = NONE WHERE obs_type = 'session_summary';", memory_store::binds! {})
+        .await
+        .unwrap();
+    let fc3 = hook("file-context", json!({"session_id": "s2", "project": "LLM-MEMORY", "file_path": "/tmp/x/src/auth.rs"})).await;
+    assert_eq!(fc3["found"], true, "{fc3}");
     // Giliran Gemini/Antigravity tanpa tool.
     let turn = post(&c, format!("{base}/api/hooks/antigravity/turn"), json!({"session_id": "c9", "project": "LLM-MEMORY", "user_text": "catat: kita pakai SurrealDB embedded", "assistant_text": "Baik, dicatat bahwa LLM-MEMORY memakai SurrealDB embedded sebagai penyimpanan utama."})).await;
     assert_eq!(turn["ingested"], true, "{turn}");
