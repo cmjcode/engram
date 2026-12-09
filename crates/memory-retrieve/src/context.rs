@@ -91,6 +91,12 @@ pub fn assemble_index(r: &RecallResult, reference: &str, as_of: bool, budget_tok
             push(format!("- {}", p.statement), &mut out);
         }
     }
+    if !r.dispositions.is_empty() {
+        push("## Sifat relevan".into(), &mut out);
+        for d in r.dispositions.iter().take(3) {
+            push(format!("- {}: {}", d.label, truncate_chars(&d.description, 160)), &mut out);
+        }
+    }
     if !r.episodes.is_empty() {
         push("## Indeks memori (ambil detail dengan get_episodes(ids=[...]))".into(), &mut out);
         for e in &r.episodes {

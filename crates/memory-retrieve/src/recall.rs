@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use memory_core::model::*;
-use memory_core::text::{code_symbol_bonus, normalize, semantic_text_similarity, tokens, truncate_chars};
+use memory_core::text::{code_symbol_bonus, content_tokens, normalize, semantic_text_similarity, tokens, truncate_chars};
 use memory_llm::cosine;
 use memory_store::VectorIndex;
 
@@ -149,6 +149,24 @@ pub fn fact_view(f: &Fact, entity_name: &str, reference: &str) -> FactView {
         evidence: f.evidence.iter().map(|e| e.episode_id.clone()).collect(),
         superseded_by: f.superseded_by.clone(),
     }
+}
+
+/// Prinsip paling banyak per `recall`.
+const MAX_PRINCIPLES: usize = 3;
+/// Disposisi paling banyak per `recall`: satu subjek bisa punya ratusan, masing-masing
+/// dengan kutipan bukti; tanpa batas, output `recall` pernah mencapai ~380 KB.
+const MAX_DISPOSITIONS: usize = 3;
+/// Porsi minimum token query (tanpa stopword) yang harus muncul di teks agar butir
+/// reflektif (prinsip tanpa embedding, disposisi) dianggap relevan.
+const LEXICAL_MIN_OVERLAP: f32 = 0.25;
+
+/// Relevansi disposisi: label disebut utuh di query = 1.0, selain itu overlap leksikal.
+fn disposition_score(query_toks: &HashSet<String>, normalized_query: &str, d: &Disposition) -> f32 {
+    let label = normalize(&d.label);
+    if !label.is_empty() && normalized_query.contains(&label) {
+        return 1.0;
+    }
+    overlap(query_toks, &format!("{} {}", d.label, d.description))
 }
 
 /// Kecocokan kata sederhana antara query dan teks (0..1).
@@ -402,7 +420,8 @@ impl Retriever {
         hits.truncate(limit);
 
         // 3. Fakta: ambil secara batch, skor hibrida (stem/trigram + bukti episode), dan isolasi per proyek bila diminta.
-        let qtoks: HashSet<String> = tokens(&q.query).into_iter().filter(|w| w.chars().count() > 2).collect();
+        // Tanpa stopword: "dan"/"cara" di query tidak boleh dihitung sebagai kecocokan topik.
+        let qtoks: HashSet<String> = content_tokens(&q.query);
         let mut facts: Vec<(Fact, f32)> = Vec::new();
         if q.wants("fact") {
             let self_id = self.store.get_subject(&q.subject).await?.and_then(|s| s.self_entity);
@@ -530,27 +549,36 @@ impl Retriever {
                 if let Some(qv) = &qvec
                     && let Ok(vecs) = self.embed_cached(&all.iter().map(|p| p.statement.clone()).collect::<Vec<_>>()).await
                 {
-                    let mut scored: Vec<(Principle, f32)> = all.into_iter().zip(vecs).map(|(p, v)| (p, cosine(&v, qv))).filter(|(_, s)| *s >= 0.3).collect();
+                    let min = rc.principle_min_relevance;
+                    let mut scored: Vec<(Principle, f32)> = all.into_iter().zip(vecs).map(|(p, v)| (p, cosine(&v, qv))).filter(|(_, s)| *s >= min).collect();
                     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    principles = scored.into_iter().take(3).map(|(p, _)| p).collect();
+                    principles = scored.into_iter().take(MAX_PRINCIPLES).map(|(p, _)| p).collect();
                 } else {
                     let mut scored: Vec<(Principle, f32)> = all.into_iter().map(|p| {
                         let s = overlap(&qtoks, &format!("{} {}", p.statement, p.domain));
                         (p, s)
-                    }).filter(|(_, s)| *s > 0.0).collect();
+                    }).filter(|(_, s)| *s >= LEXICAL_MIN_OVERLAP).collect();
                     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    principles = scored.into_iter().take(3).map(|(p, _)| p).collect();
+                    principles = scored.into_iter().take(MAX_PRINCIPLES).map(|(p, _)| p).collect();
                 }
             }
         }
         let mut dispositions = Vec::new();
         if q.wants("disposition") {
+            let nq = normalize(&q.query);
+            let mut scored: Vec<(Disposition, f32)> = Vec::new();
             for d in self.store.list_dispositions(&q.subject).await? {
                 let active = d.status == ReflectiveStatus::Active && d.valid_from.as_deref().is_none_or(|v| v <= reference.as_str());
-                if active && (overlap(&qtoks, &format!("{} {}", d.label, d.description)) > 0.0 || normalize(&q.query).contains(&normalize(&d.label))) {
-                    dispositions.push(d);
+                if !active {
+                    continue;
+                }
+                let score = disposition_score(&qtoks, &nq, &d);
+                if score >= LEXICAL_MIN_OVERLAP {
+                    scored.push((d, score));
                 }
             }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.confidence.total_cmp(&a.0.confidence)));
+            dispositions = scored.into_iter().take(MAX_DISPOSITIONS).map(|(d, _)| d).collect();
         }
 
         if !q.wants("episode") {
@@ -578,6 +606,31 @@ impl Retriever {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    fn disposition(label: &str, description: &str) -> Disposition {
+        serde_json::from_value(serde_json::json!({
+            "id": "d1", "subject": "s", "kind": "trait", "label": label, "description": description,
+            "confidence": 0.9, "evidence": [], "status": "active"
+        }))
+        .expect("disposition fixture")
+    }
+
+    #[test]
+    fn stopwords_do_not_make_dispositions_relevant() {
+        // Kasus nyata: query tentang SurrealKV cocok dengan 213 disposisi karena kata "dan"/"cara".
+        let q = "kenapa vlog SurrealKV membengkak dan cara mengatasinya";
+        let d = disposition("analitis dan berbasis bukti", "Subjek memeriksa data dan cara kerja sistem secara teliti.");
+        assert!(disposition_score(&content_tokens(q), &normalize(q), &d) < LEXICAL_MIN_OVERLAP);
+    }
+
+    #[test]
+    fn disposition_matches_on_label_or_topic() {
+        let d = disposition("perfeksionis", "Subjek mengulang build sampai semua tes lolos.");
+        let q = "apakah dia perfeksionis";
+        assert_eq!(disposition_score(&content_tokens(q), &normalize(q), &d), 1.0);
+        let q = "build tes lolos";
+        assert!(disposition_score(&content_tokens(q), &normalize(q), &d) >= LEXICAL_MIN_OVERLAP);
+    }
 
     #[test]
     fn rrf_rewards_agreement() {

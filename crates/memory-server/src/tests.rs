@@ -205,8 +205,11 @@ async fn mcp_progressive_disclosure_budget_and_redaction() {
     let rec = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "toko batik Pakde Karno", "project": "LLM-MEMORY"}}})).await;
     let text = rec["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("Indeks memori"), "{text}");
-    let id = rec["result"]["structuredContent"]["episodes"][0]["id"].as_str().unwrap().to_string();
-    assert_eq!(rec["result"]["structuredContent"]["episodes"][0]["project"], "LLM-MEMORY");
+    // structuredContent ramping: teks konteks yang sama + ID butir, bukan RecallResult utuh.
+    let sc = &rec["result"]["structuredContent"];
+    assert_eq!(sc["context"].as_str().unwrap(), text);
+    assert!(sc.get("episodes").is_none() && sc.get("dispositions").is_none(), "{sc}");
+    let id = sc["refs"]["episodes"][0].as_str().unwrap().to_string();
     let det = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_episodes", "arguments": {"ids": [format!("ep:{id}")]}}})).await;
     assert_eq!(det["result"]["isError"], false, "{det}");
     assert!(det["result"]["content"][0]["text"].as_str().unwrap().contains("toko batik"));
@@ -224,6 +227,37 @@ async fn mcp_progressive_disclosure_budget_and_redaction() {
     assert_eq!(by["episodes"][0]["project"], "LLM-MEMORY");
     let lessons: Value = c.get(format!("{base}/api/subjects/budi/lessons")).send().await.unwrap().json().await.unwrap();
     assert!(lessons.is_array());
+}
+
+#[tokio::test]
+async fn mcp_recall_output_stays_bounded_with_many_dispositions() {
+    use memory_core::model::Disposition;
+    let (base, st, _d) = spawn(None).await;
+    let c = reqwest::Client::new();
+    post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi"})).await;
+    post(&c, format!("{base}/api/subjects/budi/remember"), json!({"text": "Vlog SurrealKV membengkak karena episode ditulis ulang berkali-kali.", "source": "claude-code:ENGRAM"})).await;
+    st.rt.drain().await.unwrap();
+    // Kasus nyata: 213 disposisi berbukti panjang; kata "dan"/"cara" di query dulu mencocokkan semuanya.
+    let quote = "Query bukti: BACKEND/query_validasi/bukti_pod_accounting_vs_poe.sql ".repeat(4);
+    for i in 0..200 {
+        let d: Disposition = serde_json::from_value(json!({
+            "id": format!("d{i:03}"), "subject": "budi", "kind": "trait", "label": format!("sifat {i} dan cara kerja"),
+            "description": "Subjek analitis dan berbasis bukti, memeriksa cara kerja data dan sistem secara teliti.",
+            "confidence": 0.9, "status": "active",
+            "evidence": (0..5).map(|k| json!({"episode_id": format!("ep{i}{k}"), "quote": quote})).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        st.rt.store.put_disposition(&d).await.unwrap();
+    }
+    let rec = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "kenapa vlog SurrealKV membengkak dan cara mengatasinya", "project": "ENGRAM", "limit": 6}}})).await;
+    let size = serde_json::to_string(&rec["result"]).unwrap().len();
+    assert!(size < 16_000, "output recall {size} byte: {rec}");
+    let refs = &rec["result"]["structuredContent"]["refs"];
+    assert!(refs["dispositions"].as_array().unwrap().is_empty(), "disposisi tak relevan lolos: {refs}");
+    // Disposisi yang disebut namanya tetap muncul, dibatasi.
+    let rec = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "analitis teliti memeriksa data sistem", "kinds": ["disposition"]}}})).await;
+    let n = rec["result"]["structuredContent"]["refs"]["dispositions"].as_array().unwrap().len();
+    assert!((1..=3).contains(&n), "{rec}");
 }
 
 #[tokio::test]

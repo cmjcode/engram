@@ -121,6 +121,44 @@ struct ProjectContextOut {
     refs: memory_retrieve::ContextRefs,
 }
 
+/// Bentuk `structuredContent` tool `recall`. Klien seperti Claude Code membaca objek ini,
+/// bukan `content[0].text`; dulu isinya `RecallResult` utuh (disposisi beserta kutipan
+/// bukti, ringkasan episode) tanpa anggaran, hingga ~380 KB untuk `limit: 6`. Kini isinya
+/// teks konteks yang sama (sudah dipangkas anggaran) plus ID butir untuk `get_episodes`.
+/// API HTTP `recall` tetap mengembalikan `RecallResult` penuh.
+#[derive(serde::Serialize, JsonSchema)]
+struct RecallOut {
+    found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    context: String,
+    refs: RecallRefs,
+}
+
+#[derive(serde::Serialize, JsonSchema)]
+struct RecallRefs {
+    episodes: Vec<String>,
+    facts: Vec<String>,
+    principles: Vec<String>,
+    dispositions: Vec<String>,
+}
+
+impl RecallOut {
+    fn from_result(r: memory_retrieve::RecallResult) -> Self {
+        RecallOut {
+            found: r.found,
+            note: r.note,
+            refs: RecallRefs {
+                episodes: r.episodes.into_iter().map(|e| e.id).collect(),
+                facts: r.facts.into_iter().map(|f| f.id).collect(),
+                principles: r.principles.into_iter().map(|p| p.id).collect(),
+                dispositions: r.dispositions.into_iter().map(|d| d.id).collect(),
+            },
+            context: r.context,
+        }
+    }
+}
+
 fn subject_prop() -> Value {
     json!({"type": "string", "description": "Memory subject ID (default: the vault's default subject)"})
 }
@@ -195,7 +233,7 @@ fn all_tools() -> Vec<Value> {
                 "detail": {"type": "string", "enum": ["index", "full"], "description": "'index' (default): one line per hit with its ID, date, type and token cost, so you can fetch only what matters with get_episodes; 'full': summaries and fact history inline"},
                 "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result"}
             }), &["query"]),
-            out_schema::<memory_retrieve::RecallResult>(),
+            out_schema::<RecallOut>(),
             READ,
         ),
         tool(
@@ -789,15 +827,9 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                 budget: args["budget"].as_u64().map(|x| x as usize),
                 skip_group: args["group"].as_bool() == Some(false),
             };
-            let mut res = r.recall(&q).await.map_err(e)?;
-            // structuredContent ikut diringkas di mode indeks (kutipan panjang dibuang).
-            if q.index_mode() {
-                for ep in &mut res.episodes {
-                    ep.excerpt = memory_core::text::truncate_chars(&ep.excerpt, 160);
-                    ep.summary = memory_core::text::truncate_chars(&ep.summary, 200);
-                }
-            }
-            Ok(text_result(res.context.clone(), Some(json!(res))))
+            let res = r.recall(&q).await.map_err(e)?;
+            let text = res.context.clone();
+            Ok(text_result(text, Some(json!(RecallOut::from_result(res)))))
         }
         "project_context" => {
             let project = s("project").ok_or("project wajib diisi")?;

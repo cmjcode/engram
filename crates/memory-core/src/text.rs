@@ -24,6 +24,24 @@ pub fn tokens(s: &str) -> Vec<String> {
     normalize(s).split_whitespace().map(str::to_string).collect()
 }
 
+/// Kata fungsi & kata tanya (Indonesia/Inggris) yang tidak membawa topik. Dipakai saat
+/// mencocokkan query secara leksikal: tanpa ini, "dan" atau "cara" di query cocok dengan
+/// hampir semua teks.
+pub const STOPWORDS: &[&str] = &[
+    "yang", "dan", "di", "ke", "dari", "untuk", "dengan", "pada", "adalah", "ini", "itu", "atau", "juga", "dalam", "akan", "bisa",
+    "ada", "tidak", "sudah", "belum", "saya", "aku", "kami", "kita", "dia", "mereka", "karena", "kalau", "tapi", "jadi", "agar",
+    "supaya", "oleh", "seperti", "serta", "secara", "lebih", "sangat", "masih", "harus", "perlu", "saat", "ketika", "setelah",
+    "sebelum", "antara", "tentang", "terhadap", "hanya", "pun", "lah", "kah", "nya", "apa", "apakah", "kenapa", "mengapa",
+    "bagaimana", "gimana", "kapan", "dimana", "mana", "siapa", "berapa", "cara", "soal", "hal", "the", "and", "for", "with",
+    "from", "that", "this", "are", "was", "were", "have", "has", "had", "how", "why", "what", "when", "where", "who", "which",
+    "into", "about", "not", "but", "can", "does", "did", "its", "you", "your",
+];
+
+/// Token bermakna untuk pencocokan leksikal: > 2 karakter, bukan stopword, unik.
+pub fn content_tokens(s: &str) -> std::collections::HashSet<String> {
+    tokens(s).into_iter().filter(|w| w.chars().count() > 2 && !STOPWORDS.contains(&w.as_str())).collect()
+}
+
 /// Kutipan dianggap didukung sumber bila (setelah normalisasi) merupakan
 /// substring sumber, atau ada jendela di sumber dengan overlap token >= 80%
 /// (toleransi kesalahan transkripsi kecil).
