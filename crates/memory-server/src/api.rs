@@ -35,9 +35,20 @@ pub fn routes() -> Router<AppState> {
         .route("/api/subjects/{s}/episodes", get(episodes))
         .route("/api/subjects/{s}/episodes/{id}", get(episode))
         .route("/api/subjects/{s}/episodes/by-ids", post(episodes_by_ids))
-        .route("/api/subjects/{s}/lessons", get(lessons))
+        .route("/api/subjects/{s}/lessons", get(lessons).post(lesson_create))
+        .route("/api/subjects/{s}/lessons/evaluate", post(lessons_evaluate))
+        .route("/api/subjects/{s}/lessons/{id}/skill", get(lesson_skill))
+        .route("/api/subjects/{s}/lessons/{id}/{action}", post(lesson_action))
+        .route("/api/subjects/{s}/activity", get(activity_search))
+        .route("/api/subjects/{s}/activity/filters", get(activity_filters))
+        .route("/api/subjects/{s}/activity/export", get(activity_export))
+        .route("/api/sessions/{id}/events", get(session_events))
+        .route("/api/sessions/{id}/summary", get(session_summary))
+        .route("/api/sessions/{id}/handoff", get(session_handoff))
+        .route("/api/subjects/{s}/lessons/{id}", axum::routing::patch(lesson_patch).delete(lesson_delete))
         .route("/api/subjects/{s}/context/inject", get(context_inject))
         .route("/api/subjects/{s}/sessions", get(sessions))
+        .route("/api/subjects/{s}/sessions/sync", post(sessions_sync))
         .route("/api/subjects/{s}/projects", get(projects_overview))
         .route("/api/subjects/{s}/projects/files", get(project_files))
         .route("/api/subjects/{s}/projects/graph", get(projects_graph))
@@ -98,6 +109,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/mcp/clients", get(mcp_clients))
         .route("/api/mcp/clients/{id}/install", post(mcp_install))
         .route("/api/mcp/clients/{id}/uninstall", post(mcp_uninstall))
+        .route("/api/skills", get(skills_status))
+        .route("/api/skills/{action}", post(skills_action))
         .route("/api/services", get(services))
         .route("/api/services/start-all", post(services_start_all))
         .route("/api/services/{id}/start", post(service_start))
@@ -966,6 +979,16 @@ struct ProjectQ {
     project: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    /// Hanya untuk daftar pelajaran: `candidate` | `active` | `archived` | `promoted` |
+    /// `rejected` | `superseded` (kosong = semua).
+    #[serde(default)]
+    status: Option<String>,
+    /// Hanya untuk daftar pelajaran: jenis (`pitfall`, `workflow`, ...).
+    #[serde(default)]
+    kind: Option<String>,
+    /// Hanya untuk daftar pelajaran: semua kata harus muncul di judul, isi, pemicu, atau tag.
+    #[serde(default)]
+    q: Option<String>,
 }
 
 async fn lessons(State(st): State<AppState>, Path(s): Path<String>, Query(q): Query<ProjectQ>) -> ApiResult<Vec<Lesson>> {
@@ -974,7 +997,276 @@ async fn lessons(State(st): State<AppState>, Path(s): Path<String>, Query(q): Qu
         Some(p) => st.rt.store.project_names(&s, p).await?,
         None => vec![],
     };
-    Ok(Json(st.rt.store.list_lessons(&s, &names, None, q.limit.unwrap_or(200).min(1000)).await?))
+    let status = q.status.as_deref().map(str::trim).filter(|x| !x.is_empty());
+    let kind = q.kind.as_deref().map(str::trim).filter(|x| !x.is_empty());
+    let words: Vec<String> = q.q.as_deref().unwrap_or("").split_whitespace().map(str::to_lowercase).collect();
+    let limit = q.limit.unwrap_or(200).min(1000);
+    // Saringan jenis/kata dikerjakan di sini, jadi ambil lebih banyak dulu.
+    let fetch = if kind.is_some() || !words.is_empty() { 1000 } else { limit };
+    let mut out = st.rt.store.list_lessons(&s, &names, status, fetch).await?;
+    out.retain(|l| {
+        if kind.is_some_and(|k| l.kind.as_str() != k) {
+            return false;
+        }
+        if words.is_empty() {
+            return true;
+        }
+        let hay = format!("{} {} {} {}", l.title, l.detail, l.applicability, l.tags.join(" ")).to_lowercase();
+        words.iter().all(|w| hay.contains(w.as_str()))
+    });
+    out.truncate(limit);
+    Ok(Json(out))
+}
+
+/// Tulis kandidat pelajaran (selalu masuk antrean review, tidak langsung aktif).
+async fn lesson_create(State(st): State<AppState>, Path(s): Path<String>, Json(b): Json<memory_extract::curate::LessonCreate>) -> ApiResult<Lesson> {
+    check(&s)?;
+    st.rt.pipeline.create_lesson(&s, &b).await.map(Json).map_err(curate_err)
+}
+
+#[derive(Deserialize, Default)]
+struct EvaluateIn {
+    /// Hanya kandidat dari sesi ini.
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Hanya hitung perkiraan (jumlah kandidat dan token), tanpa memanggil LLM.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Nilai kandidat pelajaran dengan model ringan, lalu terapkan gerbang (`[lessons]`).
+async fn lessons_evaluate(State(st): State<AppState>, Path(s): Path<String>, body: Option<Json<EvaluateIn>>) -> ApiResult<memory_extract::evaluate::EvalReport> {
+    check(&s)?;
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    st.rt.pipeline.evaluate_candidates(&s, b.session.as_deref(), b.limit.unwrap_or(20).min(200), b.dry_run).await.map(Json).map_err(curate_err)
+}
+
+#[derive(Deserialize, Default)]
+struct LessonActionIn {
+    #[serde(default)]
+    reason: Option<String>,
+    /// `supersede`: ID pelajaran aktif pengganti.
+    #[serde(default)]
+    replacement: Option<String>,
+    /// `promote`: akar proyek tempat `.agents/skills/` ditulis.
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    force: bool,
+    /// `promote`: salin juga ke `.claude/skills/`.
+    #[serde(default)]
+    claude_copy: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// Aksi atas satu pelajaran: `approve` | `reject` | `supersede` | `archive` | `restore` |
+/// `evaluate` | `promote`.
+async fn lesson_action(
+    State(st): State<AppState>,
+    Path((s, id, action)): Path<(String, String, String)>,
+    body: Option<Json<LessonActionIn>>,
+) -> ApiResult<Value> {
+    check(&s)?;
+    let b = body.map(|Json(b)| b).unwrap_or_default();
+    let p = &st.rt.pipeline;
+    match action.as_str() {
+        "approve" | "reject" | "supersede" | "archive" | "restore" => {
+            let edit = memory_extract::curate::LessonEdit { action: Some(action.clone()), reason: b.reason, replacement: b.replacement, ..Default::default() };
+            let l = p.curate_lesson(&s, &id, &edit).await.map_err(curate_err)?;
+            Ok(Json(json!({"lesson": l})))
+        }
+        "evaluate" => {
+            let item = p.evaluate_lesson(&s, &id, b.dry_run).await.map_err(curate_err)?;
+            Ok(Json(json!({"eval": item})))
+        }
+        "promote" => {
+            let root = b.root.as_deref().map(str::trim).filter(|r| !r.is_empty()).ok_or_else(|| ApiError::BadRequest("isi `root` (akar proyek)".into()))?;
+            let out = p.promote_lesson(&s, &id, std::path::Path::new(root), b.force, b.claude_copy).await.map_err(curate_err)?;
+            Ok(Json(json!({"skill": out})))
+        }
+        a => Err(ApiError::BadRequest(format!("aksi tidak dikenal: {a} (approve|reject|supersede|archive|restore|evaluate|promote)"))),
+    }
+}
+
+/// Pratinjau `SKILL.md` sebuah pelajaran aktif, tanpa menulis berkas.
+async fn lesson_skill(State(st): State<AppState>, Path((s, id)): Path<(String, String)>) -> ApiResult<memory_extract::skill::SkillDraft> {
+    check(&s)?;
+    st.rt.pipeline.lesson_skill(&s, &id).await.map(Json).map_err(curate_err)
+}
+
+#[derive(Deserialize, Default)]
+struct ActivityQ {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    client: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    /// Jenis event dipisah koma (`command,file_edit,...`).
+    #[serde(default)]
+    kinds: Option<String>,
+    #[serde(default)]
+    failed: Option<bool>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+impl ActivityQ {
+    fn into_query(self) -> Result<memory_extract::activity::ActivityQuery, ApiError> {
+        let kinds = match self.kinds.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            Some(k) => {
+                if let Some(bad) = k.split(',').map(str::trim).find(|x| !x.is_empty() && memory_core::trace::EventKind::parse(x).is_none()) {
+                    return Err(ApiError::BadRequest(format!("jenis event tidak dikenal: {bad}")));
+                }
+                memory_core::trace::EventKind::parse_list(k)
+            }
+            None => vec![],
+        };
+        Ok(memory_extract::activity::ActivityQuery {
+            query: self.q,
+            project: self.project,
+            client: self.client,
+            session_id: self.session,
+            from: self.from,
+            to: self.to,
+            kinds,
+            failed_only: self.failed.unwrap_or(false),
+            limit: self.limit.unwrap_or(0),
+        })
+    }
+}
+
+/// Cari event sesi mentah (perintah, edit berkas, panggilan MCP, galat, token).
+async fn activity_search(State(st): State<AppState>, Path(s): Path<String>, Query(q): Query<ActivityQ>) -> ApiResult<Value> {
+    check(&s)?;
+    let events = st.rt.pipeline.search_activity(&s, &q.into_query()?).await.map_err(curate_err)?;
+    Ok(Json(json!({"events": events})))
+}
+
+async fn activity_filters(State(st): State<AppState>, Path(s): Path<String>) -> ApiResult<memory_extract::activity::ActivityFilters> {
+    check(&s)?;
+    st.rt.pipeline.activity_filters(&s).await.map(Json).map_err(curate_err)
+}
+
+/// Ekspor event sebagai JSONL (`engram.session_event.v1`), teks sudah diredaksi.
+async fn activity_export(State(st): State<AppState>, Path(s): Path<String>, Query(q): Query<ActivityQ>) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    check(&s)?;
+    let mut buf: Vec<u8> = Vec::new();
+    st.rt.pipeline.export_events(&s, &q.into_query()?, &mut buf).await.map_err(curate_err)?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")], buf).into_response())
+}
+
+/// Impor sesi dari session store client yang tidak punya hook engram (mis. Codex CLI).
+async fn sessions_sync(
+    State(st): State<AppState>,
+    Path(s): Path<String>,
+    body: Option<Json<memory_import::adapters::agent::SyncOpts>>,
+) -> ApiResult<memory_import::adapters::agent::SessionSyncReport> {
+    use memory_import::adapters::agent;
+    check(&s)?;
+    let opts = body.map(|Json(b)| b).unwrap_or_default();
+    let dirs = crate::install::Dirs::from_env().ok_or_else(|| ApiError::Internal("folder home pengguna tidak diketahui".into()))?;
+    let readers = agent::readers(&dirs.home);
+    match agent::sync_sessions(&st.rt.pipeline, st.rt.vault.root(), &s, &readers, &opts).await {
+        Ok(r) => Ok(Json(r)),
+        Err(memory_import::ImportError::Unsupported(m) | memory_import::ImportError::Parse(m)) => Err(ApiError::BadRequest(m)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Sesi menurut ID, dengan pengecekan token per subjek.
+async fn bound_session(st: &AppState, bound: &Option<Extension<BoundSubject>>, id: &str) -> Result<Session, ApiError> {
+    let sid = memory_extract::session::clean_session_id(id);
+    let session = st.rt.store.get_session(&sid).await?.ok_or_else(|| ApiError::NotFound("sesi tidak ada".into()))?;
+    ensure_bound(bound, &session.subject)?;
+    Ok(session)
+}
+
+#[derive(Deserialize, Default)]
+struct SessionEventsQ {
+    #[serde(default)]
+    kinds: Option<String>,
+    #[serde(default)]
+    failed: Option<bool>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    /// Batas karakter teks per event (bawaan 2000; 0 = utuh).
+    #[serde(default)]
+    text_max: Option<usize>,
+    #[serde(default)]
+    input: Option<bool>,
+}
+
+/// Event satu sesi dalam model ternormalisasi.
+async fn session_events(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    bound: Option<Extension<BoundSubject>>,
+    Query(q): Query<SessionEventsQ>,
+) -> ApiResult<Value> {
+    let session = bound_session(&st, &bound, &id).await?;
+    let filter = memory_core::trace::EventFilter {
+        kinds: q.kinds.as_deref().map(memory_core::trace::EventKind::parse_list).unwrap_or_default(),
+        failed_only: q.failed.unwrap_or(false),
+        query: q.q,
+        limit: q.limit.unwrap_or(0),
+        text_max: q.text_max.unwrap_or(2000),
+        with_input: q.input.unwrap_or(false),
+    };
+    let events = st.rt.pipeline.session_events(&session.id, Some(&session), &filter);
+    Ok(Json(json!({"schema": memory_core::trace::SESSION_EVENT_SCHEMA, "session": session, "events": events})))
+}
+
+/// Ringkasan sesi untuk lensa UI: berkas diubah, token, kegagalan + nasib percobaan ulang, MCP.
+async fn session_summary(State(st): State<AppState>, Path(id): Path<String>, bound: Option<Extension<BoundSubject>>) -> ApiResult<memory_extract::activity::SessionSummary> {
+    let session = bound_session(&st, &bound, &id).await?;
+    st.rt.pipeline.session_summary(&session.subject, &session.id).await.map(Json).map_err(curate_err)
+}
+
+/// Brief handoff sebuah sesi (sudah diredaksi) dan client yang bisa melanjutkannya.
+async fn session_handoff(State(st): State<AppState>, Path(id): Path<String>, bound: Option<Extension<BoundSubject>>) -> ApiResult<Value> {
+    let session = bound_session(&st, &bound, &id).await?;
+    let (session, brief) = st.rt.pipeline.handoff_brief(&session.subject, &session.id).await.map_err(curate_err)?;
+    let runtimes: Vec<Value> = memory_extract::handoff::RUNTIMES
+        .iter()
+        .map(|r| json!({"client": r.client, "program": r.program, "native_resume": r.resume.is_some(), "verified": r.verified}))
+        .collect();
+    Ok(Json(json!({"session": session, "brief": brief, "runtimes": runtimes})))
+}
+
+/// Arsipkan/pulihkan/sunting pelajaran (`{status?, action?, reason?, title?, detail?, kind?}`).
+async fn lesson_patch(
+    State(st): State<AppState>,
+    Path((s, id)): Path<(String, String)>,
+    Json(b): Json<memory_extract::curate::LessonEdit>,
+) -> ApiResult<Lesson> {
+    check(&s)?;
+    st.rt.pipeline.curate_lesson(&s, &id, &b).await.map(Json).map_err(curate_err)
+}
+
+/// "Hapus" pelajaran = arsipkan (non-destruktif). `?reason=salah: ...` mencegahnya hidup lagi.
+async fn lesson_delete(State(st): State<AppState>, Path((s, id)): Path<(String, String)>, Query(q): Query<LessonDeleteQ>) -> ApiResult<Lesson> {
+    check(&s)?;
+    let edit = memory_extract::curate::LessonEdit { action: Some("archive".into()), reason: q.reason, ..Default::default() };
+    st.rt.pipeline.curate_lesson(&s, &id, &edit).await.map(Json).map_err(curate_err)
+}
+
+#[derive(Deserialize)]
+struct LessonDeleteQ {
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 async fn sessions(State(st): State<AppState>, Path(s): Path<String>, Query(q): Query<ProjectQ>) -> ApiResult<Vec<Session>> {
@@ -1513,6 +1805,37 @@ async fn mcp_uninstall(State(st): State<AppState>, Path(id): Path<String>) -> Ap
     Ok(Json(
         json!({"ok": true, "message": msg, "status": crate::install::status(&dirs, c, &url, token)}),
     ))
+}
+
+fn skill_dirs() -> Result<Vec<PathBuf>, ApiError> {
+    let dirs = crate::install::Dirs::from_env().ok_or_else(|| ApiError::Internal("folder home pengguna tidak diketahui".into()))?;
+    Ok(crate::skills::default_dirs(&dirs))
+}
+
+/// Status Agent Skills bawaan engram di folder skill pengguna.
+async fn skills_status(State(st): State<AppState>) -> ApiResult<Value> {
+    // Sama seperti pemasangan MCP: hanya untuk server di komputer ini sendiri.
+    mcp_target(&st)?;
+    Ok(Json(json!({"skills": crate::skills::status(&skill_dirs()?)})))
+}
+
+#[derive(Deserialize, Default)]
+struct SkillsIn {
+    #[serde(default)]
+    force: bool,
+}
+
+/// `install` | `uninstall` skill bawaan. Berkas yang diubah tangan dilewati kecuali `force`.
+async fn skills_action(State(st): State<AppState>, Path(action): Path<String>, body: Option<Json<SkillsIn>>) -> ApiResult<Value> {
+    mcp_target(&st)?;
+    let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    let targets = skill_dirs()?;
+    let out = match action.as_str() {
+        "install" => crate::skills::install(&targets, force)?,
+        "uninstall" => crate::skills::uninstall(&targets, force)?,
+        a => return Err(ApiError::BadRequest(format!("aksi tidak dikenal: {a} (install|uninstall)"))),
+    };
+    Ok(Json(json!({"skills": out})))
 }
 
 async fn services(State(st): State<AppState>) -> ApiResult<Value> {

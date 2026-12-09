@@ -590,6 +590,10 @@ pub(crate) async fn collect(rt: &Runtime, subject: &str, t: &Target, names: &[St
             if n >= cap || skip_lessons.contains(&l.id) {
                 continue;
             }
+            // Kandidat belum diputuskan: tidak pernah keluar dari perangkat ini.
+            if l.status == "candidate" {
+                continue;
+            }
             let (Some(title), Some(detail)) = (cl.clean(&l.title), cl.clean(&l.detail)) else { continue };
             if title.is_empty() {
                 continue;
@@ -599,7 +603,8 @@ pub(crate) async fn collect(rt: &Runtime, subject: &str, t: &Target, names: &[St
             if !seen.insert(id.clone()) {
                 continue;
             }
-            let status = if l.status == "archived" { "archived" } else { "active" };
+            // Ditolak/digantikan = tidak berlaku lagi bagi rekan tim, sama seperti diarsipkan.
+            let status = if matches!(l.status.as_str(), "archived" | "rejected" | "superseded") { "archived" } else { "active" };
             out.push(Record {
                 kind: "lessons",
                 id,
@@ -1067,7 +1072,14 @@ pub(crate) async fn apply_record(rt: &Runtime, subject: &str, project: &str, who
                     let before = local.clone();
                     if rs.imported.get(&rkey) == Some(&local.id) {
                         // Pelajaran milik rekan: ikuti status & hitungan penulisnya.
-                        local.status = if archived { "archived".into() } else if local.status == "archived" { "active".into() } else { local.status.clone() };
+                        // Pelajaran yang diarsipkan pengguna sebagai `salah:` tidak dipulihkan oleh salinan rekan.
+                        local.status = if archived {
+                            "archived".into()
+                        } else if local.status == "archived" && !local.is_rejected() {
+                            "active".into()
+                        } else {
+                            local.status.clone()
+                        };
                         local.occurrences = local.occurrences.max(occ);
                     } else if !archived && rs.confirmed.insert(rkey.clone()) {
                         // Rekan menemukan pelajaran yang sama: dikuatkan sekali.
@@ -1095,8 +1107,12 @@ pub(crate) async fn apply_record(rt: &Runtime, subject: &str, project: &str, who
                         evidence: vec![],
                         status: "active".into(),
                         promoted_to: None,
+                        archived_reason: None,
+                        curated_at: None,
+                        origin: "imported".into(),
                         created_at: now.clone(),
                         updated_at: now.clone(),
+                        ..Default::default()
                     };
                     rt.store.put_lesson(&l).await?;
                     rs.imported.insert(rkey, l.id);
@@ -1742,8 +1758,11 @@ mod tests {
             evidence: vec![Evidence { episode_id: "ep-lokal".into(), quote: String::new() }],
             status: "active".into(),
             promoted_to: None,
+            archived_reason: None,
+            curated_at: None,
             created_at: now.clone(),
             updated_at: now.clone(),
+            ..Default::default()
         };
         a.store.put_lesson(&lesson("Jalankan migrasi sebelum tes", "Tes integrasi butuh skema terbaru.")).await.unwrap();
         a.store.put_lesson(&lesson("Kunci server staging", "<private>kata sandi ada di catatan pribadi</private>")).await.unwrap();

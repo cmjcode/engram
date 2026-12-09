@@ -1389,6 +1389,12 @@ fn fallback_decision(
             ReviewDecision::Approve,
             format!("{prefix} Prinsip/disposisi dikonfirmasi aktif"),
         ),
+        // Tidak pernah sampai ke sini (disaring sebelum resolusi otomatis); bila sampai,
+        // pilih yang aman: kandidat pelajaran tidak disetujui tanpa manusia.
+        ReviewKind::LessonCandidate => (
+            ReviewDecision::Reject,
+            format!("{prefix} Kandidat pelajaran butuh keputusan manusia"),
+        ),
     }
 }
 
@@ -1423,6 +1429,11 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
         .store
         .list_reviews(subject, ReviewStatus::Open, None, 500)
         .await?;
+    // Kandidat pelajaran adalah gerbang review manusia: resolusi otomatis melewatinya.
+    let open: Vec<ReviewItem> = open
+        .into_iter()
+        .filter(|r| r.kind != ReviewKind::LessonCandidate)
+        .collect();
     report.total_open += open.len() as u32;
     if open.is_empty() {
         return Ok(report);
@@ -1442,6 +1453,7 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
     let mut prepared: Vec<PreparedReview> = Vec::with_capacity(open.len());
     for mut r in open {
         match r.kind {
+            ReviewKind::LessonCandidate => continue,
             ReviewKind::Conflict => {
                 let old_id = r.payload["existing"]
                     .as_str()

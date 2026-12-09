@@ -163,6 +163,99 @@ pub struct ProjectContext {
     pub group: Option<crate::GroupContext>,
     /// Ringkasan konteks siap pakai untuk AI coding agent.
     pub context: String,
+    /// ID butir yang benar-benar tampil di `context` (setelah urutan & anggaran).
+    #[serde(default)]
+    pub refs: ContextRefs,
+}
+
+/// ID butir yang dirender ke teks konteks, agar klien bisa merujuk/mengoreksinya
+/// (`get_episodes`, `compact(fact_rejections)`, `curate_lesson`) tanpa menerima daftar penuh.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ContextRefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(default)]
+    pub facts: Vec<String>,
+    #[serde(default)]
+    pub lessons: Vec<String>,
+    #[serde(default)]
+    pub principles: Vec<String>,
+    #[serde(default)]
+    pub episodes: Vec<String>,
+}
+
+/// Jumlah baris indeks episode di `project_context`.
+const PC_INDEX_EPISODES: usize = 15;
+/// Episode proyek lain yang menyebut entitas proyek ini: hanya sebagai rujukan, sedikit.
+const PC_MENTION_EPISODES: usize = 3;
+/// Fakta di mana proyek hanya menjadi objek ("Tabular terintegrasi dengan Engram").
+const PC_MAX_OBJECT_FACTS: usize = 5;
+/// Dua pernyataan fakta dengan kemiripan (dua arah) setinggi ini dianggap kembar.
+const FACT_DUP_SIMILARITY: f32 = 0.85;
+/// Dua prinsip dengan kemiripan teks setinggi ini dianggap kembar.
+const PRINCIPLE_DUP_SIMILARITY: f32 = 0.8;
+/// Fakta `bug_fix` lebih tua dari ini turun ke akhir daftar (kemungkinan sudah selesai).
+const STALE_BUGFIX_DAYS: i64 = 30;
+
+fn similar_both_ways(a: &str, b: &str) -> f32 {
+    use memory_core::text::semantic_text_similarity as sim;
+    sim(a, b).min(sim(b, a))
+}
+
+/// Urutan kategori fakta di konteks proyek: arsitektur & stack dulu, peristiwa terakhir.
+fn category_rank(category: &str, valid_from: Option<&str>, stale_before: &str) -> u8 {
+    match category {
+        "arsitektur" => 0,
+        "tech_stack" => 1,
+        "konvensi_kode" => 2,
+        "aturan_bisnis" => 3,
+        "infrastruktur" => 4,
+        "workflow" => 5,
+        "komponen" | "proyek" => 6,
+        "bug_fix" if valid_from.is_some_and(|d| d < stale_before) => 9,
+        "bug_fix" => 7,
+        _ => 8,
+    }
+}
+
+/// Susun fakta proyek: fakta dengan pelaku = proyek dulu, fakta di mana proyek hanya objek
+/// dibatasi; kembar dibuang (yang terbaru dipertahankan); urut kategori lalu terbaru.
+pub fn arrange_project_facts(facts: Vec<FactView>, is_actor: impl Fn(&FactView) -> bool, today: &str) -> (Vec<FactView>, Vec<FactView>) {
+    let stale_before = chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d")
+        .map(|d| (d - chrono::Duration::days(STALE_BUGFIX_DAYS)).format("%Y-%m-%d").to_string())
+        .unwrap_or_default();
+    let mut facts = facts;
+    // Terbaru dulu agar dedup mempertahankan versi terbaru.
+    facts.sort_by(|a, b| b.valid_from.cmp(&a.valid_from));
+    let mut kept: Vec<FactView> = Vec::new();
+    for f in facts {
+        if kept.iter().any(|k| k.id == f.id || similar_both_ways(&k.statement, &f.statement) >= FACT_DUP_SIMILARITY) {
+            continue;
+        }
+        kept.push(f);
+    }
+    let rank = |f: &FactView| (crate::is_event_fact(&f.category), category_rank(&f.category, f.valid_from.as_deref(), &stale_before));
+    let (mut actor, mut object): (Vec<FactView>, Vec<FactView>) = kept.into_iter().partition(|f| is_actor(f));
+    // sort_by_key stabil: di dalam kategori yang sama urutan terbaru dipertahankan.
+    actor.sort_by_key(rank);
+    object.sort_by_key(rank);
+    object.truncate(PC_MAX_OBJECT_FACTS);
+    (actor, object)
+}
+
+/// Buang prinsip kembar (urutan masukan dipertahankan), ambil maks. `max`.
+pub fn dedup_principles(views: impl IntoIterator<Item = PrincipleView>, max: usize) -> Vec<PrincipleView> {
+    let mut out: Vec<PrincipleView> = Vec::new();
+    for v in views {
+        if out.len() >= max {
+            break;
+        }
+        if out.iter().any(|o| similar_both_ways(&o.principle.statement, &v.principle.statement) >= PRINCIPLE_DUP_SIMILARITY) {
+            continue;
+        }
+        out.push(v);
+    }
+    out
 }
 
 /// Opsi tool baca (anggaran & cakupan).
@@ -488,12 +581,31 @@ impl Retriever {
     }
 
     pub async fn principles(&self, subject: &str, situation: Option<&str>) -> Result<Vec<PrincipleView>> {
+        Ok(self.principles_scored(subject, situation).await?.0)
+    }
+
+    /// Prinsip yang relevan dengan `situation`: relevansi embedding ≥
+    /// `retrieval.principle_min_relevance`, tanpa kembar, maks. `max`. Bila embedding tidak
+    /// tersedia relevansi tidak bisa diukur, jadi hasilnya kosong (lebih baik tidak ada
+    /// daripada prinsip tak terkait); pemanggil boleh memakai fallback sendiri.
+    pub async fn relevant_principles(&self, subject: &str, situation: &str, max: usize) -> Result<Vec<PrincipleView>> {
+        let (all, ranked) = self.principles_scored(subject, Some(situation)).await?;
+        if !ranked {
+            return Ok(vec![]);
+        }
+        Ok(dedup_principles(all.into_iter().filter(|p| p.relevance >= self.cfg.retrieval.principle_min_relevance), max))
+    }
+
+    /// (prinsip urut relevansi, `true` bila relevansi dari embedding; `false` = urutan keyakinan).
+    async fn principles_scored(&self, subject: &str, situation: Option<&str>) -> Result<(Vec<PrincipleView>, bool)> {
         let all = self.store.list_principles(subject, Some(ReflectiveStatus::Active)).await?;
+        let mut ranked = false;
         let rel: Vec<f32> = match situation.filter(|s| !s.trim().is_empty()) {
             Some(s) if !all.is_empty() => {
                 if let Ok(q) = self.embedder.embed_one(s).await
                     && let Ok(vs) = self.embed_cached(&all.iter().map(|p| p.statement.clone()).collect::<Vec<_>>()).await
                 {
+                    ranked = true;
                     vs.iter().map(|v| cosine(v, &q)).collect()
                 } else {
                     all.iter().map(|p| p.confidence).collect()
@@ -508,7 +620,7 @@ impl Retriever {
             out.push(PrincipleView { principle: p, evidence, relevance: r });
         }
         out.sort_by(|a, b| b.relevance.total_cmp(&a.relevance));
-        Ok(out)
+        Ok((out, ranked))
     }
 
     /// System prompt persona: gaya tutur + prinsip + memori relevan + guardrail.
@@ -560,10 +672,11 @@ impl Retriever {
 
     pub async fn project_context_with(&self, subject: &str, project: &str, task: Option<&str>, opts: &ToolOpts) -> Result<ProjectContext> {
         let proj = project.trim();
+        let task = task.map(str::trim).filter(|t| !t.is_empty());
         let explicit_budget = opts.budget_tokens.is_some();
         let budget_tokens = opts.budget_tokens.unwrap_or(self.cfg.retrieval.tool_budget_tokens).clamp(200, 50_000);
         let project_names = self.store.project_names(subject, proj).await?;
-        let query_str = match task.map(str::trim).filter(|t| !t.is_empty()) {
+        let query_str = match task {
             Some(t) => format!("{proj} {t}"),
             None => format!("{proj} arsitektur tech stack konvensi keputusan aturan bug"),
         };
@@ -574,8 +687,13 @@ impl Retriever {
             limit: Some(15),
             ..Default::default()
         };
+        let now = chrono::Utc::now();
+        let today = now.format("%Y-%m-%d").to_string();
+        let ic = &self.cfg.inject;
+        let rules_since = (now - chrono::Duration::days(i64::from(ic.decisions_window_days))).format("%Y-%m-%d").to_string();
 
-        // Jalankan pencarian recall, entitas proyek, daftar episode proyek, prinsip, pelajaran, dan sesi secara paralel.
+        // Jalankan pencarian recall, entitas proyek, kolam episode (terbaru, keputusan, sering
+        // dirujuk), prinsip, pelajaran, sesi, dan metadata secara paralel.
         let ep_fut = async {
             Ok::<_, crate::RetrieveError>(
                 self.store
@@ -585,7 +703,7 @@ impl Retriever {
                             status: Some(EpisodeStatus::Active),
                             project: Some(proj.to_string()),
                             projects: project_names.clone(),
-                            limit: 25,
+                            limit: 30,
                             newest_first: true,
                             ..Default::default()
                         },
@@ -593,6 +711,8 @@ impl Retriever {
                     .await?,
             )
         };
+        let rules_fut = async { Ok::<_, crate::RetrieveError>(self.store.rule_episodes(subject, &project_names, &rules_since, 20).await?) };
+        let freq_fut = async { Ok::<_, crate::RetrieveError>(self.store.frequent_episodes(subject, &project_names, 10).await?) };
         let lessons_fut = async {
             Ok::<_, crate::RetrieveError>(self.store.list_lessons(subject, &project_names, Some("active"), 16).await?)
         };
@@ -601,24 +721,18 @@ impl Retriever {
         };
         let metas_fut = async { Ok::<_, crate::RetrieveError>(self.store.list_project_meta(subject).await?) };
         let rows_fut = async { Ok::<_, crate::RetrieveError>(self.store.episode_link_rows(subject).await?) };
-        let (recall, entity, mut ep_list, principles_raw, mut lessons, sessions, metas, link_rows) = tokio::try_join!(
+        let (recall, entity, ep_list, rule_eps, freq_eps, principles, mut lessons, sessions, metas, link_rows) = tokio::try_join!(
             self.recall(&rq),
             self.find_entity(subject, proj),
             ep_fut,
-            self.principles(subject, task.or(Some(proj))),
+            rules_fut,
+            freq_fut,
+            self.relevant_principles(subject, task.unwrap_or(proj), 5),
             lessons_fut,
             sessions_fut,
             metas_fut,
             rows_fut,
         )?;
-
-        if let Some(ent) = &entity {
-            for ep in self.store.episodes_mentioning(&ent.id, 20).await? {
-                if !ep_list.iter().any(|x| x.id == ep.id) {
-                    ep_list.push(ep);
-                }
-            }
-        }
 
         let matches_proj_name = |name: &str| -> bool {
             memory_core::project::same_project(name, proj) || project_names.iter().any(|n| memory_core::project::same_project(name, n))
@@ -630,34 +744,57 @@ impl Retriever {
                 nn.chars().count() >= 3 && nt.contains(&nn)
             })
         };
-
-        let recall_ep_ids: Vec<String> =
-            recall.episodes.iter().filter(|h| !ep_list.iter().any(|x| x.id == h.id)).map(|h| h.id.clone()).collect();
-        for ep in self.store.episodes_by_ids(&recall_ep_ids).await? {
-            if ep_list.iter().any(|x| x.id == ep.id) {
-                continue;
-            }
-            // Cegah episode dari proyek lain bocor ke konteks proyek ini:
-            let belongs = match ep.project.as_deref() {
+        // Episode milik proyek ini: proyeknya cocok, atau tanpa proyek tetapi menyebut proyek ini.
+        let belongs = |ep: &Episode| -> bool {
+            match ep.project.as_deref() {
                 Some(ep_proj) => matches_proj_name(ep_proj),
                 None => {
-                    entity.as_ref().is_some_and(|ent| ep.entity_ids.contains(&ent.id))
-                        || text_mentions_proj(&ep.text)
-                        || text_mentions_proj(&ep.title)
+                    entity.as_ref().is_some_and(|ent| ep.entity_ids.contains(&ent.id)) || text_mentions_proj(&ep.text) || text_mentions_proj(&ep.title)
                 }
-            };
-            if belongs {
-                ep_list.push(ep);
+            }
+        };
+
+        // `own`: episode proyek ini (sumber keputusan, bukti fakta, berkas basi).
+        // `mentions`: episode proyek LAIN yang menyebut entitas proyek ini; hanya sebagai
+        // rujukan di indeks, keputusannya tidak ikut (dulu keputusan VOLTUNES bocor ke ENGRAM).
+        let mut own: Vec<Episode> = Vec::new();
+        let push_own = |own: &mut Vec<Episode>, ep: &Episode| {
+            if !own.iter().any(|x| x.id == ep.id) {
+                own.push(ep.clone());
+            }
+        };
+        for ep in ep_list.iter().chain(rule_eps.iter()).chain(freq_eps.iter()) {
+            push_own(&mut own, ep);
+        }
+        let mut mentions: Vec<Episode> = Vec::new();
+        if let Some(ent) = &entity {
+            for ep in self.store.episodes_mentioning_recent(&ent.id, 20).await? {
+                if own.iter().any(|x| x.id == ep.id) {
+                    continue;
+                }
+                if belongs(&ep) {
+                    own.push(ep);
+                } else {
+                    mentions.push(ep);
+                }
             }
         }
+        let recall_order: Vec<String> = recall.episodes.iter().map(|h| h.id.clone()).collect();
+        let missing: Vec<String> = recall_order.iter().filter(|id| !own.iter().any(|x| &x.id == *id)).cloned().collect();
+        for ep in self.store.episodes_by_ids(&missing).await? {
+            if belongs(&ep) {
+                push_own(&mut own, &ep);
+            }
+        }
+        own.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.id.cmp(&b.id)));
 
-        let proj_ep_ids: HashSet<String> = ep_list.iter().map(|e| e.id.clone()).collect();
-        let mut current_facts: Vec<FactView> = Vec::new();
+        let proj_ep_ids: HashSet<String> = own.iter().map(|e| e.id.clone()).collect();
+        let mut raw_current: Vec<FactView> = Vec::new();
         let mut history_facts: Vec<FactView> = Vec::new();
         if let Some(ent) = &entity
             && let Ok(Some(w)) = self.who_is_id(subject, &ent.id).await
         {
-            current_facts = w.current_facts;
+            raw_current = w.current_facts;
             history_facts = w.history;
         }
         for fv in &recall.facts {
@@ -670,25 +807,37 @@ impl Retriever {
                 continue;
             }
             if fv.current {
-                if !current_facts.iter().any(|x| x.id == fv.id) {
-                    current_facts.push(fv.clone());
+                if !raw_current.iter().any(|x| x.id == fv.id) {
+                    raw_current.push(fv.clone());
                 }
             } else if !history_facts.iter().any(|x| x.id == fv.id) {
                 history_facts.push(fv.clone());
             }
         }
+        let is_actor = |f: &FactView| entity.as_ref().is_some_and(|ent| f.entity.eq_ignore_ascii_case(&ent.name)) || matches_proj_name(&f.entity);
+        let (actor_facts, object_facts) = arrange_project_facts(raw_current, is_actor, &today);
+        let mut current_facts: Vec<FactView> = actor_facts.iter().chain(object_facts.iter()).cloned().collect();
+        current_facts.truncate(40);
+        history_facts.truncate(20);
 
+        // Keputusan hanya dari episode proyek ini, terbaru dulu; dengan `task`, yang paling
+        // mirip tugas dulu (urut stabil: seri tetap terbaru dulu).
         let mut decisions: Vec<Decision> = Vec::new();
-        for ep in &ep_list {
+        for ep in &own {
             for d in &ep.decisions {
                 if !decisions.iter().any(|x| x.situation == d.situation && x.action == d.action) {
                     decisions.push(d.clone());
                 }
             }
         }
+        if let Some(t) = task {
+            let score = |d: &Decision| memory_core::text::semantic_text_similarity(t, &format!("{} {}", d.situation, d.action));
+            decisions.sort_by(|a, b| score(b).total_cmp(&score(a)));
+        }
+        decisions.truncate(15);
 
-        // Bila ada `task`, prioritaskan pelajaran (`lessons`) dan fakta yang paling relevan secara semantik dengan tugas.
-        if let Some(t) = task.map(str::trim).filter(|t| !t.is_empty()) {
+        // Bila ada `task`, prioritaskan pelajaran (`lessons`) yang paling relevan secara semantik dengan tugas.
+        if let Some(t) = task {
             lessons.sort_by(|a, b| {
                 let sa =
                     (a.occurrences as f32 * 0.25) + memory_core::text::semantic_text_similarity(t, &format!("{} {}", a.title, a.detail));
@@ -699,13 +848,21 @@ impl Retriever {
         }
         lessons.truncate(12);
 
-        // Keputusan & fakta: utamakan yang bukan "peristiwa" sekali-pakai, lalu batasi jumlah.
-        current_facts.sort_by_key(|f| crate::is_event_fact(&f.category));
-        current_facts.truncate(40);
-        history_facts.truncate(20);
-        decisions.truncate(15);
-        let episodes: Vec<EpisodeRef> = ep_list.iter().take(15).map(EpisodeRef::from).collect();
-        let principles: Vec<PrincipleView> = principles_raw.into_iter().take(8).collect();
+        // Indeks episode berkeranjang: terbaru (atau paling relevan dengan `task`), keputusan &
+        // aturan dalam jendela waktu, dan yang sering dirujuk; plus sedikit rujukan proyek lain.
+        let recent_pool: Vec<Episode> = match task {
+            Some(_) => {
+                let mut v: Vec<Episode> = recall_order.iter().filter_map(|id| own.iter().find(|e| &e.id == id).cloned()).collect();
+                v.extend(own.iter().filter(|e| !recall_order.contains(&e.id)).cloned());
+                v
+            }
+            None => own.clone(),
+        };
+        let quotas = crate::Quotas::split(PC_INDEX_EPISODES, ic.decisions_pct, ic.frequent_pct);
+        let picked = crate::pick_index(&recent_pool, &rule_eps, &freq_eps, quotas);
+        mentions.truncate(PC_MENTION_EPISODES);
+        let episodes: Vec<EpisodeRef> = picked.all().chain(mentions.iter()).map(EpisodeRef::from).collect();
+
         let meta = metas
             .iter()
             .find(|m| memory_core::project::project_key(&m.project) == memory_core::project::project_key(proj))
@@ -760,7 +917,7 @@ impl Retriever {
         } else {
             let cwds: Vec<String> = sessions.iter().filter_map(|s| s.cwd.clone()).collect();
             let own_ids: HashSet<String> = lessons.iter().map(|l| l.id.clone()).collect();
-            self.group_context(subject, meta.as_ref().map(|m| m.project.as_str()).unwrap_or(proj), &metas, &cwds, &own_ids)
+            self.group_context(subject, meta.as_ref().map(|m| m.project.as_str()).unwrap_or(proj), &metas, &cwds, &own_ids, task)
                 .await?
                 .filter(|g| g.has_data() || !g.lessons.is_empty() || !g.episodes.is_empty())
         };
@@ -790,7 +947,7 @@ impl Retriever {
         let stale_files = match &repo_root {
             Some(root) => {
                 let mut touched: Vec<String> = Vec::new();
-                for ep in ep_list.iter().take(15) {
+                for ep in picked.all() {
                     for f in ep.files_modified.iter().chain(ep.files_read.iter()) {
                         if !touched.contains(f) {
                             touched.push(f.clone());
@@ -803,6 +960,7 @@ impl Retriever {
         };
 
         let mut ctx = String::new();
+        let mut refs = ContextRefs { entity_id: entity.as_ref().map(|e| e.id.clone()), ..Default::default() };
         let push = |line: &str, out: &mut String| -> bool {
             if crate::approx_tokens(out) + crate::approx_tokens(line) > limit.get() {
                 return false;
@@ -814,8 +972,9 @@ impl Retriever {
         push(&format!("# Konteks Proyek & Memori Kerja: {proj}"), &mut ctx);
         if let Some(ent) = &entity {
             let mut l = format!("Entitas: {} ({})", ent.name, ent.kind.label_id());
-            if !ent.aliases.is_empty() {
-                l.push_str(&format!(" | alias: {}", ent.aliases.join(", ")));
+            let aliases: Vec<&str> = ent.aliases.iter().map(String::as_str).filter(|a| memory_core::project::is_project_like_alias(a)).collect();
+            if !aliases.is_empty() {
+                l.push_str(&format!(" | alias: {}", aliases.join(", ")));
             }
             if let Some(g) = &git_info
                 && (g.branch.is_some() || g.commit.is_some())
@@ -857,20 +1016,36 @@ impl Retriever {
             push(&format!("Catatan: berkas di memori lama yang sudah tidak ada di disk: {}", listed.join(", ")), &mut ctx);
         }
         if !lessons.is_empty() {
-            push("\n## Konvensi & jebakan proyek (berulang)", &mut ctx);
+            push("\n## Konvensi & jebakan proyek (berulang; koreksi: curate_lesson(id))", &mut ctx);
             for l in &lessons {
                 let n = if l.occurrences > 1 { format!(" (x{})", l.occurrences) } else { String::new() };
-                if !push(&format!("- [{}] {}{n}", l.kind.label_id(), l.title), &mut ctx) {
+                if !push(&format!("- [{}] {}{n} ls:{}", l.kind.label_id(), l.title, l.id), &mut ctx) {
                     break;
                 }
+                refs.lessons.push(l.id.clone());
             }
         }
-        if !current_facts.is_empty() {
-            push("\n## Fakta & arsitektur aktif (berlaku sekarang)", &mut ctx);
-            for f in current_facts.iter().filter(|f| !crate::is_event_fact(&f.category)).take(25) {
-                let cite = f.evidence.first().map(|e| format!(" [ep:{e}]")).unwrap_or_default();
-                if !push(&format!("- [{}] {}{cite}", if f.category.is_empty() { "umum" } else { &f.category }, f.statement), &mut ctx) {
+        let fact_line = |f: &FactView| {
+            let cite = f.evidence.first().map(|e| format!(" [ep:{e}]")).unwrap_or_default();
+            format!("- [{}] {} f:{}{cite}", if f.category.is_empty() { "umum" } else { &f.category }, f.statement, f.id)
+        };
+        let shown_actor: Vec<&FactView> = actor_facts.iter().filter(|f| !crate::is_event_fact(&f.category)).take(25).collect();
+        let shown_object: Vec<&FactView> = object_facts.iter().filter(|f| !crate::is_event_fact(&f.category)).collect();
+        if !shown_actor.is_empty() || !shown_object.is_empty() {
+            push("\n## Fakta & arsitektur aktif (berlaku sekarang; fakta salah: compact(fact_rejections=[id]))", &mut ctx);
+            for f in &shown_actor {
+                if !push(&fact_line(f), &mut ctx) {
                     break;
+                }
+                refs.facts.push(f.id.clone());
+            }
+            if !shown_object.is_empty() {
+                push("### Disebut oleh entitas/proyek lain", &mut ctx);
+                for f in &shown_object {
+                    if !push(&fact_line(f), &mut ctx) {
+                        break;
+                    }
+                    refs.facts.push(f.id.clone());
                 }
             }
         }
@@ -884,19 +1059,38 @@ impl Retriever {
             }
         }
         if !principles.is_empty() {
-            push("\n## Prinsip kerja subjek (lintas proyek)", &mut ctx);
-            for p in principles.iter().take(5) {
+            push("\n## Prinsip kerja subjek (relevan dengan proyek/tugas ini)", &mut ctx);
+            for p in &principles {
                 if !push(&format!("- {}", p.principle.statement), &mut ctx) {
                     break;
                 }
+                refs.principles.push(p.principle.id.clone());
             }
         }
         if !episodes.is_empty() {
             push("\n## Indeks sesi & riwayat (ambil detail: get_episodes(ids=[...]))", &mut ctx);
-            for ep in &episodes {
-                let date = ep.time_start.as_deref().unwrap_or(&ep.time);
-                if !push(&crate::index_line(&ep.id, date, ep.obs_type.as_deref(), None, &ep.title, ep.approx_tokens), &mut ctx) {
+            let recent_title = if task.is_some() { "### Paling relevan & terbaru" } else { "### Terbaru" };
+            let sections: [(&str, &[Episode], bool); 4] = [
+                (recent_title, &picked.recent, false),
+                ("### Keputusan & aturan", &picked.decisions, false),
+                ("### Sering dirujuk", &picked.frequent, false),
+                ("### Disebut di proyek lain", &mentions, true),
+            ];
+            'sections: for (title, eps, label_project) in sections {
+                if eps.is_empty() {
+                    continue;
+                }
+                if !push(title, &mut ctx) {
                     break;
+                }
+                for ep in eps {
+                    let r = EpisodeRef::from(ep);
+                    let date = r.time_start.as_deref().unwrap_or(&r.time);
+                    let proj_label = if label_project { ep.project.as_deref() } else { None };
+                    if !push(&crate::index_line(&r.id, date, r.obs_type.as_deref(), proj_label, &r.title, r.approx_tokens), &mut ctx) {
+                        break 'sections;
+                    }
+                    refs.episodes.push(r.id);
                 }
             }
         }
@@ -938,6 +1132,7 @@ impl Retriever {
             related_auto,
             group,
             context: ctx,
+            refs,
         })
     }
 

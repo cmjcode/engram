@@ -22,6 +22,7 @@ pub struct MemoryConfig {
     pub backup: BackupConfig,
     pub privacy: PrivacyConfig,
     pub inject: InjectConfig,
+    pub lessons: LessonsConfig,
     pub repo_share: RepoShareConfig,
     pub hub: HubConfig,
 }
@@ -242,11 +243,25 @@ pub struct RetrievalConfig {
     /// `project_context` bila proyek tergabung dalam grup (tag bersama, mis. `VOLTUNES`).
     /// Dipakai saat klien tidak memberi `budget`; bila `budget` diberi, grup mendapat ~40%.
     pub group_budget_tokens: usize,
+    /// Relevansi (kosinus embedding) minimal agar prinsip kerja ikut tampil di
+    /// `project_context` dan konteks awal sesi. Di bawah ini prinsip dianggap tidak terkait
+    /// (mis. prinsip UI di proyek backend) dan tidak dirender.
+    pub principle_min_relevance: f32,
 }
 
 impl Default for RetrievalConfig {
     fn default() -> Self {
-        Self { rrf_k: 60.0, top_k: 8, candidate_k: 40, context_budget_tokens: 3000, min_similarity: 0.35, graph_hops: 2, tool_budget_tokens: 2500, group_budget_tokens: 3000 }
+        Self {
+            rrf_k: 60.0,
+            top_k: 8,
+            candidate_k: 40,
+            context_budget_tokens: 3000,
+            min_similarity: 0.35,
+            graph_hops: 2,
+            tool_budget_tokens: 2500,
+            group_budget_tokens: 3000,
+            principle_min_relevance: 0.45,
+        }
     }
 }
 
@@ -270,6 +285,12 @@ pub struct ScheduleConfig {
     pub storage_compact_hours: u64,
     /// Jumlah folder ekspor otomatis terbaru yang disimpan di `exports/` (0 = simpan semua).
     pub export_keep: usize,
+    /// Interval impor sesi dari session store client tanpa hook engram (detik, 0 = mati).
+    /// Tiap giliran yang diimpor memicu ekstraksi LLM; jalankan
+    /// `engram sessions sync --dry-run` dulu untuk melihat jumlahnya.
+    pub session_sync_secs: u64,
+    /// Batas giliran yang diimpor per putaran otomatis.
+    pub session_sync_max_turns: usize,
 }
 
 impl Default for ScheduleConfig {
@@ -286,6 +307,8 @@ impl Default for ScheduleConfig {
             retry_failed_max: 20,
             storage_compact_hours: 24,
             export_keep: 7,
+            session_sync_secs: 0,
+            session_sync_max_turns: 20,
         }
     }
 }
@@ -383,11 +406,54 @@ pub struct InjectConfig {
     pub sessions: usize,
     /// Sertakan memori dari semua client AI, bukan hanya client yang sedang dipakai.
     pub include_all_clients: bool,
+    /// Bagian (%) kuota `observations` untuk keputusan & aturan (episode `decision`/`lesson`
+    /// atau yang memuat keputusan) dalam `decisions_window_days` terakhir, di luar yang
+    /// terbaru. Tanpa ini indeks hanya berisi observasi hari ini.
+    pub decisions_pct: usize,
+    /// Bagian (%) kuota `observations` untuk episode yang paling sering diceritakan ulang.
+    pub frequent_pct: usize,
+    /// Jendela waktu (hari) keranjang keputusan & aturan.
+    pub decisions_window_days: u32,
 }
 
 impl Default for InjectConfig {
     fn default() -> Self {
-        Self { enabled: true, max_chars: 9500, observations: 30, sessions: 3, include_all_clients: true }
+        Self {
+            enabled: true,
+            max_chars: 9500,
+            observations: 30,
+            sessions: 3,
+            include_all_clients: true,
+            decisions_pct: 30,
+            frequent_pct: 20,
+            decisions_window_days: 90,
+        }
+    }
+}
+
+/// Gerbang review pelajaran proyek (konvensi, jebakan, alur kerja) dari sesi agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LessonsConfig {
+    /// `auto`: pelajaran baru dari sesi menjadi kandidat lalu dinilai; skor tinggi disetujui
+    /// otomatis, skor rendah ditolak, sisanya masuk antrean review. `always`: semua kandidat
+    /// menunggu keputusan manusia. `off`: langsung aktif (perilaku sebelum gerbang ada).
+    pub review_gate: String,
+    /// Skor minimal untuk disetujui otomatis (mode `auto`).
+    pub auto_accept_score: f32,
+    /// Prasyarat persetujuan otomatis: tugas di sesi sumber dinilai berhasil.
+    pub min_task_success: f32,
+    /// Di bawah skor ini kandidat ditolak otomatis (mode `auto`).
+    pub min_score: f32,
+    /// Jumlah event sesi terbanyak yang dikirim ke evaluator.
+    pub eval_max_events: usize,
+    /// Batas karakter tiap teks event yang dikirim ke evaluator.
+    pub eval_field_chars: usize,
+}
+
+impl Default for LessonsConfig {
+    fn default() -> Self {
+        Self { review_gate: "auto".into(), auto_accept_score: 0.75, min_task_success: 0.5, min_score: 0.6, eval_max_events: 80, eval_field_chars: 1200 }
     }
 }
 
@@ -555,6 +621,8 @@ impl MemoryConfig {
         c.vault.engine = "mem".into();
         c.embedding.provider = "hash".into();
         c.embedding.dimension = dimension;
+        // Tes pipeline umum tidak menyediakan jawaban evaluator; tes gerbang menyalakannya sendiri.
+        c.lessons.review_gate = "off".into();
         c
     }
 }

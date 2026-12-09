@@ -192,6 +192,27 @@ engram repo push | pull | status            # kirim / tarik / lihat status (otom
 engram repo migrate                         # pindahkan bundel .engram/members/ lama ke hub, bersihkan repo
 ```
 
+### Putaran belajar: review pelajaran, aktivitas sesi, skill, handoff
+
+Pelajaran yang diekstrak dari sesi lahir sebagai **kandidat** dan baru sampai ke agent setelah direview
+(`[lessons] review_gate = "auto" | "always" | "off"`; pada `auto`, model ringan menilai kandidat terhadap
+event sesinya sendiri dan yang meragukan menunggu Anda). Jejak mentah tiap sesi (perintah dengan exit code,
+suntingan berkas, panggilan MCP, token) tetap bisa dicari, dan sesi bisa dilanjutkan di agent lain.
+
+```sh
+engram lessons list --status candidate      # antrean review; approve <id> | reject <id> | supersede <id> --by <id>
+engram lessons evaluate [--dry-run]         # nilai kandidat dengan model ringan lalu terapkan gerbang
+engram lessons promote <id> [--preview]     # pelajaran aktif -> .agents/skills/<slug>/SKILL.md di repo
+engram sessions show <id> [--events]        # berkas diubah, kegagalan + nasib percobaan ulang, MCP, token
+engram sessions export --out jejak.jsonl    # JSONL, skema engram.session_event.v1, sudah diredaksi
+engram sessions sync --dry-run              # impor sesi dari client tanpa hook (Codex CLI)
+engram handoff resume <id> [--to <client>]  # lanjutkan sesi di agent yang sama atau lain
+engram skills install                       # Agent Skills: engram-recall, -distill, -promote, -handoff
+```
+
+Agent mengakses data yang sama lewat tool MCP `session_activity` (hanya baca) dan `curate_lesson`
+(`create | approve | reject | supersede | skill`). Rinciannya: [docs/PANDUAN.md](docs/PANDUAN.md).
+
 ### Memori tim lewat hub
 
 Siapa pun yang punya akses ke repo otomatis berbagi memori proyeknya: konvensi & jebakan, keputusan,

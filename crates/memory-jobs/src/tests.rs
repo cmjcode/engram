@@ -246,8 +246,11 @@ async fn repo_bundle_roundtrip_distilled_import_and_lesson_promotion() {
         evidence: vec![Evidence { episode_id: format!("ep-{project}"), quote: String::new() }],
         status: "active".into(),
         promoted_to: None,
+        archived_reason: None,
+        curated_at: None,
         created_at: now.clone(),
         updated_at: now.clone(),
+        ..Default::default()
     };
     r.store.put_lesson(&mk("api-a", "Jangan commit tanpa diminta", 2)).await.unwrap();
     r.store.put_lesson(&mk("api-b", "Jangan commit tanpa diminta!", 2)).await.unwrap();

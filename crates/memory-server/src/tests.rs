@@ -1078,3 +1078,106 @@ async fn entity_crud_api_name_is_identity() {
     let r = c.patch(format!("{ents}/{a_id}")).json(&json!({"name": "X"})).send().await.unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
 }
+
+/// Alur sesi agent lewat API dan MCP: aktivitas sesi, kandidat pelajaran yang tidak
+/// terlihat agent sampai disetujui, promosi skill, dan brief handoff.
+#[tokio::test]
+async fn agent_loop_activity_lessons_and_handoff() {
+    let (base, st, _d) = spawn(None).await;
+    let c = reqwest::Client::new();
+    let get = |path: String| {
+        let (c, base) = (c.clone(), base.clone());
+        async move { c.get(format!("{base}{path}")).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let mcp = |name: &str, args: Value| post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}));
+    post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi"})).await;
+    let hook = |ev: &str, body: Value| post(&c, format!("{base}/api/hooks/claude-code/{ev}"), body);
+    let sess = json!({"session_id": "s1", "project": "LLM-MEMORY", "cwd": "/tmp/x"});
+    let with = |extra: Value| {
+        let mut b = sess.clone();
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    hook("session-init", with(json!({"prompt": "perbaiki bug token login"}))).await;
+    hook("observation", with(json!({"tool_use_id": "t1", "tool_name": "Bash", "tool_input": {"command": "cargo test auth"}, "tool_response": {"exit_code": 101, "stdout": "test expiry ... FAILED"}, "failed": true}))).await;
+    hook("observation", with(json!({"tool_use_id": "t2", "tool_name": "Edit", "tool_input": {"file_path": "/tmp/x/src/auth.rs", "old_string": "ms", "new_string": "s"}, "tool_response": "ok"}))).await;
+    hook("observation", with(json!({"tool_use_id": "t3", "tool_name": "Bash", "tool_input": {"command": "cargo test auth"}, "tool_response": {"stdout": "test result: ok"}}))).await;
+    hook("summarize", with(json!({"assistant_text": "Selesai. Akar masalah: expiry dihitung dalam detik, bukan milidetik; src/auth.rs diperbaiki.", "usage": {"model": "m", "input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 100, "cache_write_tokens": 0}}))).await;
+    st.rt.drain().await.unwrap();
+
+    // Event ternormalisasi dan ringkasan sesi.
+    let ev = get("/api/sessions/s1/events".into()).await;
+    assert_eq!(ev["schema"], "engram.session_event.v1");
+    let kinds: Vec<&str> = ev["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["prompt", "command", "file_edit", "command", "assistant", "usage"]);
+    let only_failed = get("/api/sessions/s1/events?failed=true".into()).await;
+    assert_eq!(only_failed["events"].as_array().unwrap().len(), 1);
+    assert_eq!(only_failed["events"][0]["exit_code"], 101);
+    let sum = get("/api/sessions/s1/summary".into()).await;
+    assert_eq!(sum["failures"][0]["outcome"], "succeeded");
+    // `/tmp/x` bukan repo git, jadi path tidak direlatifkan terhadap akar proyek.
+    assert!(sum["files_modified"][0]["path"].as_str().unwrap().ends_with("src/auth.rs"));
+    assert_eq!(sum["usage"]["cache_read_tokens"], 100);
+    assert_eq!(sum["session"]["failures"], 1);
+
+    // Pencarian lintas sesi, ekspor JSONL, dan tool MCP.
+    let found = get("/api/subjects/budi/activity?q=cargo%20test&kinds=command".into()).await;
+    assert_eq!(found["events"].as_array().unwrap().len(), 2);
+    let bad = c.get(format!("{base}/api/subjects/budi/activity?kinds=ngawur")).send().await.unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let export = c.get(format!("{base}/api/subjects/budi/activity/export?session=s1")).send().await.unwrap();
+    assert!(export.headers()["content-type"].to_str().unwrap().contains("ndjson"));
+    let body = export.text().await.unwrap();
+    assert_eq!(body.lines().count(), 6);
+    assert!(body.lines().all(|l| serde_json::from_str::<Value>(l).unwrap()["schema"] == "engram.session_event.v1"));
+    let act = mcp("session_activity", json!({"mode": "summary", "session_id": "s1"})).await;
+    assert_eq!(act["result"]["structuredContent"]["mode"], "summary");
+    assert!(act["result"]["content"][0]["text"].as_str().unwrap().contains("percobaan ulang: succeeded"), "{act}");
+    let failed = mcp("session_activity", json!({"failed_only": true})).await;
+    let event_id = failed["result"]["structuredContent"]["events"][0]["id"].as_str().unwrap().to_string();
+    let full = mcp("session_activity", json!({"mode": "event", "ids": [event_id.clone()]})).await;
+    assert!(full["result"]["content"][0]["text"].as_str().unwrap().contains("FAILED"));
+
+    // Kandidat tulisan agent: tidak terlihat di konteks sesi sampai disetujui.
+    let created = mcp("curate_lesson", json!({"action": "create", "kind": "debugging_pattern", "title": "Cek satuan waktu saat token cepat kedaluwarsa", "detail": "Bandingkan satuan expiry dengan epoch server.", "applicability": "saat tes auth gagal karena expiry", "session_id": "s1", "evidence_events": [event_id], "tags": ["Auth"]})).await;
+    let lesson = &created["result"]["structuredContent"];
+    assert_eq!((lesson["status"].as_str(), lesson["origin"].as_str(), lesson["tags"][0].as_str()), (Some("candidate"), Some("authored"), Some("auth")), "{created}");
+    let id = lesson["id"].as_str().unwrap().to_string();
+    let cands = get("/api/subjects/budi/lessons?status=candidate".into()).await;
+    assert_eq!(cands.as_array().unwrap().len(), 1);
+    assert_eq!(get("/api/subjects/budi/lessons?kind=debugging_pattern&q=satuan".into()).await.as_array().unwrap().len(), 1);
+    assert!(get("/api/subjects/budi/lessons?q=tidakada".into()).await.as_array().unwrap().is_empty());
+    let ctx = hook("context", json!({"session_id": "s2", "project": "LLM-MEMORY", "cwd": "/tmp/x"})).await;
+    assert!(!ctx["text"].as_str().unwrap().contains("Cek satuan waktu"), "kandidat bocor ke konteks sesi");
+    // Kandidat belum bisa dijadikan skill.
+    let early = c.get(format!("{base}/api/subjects/budi/lessons/{id}/skill")).send().await.unwrap();
+    assert_eq!(early.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let approved = post(&c, format!("{base}/api/subjects/budi/lessons/{id}/approve"), json!({})).await;
+    assert_eq!(approved["lesson"]["status"], "active");
+    let ctx = hook("context", json!({"session_id": "s3", "project": "LLM-MEMORY", "cwd": "/tmp/x"})).await;
+    assert!(ctx["text"].as_str().unwrap().contains("Cek satuan waktu"), "{ctx}");
+
+    // Promosi ke skill proyek.
+    let repo = tempfile::tempdir().unwrap();
+    let draft = get(format!("/api/subjects/budi/lessons/{id}/skill")).await;
+    assert!(draft["content"].as_str().unwrap().contains("Gunakan saat: saat tes auth gagal karena expiry"));
+    let promoted = post(&c, format!("{base}/api/subjects/budi/lessons/{id}/promote"), json!({"root": repo.path()})).await;
+    let written = promoted["skill"]["written"][0].as_str().unwrap();
+    assert!(std::path::Path::new(written).is_file());
+    let twice = c.post(format!("{base}/api/subjects/budi/lessons/{id}/promote")).json(&json!({"root": repo.path()})).send().await.unwrap();
+    assert_eq!(twice.status(), reqwest::StatusCode::BAD_REQUEST, "tidak menimpa tanpa force");
+    let unknown = c.post(format!("{base}/api/subjects/budi/lessons/{id}/ngawur")).json(&json!({})).send().await.unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Handoff: brief memuat permintaan dan perintah; sesi lanjutan tertaut lewat penanda.
+    let h = get("/api/sessions/s1/handoff".into()).await;
+    let brief = h["brief"].as_str().unwrap();
+    assert!(brief.contains("perbaiki bug token login") && brief.contains("cargo test auth"), "{brief}");
+    assert!(h["runtimes"].as_array().unwrap().iter().any(|r| r["client"] == "claude-code" && r["native_resume"] == true));
+    hook("session-init", json!({"session_id": "s9", "project": "LLM-MEMORY", "cwd": "/tmp/x", "prompt": "Lanjutkan pekerjaan.\n\n[engram-handoff from=claude-code session=s1]"})).await;
+    let s9 = get("/api/sessions/s9".into()).await;
+    assert_eq!(s9["session"]["handoff_from"]["session_id"], "s1");
+    let missing = c.get(format!("{base}/api/sessions/tidak-ada/summary")).send().await.unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+}

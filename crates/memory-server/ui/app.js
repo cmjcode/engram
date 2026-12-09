@@ -399,9 +399,31 @@ function entityEditor(box, e, onDone, onCancel) {
   nameIn.select();
 }
 
-// Detail sesi: alur giliran (prompt -> tool -> observasi -> jawaban) + handoff.
+// Lensa sesi: token, prompt, berkas diubah, kegagalan (dengan nasib percobaan ulang), MCP.
+function sessionLenses(sum, prompts = []) {
+  const num = (n) => Number(n || 0).toLocaleString(LOCALE);
+  const u = sum.usage || {};
+  const tokens = sum.usage_reported
+    ? `${icon("cpu")} ${t("Tokens: {input} in · {output} out · {read} cache read · {write} cache write", { input: num(u.input_tokens), output: num(u.output_tokens), read: num(u.cache_read_tokens), write: num(u.cache_write_tokens) })}${u.model ? ` <span class="muted">(${esc(u.model)})</span>` : ""}`
+    : `${icon("cpu")} <span class="muted">${t("Token usage is not reported by this client.")}</span>`;
+  const outcome = { succeeded: ["now", t("retry succeeded")], failed_again: ["conflict", t("retry failed again")], never_retried: ["past", t("not retried")] };
+  const lens = (ic, title, n, body, open) => n ? `<details class="lens"${open ? " open" : ""}><summary>${icon(ic)} ${title} <span class="muted">(${n})</span></summary>${body}</details>` : "";
+  const files = sum.files_modified || [];
+  const fails = sum.failures || [];
+  const mcp = sum.mcp || [];
+  return `<div class="card lenses"><div class="small">${tokens}</div>
+    ${lens("users", t("Prompts"), prompts.length, prompts.map((p) => `<div class="turn-item prompt"><span class="small muted">${t("prompt {n}", { n: p.n })}</span><div>${esc(p.text.slice(0, 600))}${p.text.length > 600 ? "..." : ""}</div></div>`).join(""), false)}
+    ${lens("edit", t("Files changed"), files.length, files.slice(0, 60).map((f) => `<div class="small"><code>${esc(f.path)}</code> <span class="muted">x${f.edits}</span></div>`).join(""), files.length <= 12)}
+    ${lens("alert", t("Failures"), fails.length, fails.slice(0, 40).map((f) => {
+      const [cls, label] = outcome[f.outcome] || ["", f.outcome];
+      return `<div class="turn-item tool failed"><b>${esc((f.tool || "").split("__").pop())}</b>${f.exit_code == null ? "" : ` <span class="small muted">exit ${f.exit_code}</span>`} <span class="badge ${cls}">${esc(label)}</span> <span class="small muted">${t("prompt {n}", { n: f.prompt_number })}</span><div class="small">${esc(f.summary)}</div>${f.text ? `<pre class="src small">${esc(f.text.slice(0, 600))}</pre>` : ""}</div>`;
+    }).join(""), true)}
+    ${lens("plug", t("MCP calls"), mcp.length, mcp.map((m) => `<div class="small"><code>${esc(m.server)}/${esc(m.tool)}</code> <span class="muted">x${m.calls}${m.failed ? ` · ${t("{n} failed", { n: m.failed })}` : ""}</span></div>`).join(""), false)}</div>`;
+}
+
+// Detail sesi: lensa, alur giliran (prompt -> tool -> observasi -> jawaban) + handoff.
 async function showSession(id) {
-  const r = await api(`/api/sessions/${encodeURIComponent(id)}`);
+  const [r, sum] = await Promise.all([api(`/api/sessions/${encodeURIComponent(id)}`), api(`/api/sessions/${encodeURIComponent(id)}/summary`).catch(() => null)]);
   const s = r.session;
   const byPrompt = {};
   for (const e of r.episodes) (byPrompt[e.prompt_number || 0] ||= []).push(e);
@@ -425,10 +447,20 @@ async function showSession(id) {
   openDrawer(t("Session {client}: {project}", { client: s.client, project: s.project || t("no project") }), `
     <p class="small muted">${esc(when(s.started_at))} – ${esc(when(s.last_activity_at))} · ${t("{n} prompts", { n: s.prompt_counter })} · ${t("{n} tools", { n: s.tool_uses })} · ${t("{n} episodes", { n: s.episodes })} · <span class="badge ${s.status === "active" ? "now" : "past"}">${esc(s.status)}</span></p>
     ${s.cwd ? `<p class="small muted">${esc(s.cwd)}${s.worktree ? " · worktree " + esc(s.worktree) : ""}</p>` : ""}
+    ${s.handoff_from ? `<p class="small">${icon("link")} ${t("Continued from a {client} session:", { client: esc(s.handoff_from.client) })} <a href="#" id="handoff-src">${esc(s.handoff_from.session_id)}</a></p>` : ""}
     <div class="row"><button class="primary" id="handoff-btn">${icon("download")} ${t("Copy handoff")}</button>${summary ? `<button data-ep="${esc(summary.id)}">${icon("book")} ${t("Session summary")}</button>` : ""}</div>
+    <p class="small muted">${t("Continue this session from a terminal: {cmd}", { cmd: `<code>engram handoff resume ${esc(s.id)}</code>` })}</p>
+    ${sum ? sessionLenses(sum, r.turns.flatMap((tn) => tn.items.filter((it) => it.kind === "prompt").map((it) => ({ n: tn.prompt_number, text: it.text || "" })))) : ""}
     ${summary ? `<div class="card"><pre class="src">${esc(summary.text)}</pre></div>` : ""}
     <h3>${t("Turn flow")}</h3>${turns || `<p class="muted">${t("Turn spool not found (old session or vault moved).")}</p>`}`);
-  $("#handoff-btn").onclick = () => copyText(handoff(), t("Handoff copied"));
+  // Brief dari server (sudah diredaksi, memuat perintah & berkas); ringkasan lama sebagai cadangan.
+  $("#handoff-btn").onclick = async () => {
+    let text;
+    try { text = (await api(`/api/sessions/${encodeURIComponent(id)}/handoff`)).brief; } catch (e) { text = handoff(); }
+    copyText(text, t("Handoff copied"));
+  };
+  const src = $("#handoff-src");
+  if (src) src.onclick = (ev) => { ev.preventDefault(); showSession(s.handoff_from.session_id); };
 }
 
 // Panel kesehatan integrasi: apakah sesi benar-benar terekam.
@@ -875,7 +907,8 @@ async function viewProject(el, name) {
         }
       } else if (tab === "konvensi") {
         const ls = await api(`/api/subjects/${S()}/lessons${q}`);
-        body.innerHTML = ls.length ? `<div class="card">${ls.map(lessonRow).join("")}</div>` : `<p class="muted">${t("No lessons yet. Lessons come from your corrections and conventions mentioned during work sessions.")}</p>`;
+        body.innerHTML = lessonSections(ls, t("No lessons yet. Lessons come from your corrections and conventions mentioned during work sessions."));
+        bindLessons(body, () => render("konvensi"));
       } else if (tab === "berkas") {
         const f = await api(`/api/subjects/${S()}/projects/files${q}`);
         body.innerHTML = f.files.length ? `<table class="tbl"><thead><tr><th>${t("File")}</th><th>${t("Modified")}</th><th>${t("Read")}</th><th>${t("Observations")}</th></tr></thead><tbody>${f.files.slice(0, 300).map((x) => `<tr><td><code>${esc(x.path)}</code></td><td>${x.modified}</td><td>${x.read}</td><td>${x.episodes.map((e) => `<a class="cite" data-ep="${esc(e.id)}" title="${esc(e.title)}">${esc(e.at)}${e.modified ? "*" : ""}</a>`).join(" ")}</td></tr>`).join("")}</tbody></table><p class="small muted">${t("* = file modified in that observation. This history is also inserted for the agent before it reads the file (PreToolUse hook).")}</p>` : `<p class="muted">${t("No files recorded yet; they appear after work sessions with the PostToolUse hook.")}</p>`;
@@ -896,11 +929,40 @@ async function viewProject(el, name) {
   render(cur);
 }
 
+const LESSON_STATUS = { candidate: t("awaiting review"), archived: t("archived"), rejected: t("rejected"), superseded: t("superseded"), promoted: t("promoted") };
 function lessonRow(l) {
-  const kindLabel = { correction: t("correction"), convention: t("convention"), pitfall: t("pitfall"), discovery: t("discovery") };
-  return `<div class="fact"><span class="badge l-${esc(l.kind)}">${esc(kindLabel[l.kind] || l.kind)}</span> <b>${esc(l.title)}</b> <span class="small muted">x${l.occurrences}${l.project ? " · " + esc(l.project) : ""}${l.promoted_to ? ` · ${t("promoted to a principle")}` : ""}</span>
+  const kindLabel = { correction: t("correction"), convention: t("convention"), pitfall: t("pitfall"), discovery: t("discovery"), workflow: t("workflow"), debugging_pattern: t("debugging pattern") };
+  const status = l.status && l.status !== "active" ? ` <span class="badge ${l.status === "candidate" ? "warn" : "past"}">${esc(LESSON_STATUS[l.status] || l.status)}</span>` : "";
+  const score = l.eval ? ` · ${t("score {n}", { n: Number(l.eval.score).toFixed(2) })}` : "";
+  const actions = l.status === "candidate" ? `<div class="row lesson-actions"><button class="primary" data-lesson="${esc(l.id)}" data-lesson-act="approve">${icon("check")} ${t("Approve")}</button><button data-lesson="${esc(l.id)}" data-lesson-act="reject">${icon("x")} ${t("Reject")}</button><span class="small muted">${t("Agents only see a lesson after it is approved.")}</span></div>` : "";
+  return `<div class="fact"><span class="badge l-${esc(l.kind)}">${esc(kindLabel[l.kind] || l.kind)}</span>${status} <b>${esc(l.title)}</b> <span class="small muted">x${l.occurrences}${l.project ? " · " + esc(l.project) : ""}${score}${l.promoted_to ? ` · ${t("promoted to a principle")}` : ""}${l.skill_path ? ` · ${t("skill:")} <code>${esc(l.skill_path)}</code>` : ""}</span>
     ${l.detail ? `<div class="small">${esc(l.detail)}</div>` : ""}
-    <div class="small">${(l.evidence || []).slice(0, 4).map((ev) => `<a class="cite" data-ep="${esc(ev.episode_id)}">[ep:${esc(ev.episode_id.slice(0, 6))}]</a>`).join(" ")}</div></div>`;
+    ${l.applicability ? `<div class="small muted">${t("Applies when:")} ${esc(l.applicability)}</div>` : ""}
+    ${(l.tags || []).length ? `<div class="small muted">${icon("tag")} ${l.tags.map(esc).join(", ")}</div>` : ""}
+    <div class="small">${(l.evidence || []).slice(0, 4).map((ev) => `<a class="cite" data-ep="${esc(ev.episode_id)}">[ep:${esc(ev.episode_id.slice(0, 6))}]</a>`).join(" ")}</div>${actions}</div>`;
+}
+// Tombol setujui/tolak kandidat pelajaran; `reload` menggambar ulang daftar.
+function bindLessons(el, reload) {
+  el.querySelectorAll("[data-lesson-act]").forEach((b) => {
+    b.onclick = async () => {
+      b.closest(".lesson-actions").querySelectorAll("button").forEach((x) => { x.disabled = true; });
+      try {
+        await api(`/api/subjects/${S()}/lessons/${encodeURIComponent(b.dataset.lesson)}/${b.dataset.lessonAct}`, { method: "POST", json: {} });
+        toast(b.dataset.lessonAct === "approve" ? t("Lesson approved") : t("Lesson rejected"));
+        reload();
+      } catch (e) {
+        toast(e.message);
+        b.closest(".lesson-actions").querySelectorAll("button").forEach((x) => { x.disabled = false; });
+      }
+    };
+  });
+}
+// Kandidat dulu (menunggu review), lalu pelajaran yang berlaku; yang ditolak/digantikan disembunyikan.
+function lessonSections(lessons, empty) {
+  const candidates = lessons.filter((l) => l.status === "candidate");
+  const rest = lessons.filter((l) => !["candidate", "rejected", "superseded"].includes(l.status));
+  return `${candidates.length ? `<h3>${t("Candidates awaiting review ({n})", { n: candidates.length })}</h3><div class="card">${candidates.map(lessonRow).join("")}</div>` : ""}
+    ${rest.length ? `<div class="card">${rest.map(lessonRow).join("")}</div>` : candidates.length ? "" : `<p class="muted">${empty}</p>`}`;
 }
 function sessionTable(sessions) {
   return sessions.length ? `<table class="tbl"><thead><tr><th>${t("Started")}</th><th>${t("Client")}</th><th>${t("Project")}</th><th>${t("First prompt")}</th><th>${t("Prompts")}</th><th>${t("Tools")}</th><th>${t("Episodes")}</th><th>${t("Status")}</th></tr></thead><tbody>
@@ -1453,13 +1515,14 @@ async function viewSessions(el, projectArg) {
     <div class="card row small"><label>${t("Project")} <select id="proj"><option value="">${t("all")}</option>${projects.map((p) => `<option value="${esc(p)}" ${p === project ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></label>
       <span class="muted">${t("Recorded automatically by {hook} (Claude Code, Gemini CLI, Antigravity). The session start context is available at the {link}.", { hook: "<code>engram hook</code>", link: `<a href="/api/subjects/${S()}/context/inject${q}" target="_blank">${t("inject endpoint")}</a>` })}</span></div>
     <h2>${t("Project conventions, corrections & pitfalls")}</h2>
-    ${lessons.length ? `<div class="card">${lessons.map(lessonRow).join("")}</div>` : `<p class="muted">${t("No lessons yet. Lessons come from user corrections and conventions mentioned during work sessions.")}</p>`}
+    ${lessonSections(lessons, t("No lessons yet. Lessons come from user corrections and conventions mentioned during work sessions."))}
     <h2>${t("Recent observations")}</h2>
     ${obs.length ? obsList(obs) : `<div class="card empty-state"><b>${t("No observations yet.")}</b><p class="small">${t("Install the hook with {cmd}, then open a new Claude Code session. Installation status is on the Projects tab.", { cmd: "<code>scripts/install-mcp.sh --client claude</code>" })}</p></div>`}
     <h2>${t("Sessions")}</h2>
     ${sessionTable(sessions)}`;
   $("#proj", el).onchange = (ev) => { location.hash = ev.target.value ? `#sesi/${encodeURIComponent(ev.target.value)}` : "#sesi"; };
   bindCites(el);
+  bindLessons(el, () => viewSessions(el, projectArg));
   el.querySelectorAll("[data-session]").forEach((tr) => { tr.onclick = () => showSession(tr.dataset.session); });
 }
 
@@ -1822,6 +1885,34 @@ function renderServices() {
 
 // Pasang server MCP ke agent AI (Antigravity, VS Code, Claude Code, Cursor, Codex, Windsurf) dengan satu klik.
 // Client koding murni memakai profil tool `coding` (lihat install.rs).
+// Agent Skills bawaan engram (recall, distill, promote, handoff) di folder skill pengguna.
+async function skillsCard(el) {
+  let r;
+  try { r = await api("/api/skills"); } catch (e) { el.innerHTML = ""; return; }
+  const label = { installed: ["now", t("Installed")], outdated: ["warn", t("Needs update")], missing: ["", t("Not installed")], modified: ["warn", t("Edited by hand")] };
+  const any = r.skills.some((x) => x.state !== "missing");
+  const todo = r.skills.some((x) => x.state === "missing" || x.state === "outdated");
+  const dirs = [...new Set(r.skills.map((x) => x.dir))];
+  el.innerHTML = `<div class="card"><div class="row" style="justify-content:space-between">
+      <div><b>${t("Agent Skills")}</b> <span class="small muted">${t("Teach agents when to recall memory, distill a session into lessons, promote a lesson to a project skill, and hand a session off.")}</span></div>
+      <div class="row">${any ? `<button class="ghost" data-skill-act="uninstall" title="${t("Remove")}">${icon("x")}</button>` : ""}<button class="${todo ? "primary" : ""}" data-skill-act="install">${icon(todo ? "plug" : "refresh")} ${todo ? t("Install") : t("Reinstall")}</button></div></div>
+    ${dirs.map((d) => `<div class="small muted">${esc(d)}</div><div class="small">${r.skills.filter((x) => x.dir === d).map((x) => { const [cls, l] = label[x.state] || ["", x.state]; return `<code>${esc(x.name)}</code> <span class="badge ${cls}">${esc(l)}</span>`; }).join(" ")}</div>`).join("")}
+    <div class="small muted">${t("Files you edited by hand are never overwritten or removed.")}</div><div class="small msg"></div></div>`;
+  el.querySelectorAll("[data-skill-act]").forEach((b) => {
+    b.onclick = async () => {
+      el.querySelectorAll("button").forEach((x) => { x.disabled = true; });
+      try {
+        await api(`/api/skills/${b.dataset.skillAct}`, { method: "POST", json: {} });
+        toast(b.dataset.skillAct === "install" ? t("Skills installed") : t("Skills removed"));
+        await skillsCard(el);
+      } catch (e) {
+        $(".msg", el).innerHTML = `<span style="color:var(--bad)">${esc(e.message)}</span>`;
+        el.querySelectorAll("button").forEach((x) => { x.disabled = false; });
+      }
+    };
+  });
+}
+
 const MCP_STATE = {
   installed: ["now", t("Installed")],
   outdated: ["warn", t("Needs update")],
@@ -1846,7 +1937,7 @@ async function connectAgents() {
     const has = c.state === "installed" || c.state === "outdated";
     return `<div class="card" data-client="${esc(c.id)}">
         <div class="row" style="justify-content:space-between">
-          <div><b>${esc(c.label)}</b> <span class="badge ${cls}">${esc(label)}</span>${c.profile === "coding" ? ` <span class="badge" title="${t("Coding-session tools only: project_context, recall, remember, who_is, timeline, principles")}">${t("coding profile")}</span>` : ""}${c.detected ? "" : ` <span class="small muted">${t("(not detected)")}</span>`}</div>
+          <div><b>${esc(c.label)}</b> <span class="badge ${cls}">${esc(label)}</span>${c.profile === "coding" ? ` <span class="badge" title="${t("Coding-session tools only: project_context, recall, get_episodes, remember, who_is, timeline, principles, curate_lesson")}">${t("coding profile")}</span>` : ""}${c.detected ? "" : ` <span class="small muted">${t("(not detected)")}</span>`}</div>
           <div class="row">
             ${has ? `<button data-act="uninstall" class="ghost" title="${t("Remove from {client}", { client: esc(c.label) })}">${icon("x")}</button>` : ""}
             <button data-act="install" class="${c.state === "installed" ? "" : "primary"}">${icon(c.state === "installed" ? "refresh" : "plug")} ${c.state === "installed" ? t("Reinstall") : c.state === "outdated" ? t("Update") : t("Install")}</button>
@@ -1856,7 +1947,9 @@ async function connectAgents() {
         <div class="small msg"></div>
       </div>`;
   }).join("")}
-    <p class="small muted">${t("The access token is written to that config too. A backup of the old file is saved as <code>.bak</code>.")}</p>`;
+    <p class="small muted">${t("The access token is written to that config too. A backup of the old file is saved as <code>.bak</code>.")}</p>
+    <div id="skills-card"></div>`;
+  skillsCard($("#skills-card"));
   $("#st-body").querySelectorAll("[data-act]").forEach((b) => {
     b.onclick = async () => {
       const card = b.closest("[data-client]");

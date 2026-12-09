@@ -111,6 +111,32 @@ struct TranscriptTurn {
     assistant: Option<String>,
     files_read: Vec<String>,
     files_modified: Vec<String>,
+    /// Pemakaian token giliran terakhir (dijumlah per pesan asisten unik).
+    usage: memory_core::trace::TokenUsage,
+}
+
+/// Tambahkan blok `usage` sebuah pesan asisten. Claude Code menulis satu pesan menjadi
+/// beberapa baris transkrip dengan `message.id` yang sama dan `usage` yang sama, jadi
+/// dijumlah sekali per ID.
+fn add_usage(v: &Value, seen: &mut std::collections::HashSet<String>, out: &mut memory_core::trace::TokenUsage) {
+    let m = &v["message"];
+    let u = &m["usage"];
+    if !u.is_object() {
+        return;
+    }
+    if let Some(id) = m["id"].as_str()
+        && !seen.insert(id.to_string())
+    {
+        return;
+    }
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    out.add(&memory_core::trace::TokenUsage {
+        model: m["model"].as_str().unwrap_or_default().to_string(),
+        input_tokens: n("input_tokens"),
+        output_tokens: n("output_tokens"),
+        cache_read_tokens: n("cache_read_input_tokens"),
+        cache_write_tokens: n("cache_creation_input_tokens"),
+    });
 }
 
 fn collect_tool_files(tool_name: &str, input: &Value, files_read: &mut Vec<String>, files_modified: &mut Vec<String>) {
@@ -131,11 +157,15 @@ fn collect_tool_files(tool_name: &str, input: &Value, files_read: &mut Vec<Strin
 fn claude_transcript(path: &str) -> TranscriptTurn {
     let Ok(s) = std::fs::read_to_string(path) else { return TranscriptTurn::default() };
     let mut out = TranscriptTurn::default();
+    let mut seen_usage = std::collections::HashSet::new();
     for line in s.lines().rev() {
         if line.trim().is_empty() {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["type"].as_str() == Some("assistant") {
+            add_usage(&v, &mut seen_usage, &mut out.usage);
+        }
         let content = &v["message"]["content"];
         if let Value::Array(parts) = content {
             for p in parts {
@@ -289,6 +319,12 @@ fn emit(v: Value) {
     println!("{v}");
 }
 
+/// Alamat dasar dan token server engram (lihat [`connection`]).
+pub(crate) fn server(config: &Path) -> (String, Option<String>) {
+    let c = connection(config);
+    (c.base, c.token)
+}
+
 /// Jalankan aksi `engram repo ...` lewat server yang sedang berjalan (server memegang kunci
 /// database). `None` bila server tidak bisa dihubungi atau belum mengenal aksi ini; CLI lalu
 /// membuka vault langsung.
@@ -381,6 +417,9 @@ pub async fn run(config: &Path, client: &str, event: &str) -> anyhow::Result<()>
             body["user_text"] = json!(turn.user.map(|u| u.chars().take(6_000).collect::<String>()));
             body["files_read"] = json!(turn.files_read);
             body["files_modified"] = json!(turn.files_modified);
+            if !turn.usage.is_empty() {
+                body["usage"] = json!(turn.usage);
+            }
             body["reason"] = json!(match event.as_str() {
                 "pre-compact" => "pre_compact",
                 "session-end" => "session_end",
@@ -504,8 +543,9 @@ mod tests {
                 json!({"type": "user", "message": {"content": "perbaiki bug login"}}).to_string(),
                 json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "src/auth.rs"}}]}}).to_string(),
                 json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "isi"}]}}).to_string(),
-                json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "src/auth.rs"}}]}}).to_string(),
-                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Selesai: bug ada di token expiry."}]}}).to_string(),
+                json!({"type": "assistant", "message": {"id": "m1", "model": "model-x", "usage": {"input_tokens": 10, "output_tokens": 4, "cache_read_input_tokens": 100}, "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "src/auth.rs"}}]}}).to_string(),
+                json!({"type": "assistant", "message": {"id": "m2", "model": "model-x", "usage": {"input_tokens": 3, "output_tokens": 7}, "content": [{"type": "text", "text": "Selesai: bug ada di "}]}}).to_string(),
+                json!({"type": "assistant", "message": {"id": "m2", "model": "model-x", "usage": {"input_tokens": 3, "output_tokens": 7}, "content": [{"type": "text", "text": "Selesai: bug ada di token expiry."}]}}).to_string(),
             ]
             .join("\n"),
         )
@@ -515,6 +555,9 @@ mod tests {
         assert!(t.assistant.unwrap().contains("token expiry"));
         assert_eq!(t.files_read, vec!["src/auth.rs".to_string()]);
         assert_eq!(t.files_modified, vec!["src/auth.rs".to_string()]);
+        // Pesan m2 muncul di dua baris: pemakaian dihitung sekali.
+        assert_eq!((t.usage.input_tokens, t.usage.output_tokens, t.usage.cache_read_tokens), (13, 11, 100));
+        assert_eq!(t.usage.model, "model-x");
     }
 
     #[test]

@@ -146,6 +146,9 @@ pub struct HookIn {
     pub files_modified: Vec<String>,
     #[serde(default)]
     pub max_chars: Option<usize>,
+    /// Pemakaian token giliran (dijumlah hook dari transkrip client).
+    #[serde(default)]
+    pub usage: Option<memory_core::trace::TokenUsage>,
     /// Jumlah event yang masih tertahan di spool offline hook (dilaporkan hook).
     #[serde(default)]
     pub spool_pending: Option<u64>,
@@ -262,6 +265,7 @@ async fn hook_event(State(st): State<AppState>, Path((client, event)): Path<(Str
                 reason,
                 files_read: b.files_read.clone(),
                 files_modified: b.files_modified.clone(),
+                usage: b.usage.clone(),
             };
             if event == "turn" {
                 // Client tanpa hook per tool: prompt + jawaban dicatat sebagai satu giliran.
@@ -277,7 +281,7 @@ async fn hook_event(State(st): State<AppState>, Path((client, event)): Path<(Str
             let Some(path) = b.file_path.clone().filter(|f| !f.trim().is_empty()) else {
                 return Err(ApiError::BadRequest("file_path wajib diisi".into()));
             };
-            let text = st.rt.retriever.file_context(&subject, &path, 8, b.max_chars.unwrap_or(2500)).await?;
+            let text = st.rt.retriever.file_context(&subject, &path, project.as_deref(), 8, b.max_chars.unwrap_or(2500)).await?;
             json!({"ok": true, "found": text.is_some(), "text": text.unwrap_or_default()})
         }
         other => return Err(ApiError::NotFound(format!("event hook tidak dikenal: {other}"))),

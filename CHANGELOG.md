@@ -6,6 +6,64 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
 ## [Unreleased]
 
 ### Changed
+- **`project_context` rewritten for relevance and budget.** Decisions come only from the project's own
+  episodes (mentions by other projects get a separate "Disebut oleh entitas/proyek lain" section). Facts are
+  actor-first, deduplicated (similarity ≥ 0.85 both ways), and stale bug-fix states are dropped. Principles are
+  ranked against the task (`retrieval.principle_min_relevance`, default 0.45) and deduplicated. File, path,
+  URL and phrase aliases no longer appear as project names. The episode index has three buckets: recent,
+  decisions & rules (still valid until superseded, `inject.decisions_window_days`), and frequently retold.
+- MCP `project_context` structured output is now `{project, found, context, refs}`; `refs` lists the
+  `f:`/`ls:`/principle/episode IDs that were rendered so agents can cite or curate them.
+- Session-start injection uses the same buckets (`inject.decisions_pct`, `inject.frequent_pct`) and
+  task-relevant principles; file history (`file_context`) no longer leaks episodes from other projects.
+- Fact categories are a closed set (JSON-schema enum) and are normalised after extraction: personal
+  categories only for people, transient states become `bug_fix`/`peristiwa`, unknown values become
+  `lainnya` with reduced confidence and are never exclusive.
+- Decisions the assistant merely proposed (`decided_by: proposal`) are no longer stored as decisions or
+  lessons; a turn with only proposals is recorded as a change.
+- **Two repos with the same folder name stay separate.** Sessions record each local repo root
+  (`ProjectMeta.root_keys`, local only, never sent to a hub). When a name is already used by a repo at
+  another root whose git remote is known and different, the new one gets a two-segment name
+  (e.g. `BETA/backend`), then three. Same or unknown remote counts as the same project. Entity resolution
+  refuses to merge two project entities with disjoint roots.
+
+### Added
+- **Review-gated lessons.** Lessons extracted from agent sessions start as `candidate` and reach agents
+  (session-start context, `project_context`, team hub) only once `active`. `[lessons] review_gate`:
+  `auto` (default; the light model scores task success, reusability and grounding against the session's
+  events, then auto-accepts, auto-rejects, or queues for review), `always`, or `off` (old behaviour).
+  Existing lessons stay active. New statuses `candidate | rejected | superseded`, new kinds `workflow` and
+  `debugging_pattern`, new fields `applicability`, `tags`, `eval`, `source_session`, `evidence_events`.
+  CLI `engram lessons list|show|create|approve|reject|supersede|evaluate|promote`; API
+  `POST /api/subjects/{s}/lessons`, `.../lessons/evaluate`, `.../lessons/{id}/{action}`; `curate_lesson`
+  gains `create | approve | reject | supersede | skill`; candidates show Approve/Reject buttons in the UI.
+- **Session activity.** Session spools are exposed as a normalised event model
+  (`engram.session_event.v1`: prompts, commands with exit codes, file edits, MCP calls, errors, token usage).
+  MCP tool `session_activity` (search / summary / event / filters, read-only, 15 tools in the full profile);
+  API `GET /api/sessions/{id}/events|summary`, `GET /api/subjects/{s}/activity[/filters|/export]`;
+  CLI `engram sessions list|show|export`; session detail in the UI shows lenses for tokens, files changed,
+  failures with retry outcome, and MCP calls. Token usage is captured for Claude Code. Events stay in JSONL
+  files under `vault/sessions/`; nothing new is written to the database.
+- **Agent Skills.** `agent-skills/` ships four skills (`engram-recall`, `engram-distill`, `engram-promote`,
+  `engram-handoff`) plus a Claude Code plugin and marketplace manifest. `engram skills install|uninstall|status`
+  (and a card in Settings) manage them in `~/.agents/skills` and `~/.claude/skills`; hand-edited files are
+  never overwritten or removed without `--force`.
+- **Lesson to project skill.** `engram lessons promote <id>` writes an active lesson to
+  `.agents/skills/<slug>/SKILL.md`. Refused when the lesson is not active, has no `applicability`, or matches
+  a secret pattern; never overwrites without `--force`.
+- **Session handoff.** `engram handoff list|export|resume` continues a session in the same client (native
+  resume) or another one (from a redacted brief saved with owner-only permissions). The new session carries
+  an `[engram-handoff ...]` marker that links it to its source. Launch arguments are verified for Claude
+  Code, Antigravity and Gemini CLI; Codex, Cursor and OpenCode are marked unverified.
+- **Session-store import.** `engram sessions sync [--client] [--since] [--dry-run]` imports sessions from
+  clients without engram hooks; Codex CLI (`~/.codex/sessions`) is supported. Off by default
+  (`schedule.session_sync_secs`); hook-captured sessions are skipped and re-reading is idempotent.
+- Lesson curation: MCP tool `curate_lesson` (archive / restore / edit; reason prefix `salah:` means "wrong,
+  never revive"), API `PATCH|DELETE /api/subjects/{s}/lessons/{id}`, `?status=` filter on the lesson list.
+  Rejected lessons are not revived by a teammate bundle import.
+- CLI `engram recategorize [--apply]`: dry-run (default) or rewrite stored fact categories with the new
+  normalisation rules.
+
 - **People & organizations is now plain CRUD with the name as identity.** Entity names and aliases are unique
   per subject (compared after normalisation). Renaming keeps the ID and turns the old name into an alias;
   renaming (or adding an alias) to a name another entity already owns merges both into one ID after a

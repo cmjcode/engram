@@ -14,6 +14,9 @@ pub struct ProjectId {
     pub worktree: Option<String>,
     /// Ditemukan lewat `.git` (bukan tebakan dari nama folder).
     pub from_git: bool,
+    /// [`root_key_of`] akar repo utama (worktree memakai akar repo induknya). Hanya lokal:
+    /// membedakan dua repo bernama sama, tidak pernah dikirim ke hub.
+    pub root_key: String,
 }
 
 fn is_ignored_dir(p: &Path) -> bool {
@@ -129,7 +132,7 @@ pub fn detect_project(cwd: &Path) -> Option<ProjectId> {
         }
         let git = d.join(".git");
         if git.is_dir() {
-            return basename(d).map(|name| ProjectId { name, root: d.to_path_buf(), worktree: None, from_git: true });
+            return basename(d).map(|name| ProjectId { name, root_key: root_key_of(d), root: d.to_path_buf(), worktree: None, from_git: true });
         }
         if git.is_file() {
             // Worktree: gitdir menunjuk ke <repo>/.git/worktrees/<nama>.
@@ -138,19 +141,58 @@ pub fn detect_project(cwd: &Path) -> Option<ProjectId> {
                 if let Some(i) = s.find("/.git/worktrees/") {
                     let parent = PathBuf::from(&s[..i]);
                     if let Some(name) = basename(&parent) {
-                        return Some(ProjectId { name, root: d.to_path_buf(), worktree: basename(d), from_git: true });
+                        return Some(ProjectId { name, root_key: root_key_of(&parent), root: d.to_path_buf(), worktree: basename(d), from_git: true });
                     }
                 }
                 // Submodule (`.git/modules/<nama>`): perlakukan folder ini sebagai proyek sendiri.
             }
-            return basename(d).map(|name| ProjectId { name, root: d.to_path_buf(), worktree: None, from_git: true });
+            return basename(d).map(|name| ProjectId { name, root_key: root_key_of(d), root: d.to_path_buf(), worktree: None, from_git: true });
         }
         dir = d.parent();
     }
     if is_ignored_dir(&cwd) {
         return None;
     }
-    basename(&cwd).map(|name| ProjectId { name, root: cwd.clone(), worktree: None, from_git: false })
+    basename(&cwd).map(|name| ProjectId { name, root_key: root_key_of(&cwd), root: cwd.clone(), worktree: None, from_git: false })
+}
+
+/// Kunci akar proyek lokal: path absolut dengan `/`, huruf kecil, `~` untuk HOME, tanpa
+/// garis miring di akhir. Stabil walau folder diakses dengan kapitalisasi berbeda (macOS).
+pub fn root_key_of(root: &Path) -> String {
+    let mut s = root.to_string_lossy().replace('\\', "/");
+    if let Some(home) = std::env::var_os("HOME").map(|h| h.to_string_lossy().replace('\\', "/")).filter(|h| !h.is_empty()) {
+        let home = home.trim_end_matches('/');
+        if s == home {
+            s = "~".into();
+        } else if let Some(rest) = s.strip_prefix(&format!("{home}/")) {
+            s = format!("~/{rest}");
+        }
+    }
+    let s = s.trim_end_matches('/').to_lowercase();
+    if s.is_empty() { "/".into() } else { s }
+}
+
+/// Dua URL remote menunjuk repositori yang sama (`git@host:org/repo.git` ≡
+/// `https://host/org/repo`)? Dibandingkan lewat [`repo_short_name`] + host.
+pub fn same_remote(a: &str, b: &str) -> bool {
+    fn host(u: &str) -> String {
+        let u = u.trim();
+        let rest = u.split_once("://").map(|(_, r)| r).unwrap_or(u);
+        let rest = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(rest);
+        rest.split(['/', ':']).next().unwrap_or("").to_lowercase()
+    }
+    let (ra, rb) = (repo_short_name(a).to_lowercase(), repo_short_name(b).to_lowercase());
+    !ra.is_empty() && ra == rb && host(a) == host(b)
+}
+
+/// Nama proyek berkualifikasi `n` segmen terakhir dari akar repo, mis. `ADEMBRO/backend`
+/// untuk `~/kerja/ADEMBRO/backend` dengan `n = 2`. `None` bila path tidak cukup dalam.
+pub fn qualified_project_name(root: &Path, n: usize) -> Option<String> {
+    let segs: Vec<String> = root.components().filter_map(|c| match c {
+        std::path::Component::Normal(x) => Some(x.to_string_lossy().to_string()),
+        _ => None,
+    }).collect();
+    (n >= 1 && segs.len() >= n).then(|| segs[segs.len() - n..].join("/"))
 }
 
 /// Kunci pembanding nama proyek: huruf kecil, pemisah path disamakan, spasi dibuang.
@@ -183,6 +225,30 @@ pub fn project_variants<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<Str
         }
     }
     out
+}
+
+/// Alias yang layak menjadi nama proyek untuk filter `project IN [...]`.
+///
+/// Ekstraksi kadang menempelkan alias yang sebenarnya nama berkas (`src/engram.rs`), path
+/// absolut (`/Applications/engram.app`), URL/host (`127.0.0.1:7878`), atau frasa deskriptif
+/// ("aplikasi desktop di ..."). Alias seperti itu memperluas filter proyek sehingga episode dan
+/// pelajaran proyek lain ikut terbawa ke konteks, jadi disaring di sisi baca dan tulis.
+pub fn is_project_like_alias(alias: &str) -> bool {
+    let a = alias.trim();
+    if a.is_empty() || a.chars().count() > 64 {
+        return false;
+    }
+    if a.starts_with('/') || a.starts_with('~') || a.starts_with('.') || a.contains('\\') {
+        return false;
+    }
+    if a.contains("://") || a.contains(':') || a.contains('`') || a.contains('(') || a.contains(')') || a.contains('@') {
+        return false;
+    }
+    if a.split_whitespace().count() > 3 {
+        return false;
+    }
+    // Segmen bertitik = nama berkas (`engram.rs`) atau domain/registry (`ghcr.io/org/repo`).
+    !a.split('/').any(|seg| seg.contains('.'))
 }
 
 /// Path relatif terhadap akar proyek bila berada di dalamnya; selain itu apa adanya.
@@ -601,6 +667,44 @@ mod tests {
 
     fn gm(p: &str, tags: &[&str]) -> crate::ProjectMeta {
         crate::ProjectMeta::build("s", p, None, "", &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(), None)
+    }
+
+    #[test]
+    fn root_key_and_remote_and_qualified_name() {
+        use super::*;
+        assert_eq!(root_key_of(Path::new("/srv/Kerja/ADEMBRO/backend/")), "/srv/kerja/adembro/backend");
+        if let Some(h) = std::env::var_os("HOME") {
+            let p = PathBuf::from(h).join("Proj").join("Backend");
+            assert_eq!(root_key_of(&p), "~/proj/backend");
+        }
+        assert!(same_remote("git@github.com:Org/api.git", "https://github.com/org/api"));
+        assert!(!same_remote("git@github.com:org/api.git", "git@gitlab.com:org/api.git"));
+        assert!(!same_remote("git@github.com:a/backend.git", "git@github.com:b/backend.git"));
+        let r = Path::new("/srv/kerja/ADEMBRO/backend");
+        assert_eq!(qualified_project_name(r, 2).as_deref(), Some("ADEMBRO/backend"));
+        assert_eq!(qualified_project_name(r, 3).as_deref(), Some("kerja/ADEMBRO/backend"));
+        assert_eq!(qualified_project_name(Path::new("/backend"), 2), None);
+    }
+
+    #[test]
+    fn project_like_alias_rejects_files_paths_urls_and_phrases() {
+        use super::is_project_like_alias as ok;
+        for good in ["ENGRAM", "ENGRAM-DATA", "BACKEND/api-x", "LLM MEMORY", "api_ml_pakan"] {
+            assert!(ok(good), "{good}");
+        }
+        for bad in [
+            "src/engram.rs",
+            "/Applications/engram.app",
+            "aplikasi desktop di 127.0.0.1:7878",
+            "ghcr.io/cmjcode/engram",
+            "https://foxlogger.com/FoxLogger",
+            "integrasi memori Engram (`src/engram.rs`)",
+            "foxlogger.com",
+            "~/Documents/x",
+            "",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
     }
 
     #[test]

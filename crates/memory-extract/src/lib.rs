@@ -5,10 +5,13 @@
 //! Pekerjaan terjadwal: [`consolidate`] (working memory, fase hidup),
 //! [`distill`] (prinsip & disposisi dengan verifikasi), [`voice`] (gaya tutur).
 
+pub mod activity;
 pub mod compact;
 pub mod consolidate;
 pub mod curate;
 pub mod distill;
+pub mod evaluate;
+pub mod handoff;
 pub mod ingest;
 pub mod interview;
 pub mod llm_types;
@@ -19,6 +22,7 @@ pub mod resolve;
 pub mod review;
 pub mod segment;
 pub mod session;
+pub mod skill;
 pub mod vault;
 pub mod voice;
 
@@ -137,3 +141,5 @@ pub fn today_iso() -> String {
 pub(crate) mod testkit;
 #[cfg(test)]
 mod pipeline_tests;
+#[cfg(test)]
+mod beacon_tests;

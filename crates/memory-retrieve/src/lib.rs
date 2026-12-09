@@ -16,6 +16,7 @@ mod graph;
 mod group;
 mod inject;
 mod recall;
+mod select;
 mod tools;
 
 use std::sync::Arc;
@@ -30,6 +31,7 @@ pub use graph::*;
 pub use group::*;
 pub use inject::*;
 pub use recall::*;
+pub use select::*;
 pub use tools::*;
 
 #[derive(Debug, thiserror::Error)]

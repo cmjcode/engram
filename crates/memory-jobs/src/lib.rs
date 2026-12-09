@@ -478,6 +478,7 @@ impl Runtime {
         let mut last_retry: Option<std::time::Instant> = None;
         let mut last_sync: Option<std::time::Instant> = None;
         let mut last_repo_share: Option<std::time::Instant> = None;
+        let mut last_session_sync: Option<std::time::Instant> = None;
         let started = std::time::Instant::now();
         loop {
             if let Err(e) = self.schedule_due().await {
@@ -504,6 +505,7 @@ impl Runtime {
             }
             self.sync_if_due(&mut last_sync).await;
             self.repo_share_if_due(&mut last_repo_share).await;
+            self.session_sync_if_due(&mut last_session_sync).await;
             if started.elapsed() >= STORAGE_COMPACT_WARMUP {
                 self.storage_compact_if_due().await;
             }
@@ -517,6 +519,23 @@ impl Runtime {
                 _ = tokio::time::sleep(tick) => {}
                 _ = shutdown.changed() => break,
             }
+        }
+    }
+
+    /// Impor sesi dari session store client tanpa hook (`schedule.session_sync_secs`, 0 = mati).
+    async fn session_sync_if_due(&self, last: &mut Option<std::time::Instant>) {
+        let secs = self.cfg.schedule.session_sync_secs;
+        if secs == 0 || last.is_some_and(|t| t.elapsed() < Duration::from_secs(secs)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from) else { return };
+        let readers = memory_import::adapters::agent::readers(&home);
+        let opts = memory_import::adapters::agent::SyncOpts { max_turns: self.cfg.schedule.session_sync_max_turns.max(1), ..Default::default() };
+        match memory_import::adapters::agent::sync_sessions(&self.pipeline, self.vault.root(), &self.cfg.vault.default_subject, &readers, &opts).await {
+            Ok(r) if r.turns > 0 => tracing::info!(sessions = r.sessions, turns = r.turns, more = r.more, "sesi dari session store client diimpor"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "impor session store gagal"),
         }
     }
 

@@ -434,6 +434,30 @@ terbaru (ID + perkiraan token). Agent lalu memanggil `get_episodes(ids)` hanya u
 Ukuran blok diukur dan dikurangi otomatis (narasi sesi → prinsip → sesi → fakta → observasi) sampai muat.
 Atur di Pengaturan atau `[inject]` di `memory.toml`; `enabled = false` mematikannya.
 
+**Indeks observasi berember.** Indeks dibagi tiga: *Terbaru*, *Keputusan & aturan* (keputusan/pelajaran
+dalam `inject.decisions_window_days` hari terakhir, tetap berlaku sampai digantikan) dan *Sering dirujuk*
+(episode yang sering diceritakan ulang). Porsinya diatur `inject.decisions_pct` dan `inject.frequent_pct`;
+jatah yang tidak terpakai kembali ke *Terbaru*. Prinsip kerja yang disuntik dipilih berdasarkan kemiripan
+dengan tugas (`retrieval.principle_min_relevance`). Usulan agent yang tidak Anda setujui
+(`decided_by: proposal`) tidak disimpan sebagai keputusan.
+
+**`project_context`.** Keluaran terstruktur MCP: `{project, found, context, refs}`. `refs` memuat ID yang
+dirender (`f:<id>` fakta, `ls:<id>` pelajaran, prinsip, episode) sehingga agent bisa mengutip atau
+mengkurasinya. Keputusan hanya diambil dari episode milik proyek itu sendiri; sebutan oleh proyek lain
+tampil terpisah.
+
+**Mengkurasi pelajaran.** Pelajaran yang keliru atau usang diarsipkan lewat tool MCP `curate_lesson`
+(`action = archive | restore | edit`) atau `PATCH /api/subjects/<subjek>/lessons/<id>`. Alasan yang diawali
+`salah:` berarti keliru: pelajaran itu tidak akan dihidupkan lagi, termasuk oleh import bundle rekan tim.
+
+**Dua repo bernama sama.** Engram mencatat akar repo lokal yang pernah dipakai per nama proyek (hanya di
+komputer ini, tidak dikirim ke hub). Bila folder `backend` kedua punya remote git yang berbeda dari yang
+sudah tercatat, proyeknya diberi nama dua segmen, mis. `BETA/backend`. Remote sama atau tidak diketahui
+dianggap proyek yang sama agar klon di komputer lain tidak terpecah.
+
+**Kategori fakta.** Kategori fakta kini himpunan tetap. Untuk merapikan fakta lama:
+`engram recategorize` (pratinjau) lalu `engram recategorize --apply`.
+
 **Privasi.** Bungkus bagian yang tidak boleh disimpan dengan `<private>…</private>`. Rahasia yang terdeteksi
 (AWS, GitHub, OpenAI/Anthropic, Slack, JWT, kunci PEM, webhook, kredensial di URL, dll.) diganti penanda
 `<redacted type='…'/>` sebelum disimpan; pola generik (`*_PASSWORD=`, `Authorization: Bearer`) aktif bila
@@ -452,3 +476,100 @@ untuk melihat blok yang akan disuntik; `ENGRAM_HOOK_DEBUG=1` membuat hook mencet
   langsung sebagai episode, tanpa LLM, karena isinya sudah terdistilasi.
 - Memori proyek bisa dibagikan ke tim lewat repo git: lihat
   [Memori tim lewat hub](#memori-tim-lewat-hub).
+
+## Putaran belajar agent: review pelajaran, aktivitas sesi, skill, dan handoff
+
+**Pelajaran lewat gerbang review.** Pelajaran yang diekstrak dari sesi agent lahir sebagai *kandidat* dan
+baru sampai ke agent (konteks awal sesi, `project_context`, hub tim) setelah berstatus `active`. Pelajaran
+yang sudah ada sebelum fitur ini tetap aktif. Mode diatur di `[lessons]` pada `memory.toml`:
+
+| `review_gate` | Perilaku |
+|---|---|
+| `auto` (bawaan) | Model ringan (`llm.light_model`) menilai kandidat terhadap event sesinya: tugas berhasil, bisa dipakai ulang, berdasar bukti. Skor di bawah `min_score` ditolak; skor >= `auto_accept_score` **dan** tugas berhasil disetujui otomatis; sisanya menunggu Anda |
+| `always` | Semua kandidat menunggu Anda; evaluator hanya dijalankan atas permintaan |
+| `off` | Perilaku lama: langsung aktif |
+
+Kandidat tampil di *Sesi & pelajaran* dan tab *Konvensi* proyek dengan tombol Setuju/Tolak, serta di antrean
+Review. Dari terminal:
+
+```bash
+engram lessons list --status candidate
+engram lessons show <id>
+engram lessons evaluate --dry-run     # jumlah kandidat dan perkiraan token, tanpa memanggil LLM
+engram lessons evaluate               # nilai lalu terapkan gerbang
+engram lessons approve <id>
+engram lessons reject <id> --reason "..."
+engram lessons supersede <id-lama> --by <id-baru>
+engram lessons create --kind pitfall --title "..." --detail "..." --applicability "..." --session <id-sesi>
+```
+
+Pelajaran yang ditolak tidak dihidupkan lagi oleh ekstraksi berikutnya. Kandidat yang ditulis agent lewat
+`curate_lesson` (`action = create`) selalu menunggu review; teks yang memuat rahasia ditolak.
+
+**Aktivitas sesi mentah.** Selain memori hasil distilasi, engram menyimpan jejak tiap sesi: prompt, perintah
+(dengan exit code), suntingan berkas, panggilan MCP, galat, dan pemakaian token (untuk client yang
+melaporkannya; saat ini Claude Code). Jejak tetap berupa berkas JSONL di `vault/sessions/`, tidak masuk
+database.
+
+```bash
+engram sessions list --project <nama>
+engram sessions show <id-sesi>                    # berkas diubah, kegagalan + nasib percobaan ulang, MCP, token
+engram sessions show <id-sesi> --events --failed  # event yang gagal
+engram sessions export --project <nama> --out sesi.jsonl
+```
+
+Agent mengaksesnya lewat tool MCP `session_activity` (mode `search`, `summary`, `event`, `filters`); tool
+ini hanya membaca dan tidak termasuk profil `coding`. Detail sesi di UI menampilkan lensa yang sama.
+
+Ekspor memakai skema `engram.session_event.v1`: satu objek JSON per baris dengan `id`
+(`ev:<sesi>:<giliran>:<urutan>`), `session_id`, `client`, `project`, `prompt_number`, `kind` (`prompt`,
+`assistant`, `tool_call`, `command`, `file_edit`, `file_read`, `mcp`, `usage`, `error`, `handoff`), `at`,
+`tool`, `summary`, `text`, `failed`, `exit_code`, `files_read`, `files_modified`, `usage`. Teks diredaksi
+ulang saat ekspor.
+
+**Agent Skills.** `engram skills install` memasang empat skill ke `~/.agents/skills` (dan `~/.claude/skills`
+bila Claude Code dipakai): `engram-recall`, `engram-distill`, `engram-promote`, `engram-handoff`. Tombol yang
+sama ada di Pengaturan, di bawah pemasangan MCP. `engram skills uninstall` hanya menghapus berkas yang
+ditulis engram; berkas yang Anda ubah sendiri dilewati kecuali `--force`. Sebagai plugin Claude Code:
+`/plugin marketplace add cmjcode/engram` lalu `/plugin install engram@engram`.
+
+**Pelajaran menjadi skill proyek.** Pelajaran aktif bisa ditulis ke repo sebagai
+`.agents/skills/<nama>/SKILL.md` agar dibaca agent mana pun, termasuk yang tidak memakai engram:
+
+```bash
+engram lessons promote <id> --preview   # tampilkan isi berkas
+engram lessons promote <id>             # tulis di folder kerja sekarang; --claude menyalin ke .claude/skills
+```
+
+Promosi ditolak bila pelajaran belum aktif, `applicability` kosong (deskripsi skill harus menyebut
+pemicunya), atau isinya memuat rahasia. Berkas yang sudah ada tidak ditimpa tanpa `--force`.
+
+**Handoff sesi.** Melanjutkan sesi di client yang sama atau client lain:
+
+```bash
+engram handoff list --project <nama>
+engram handoff export <id-sesi>                  # cetak brief (sudah diredaksi)
+engram handoff resume <id-sesi>                  # client yang sama: sesi dibuka ulang dengan konteks penuh
+engram handoff resume <id-sesi> --to gemini-cli  # client lain: sesi baru dari brief
+engram handoff resume <id-sesi> --print          # hanya cetak perintahnya
+```
+
+Brief disimpan di folder data engram (`handoffs/`, hanya terbaca pemiliknya) dan tidak pernah menimpa
+berkas lama. Sesi baru menerima penanda `[engram-handoff from=<client> session=<id>]`; engram memakainya
+untuk menautkan sesi lanjutan ke sesi asal. Argumen peluncuran Claude Code, Antigravity, dan Gemini CLI
+sudah dicek terhadap CLI-nya; untuk Codex, Cursor, dan OpenCode belum, jadi perintahnya ditampilkan dengan
+peringatan dan sebaiknya diperiksa dulu. Gemini CLI tidak bisa membuka sesi menurut ID, jadi selalu lewat
+brief.
+
+**Sesi dari client tanpa hook.** `engram sessions sync` mengimpor sesi dari penyimpanan sesi client yang
+tidak punya hook engram. Saat ini didukung Codex CLI (`~/.codex/sessions`).
+
+```bash
+engram sessions sync --dry-run              # jumlah sesi dan giliran yang akan diimpor
+engram sessions sync --since 2026-11-01
+```
+
+Tiap giliran yang diimpor memicu ekstraksi LLM, jadi jalankan `--dry-run` dulu. Impor otomatis mati secara
+bawaan; nyalakan dengan `schedule.session_sync_secs`. Sesi yang sudah ditangkap hook dilewati, sesi yang
+berubah dalam dua menit terakhir ditunda, dan giliran yang sudah diimpor tidak diimpor lagi. Waktu event
+hasil impor adalah waktu impor, bukan waktu aslinya.

@@ -1,13 +1,18 @@
 //! Skema keluaran LLM (dipakai untuk guided JSON). Dibuat longgar dengan
 //! default agar model lokal tidak gagal hanya karena field opsional.
 
-use memory_core::model::{Decision, TraitSignal};
+use memory_core::model::{Decision, FactCategory, TraitSignal};
 use memory_core::time::RawTime;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 fn yes() -> bool {
     true
+}
+
+fn fact_category_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let names: Vec<&str> = FactCategory::ALL.iter().map(|c| c.as_str()).collect();
+    schemars::json_schema!({"type": "string", "enum": names})
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -76,9 +81,12 @@ pub struct ExtractionOut {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LessonOut {
-    /// correction | convention | pitfall | discovery
+    /// correction | convention | pitfall | discovery | workflow | debugging_pattern
     #[serde(default)]
     pub kind: String,
+    /// Kapan pelajaran berlaku: pemicu berupa perintah, path, atau pesan galat.
+    #[serde(default)]
+    pub applicability: Option<String>,
     /// Satu kalimat imperatif singkat, stabil (dipakai sebagai kunci dedup).
     pub title: String,
     #[serde(default)]
@@ -86,6 +94,10 @@ pub struct LessonOut {
     /// Disalin persis dari teks.
     #[serde(default)]
     pub quote: String,
+    /// `user` | `assistant_executed` | `proposal`. Usulan agent yang belum diputuskan
+    /// (`proposal`) tidak menjadi pelajaran.
+    #[serde(default)]
+    pub decided_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -118,7 +130,10 @@ pub struct FactOut {
     #[serde(default)]
     pub object_is_entity: bool,
     /// snake_case stabil: afiliasi_politik, tempat_tinggal, pekerjaan, ...
+    /// Skema guided JSON membatasi ke [`FactCategory::ALL`]; nilai lain (model tanpa
+    /// json_schema) tetap diterima lalu dinormalisasi di pipeline.
     #[serde(default)]
+    #[schemars(schema_with = "fact_category_schema")]
     pub category: String,
     /// "fact" atau "preference".
     #[serde(default)]
@@ -179,6 +194,20 @@ pub struct Verification {
     pub confidence: f32,
     #[serde(default)]
     pub reason: String,
+}
+
+/// Jawaban evaluator pelajaran: tiga peluang 0..1 (lihat `evaluate.rs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LessonEvalOut {
+    /// Tugas rekayasa di sesi ini selesai dengan berhasil.
+    #[serde(default)]
+    pub task_success: f32,
+    /// Pelajaran adalah koreksi, alur, atau pola debug yang dapat dipakai ulang.
+    #[serde(default)]
+    pub reusable: f32,
+    /// Pelajaran didukung bukti konkret di event sesi.
+    #[serde(default)]
+    pub grounded: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

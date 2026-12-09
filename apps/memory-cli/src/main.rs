@@ -1,5 +1,6 @@
 //! `engram`: CLI platform engram.
 
+mod agent_cmd;
 mod bench;
 mod hook;
 mod hub_cmd;
@@ -186,6 +187,13 @@ enum Cmd {
         #[arg(long)]
         candidates: bool,
     },
+    /// Rapikan kategori fakta lama menurut daftar baku & jenis pelaku (bawaan: pratinjau).
+    /// Jalankan `engram backup` sebelum `--apply`.
+    Recategorize {
+        /// Tulis perubahan (tanpa ini hanya laporan).
+        #[arg(long)]
+        apply: bool,
+    },
     /// Distilasi prinsip & disposisi.
     Distill,
     /// Bangun profil gaya tutur.
@@ -234,6 +242,26 @@ enum Cmd {
     Entities {
         #[command(subcommand)]
         cmd: EntitiesCmd,
+    },
+    /// Sesi agent yang terekam: daftar, ringkasan, event, ekspor JSONL, impor dari client lain.
+    Sessions {
+        #[command(subcommand)]
+        cmd: agent_cmd::SessionsCmd,
+    },
+    /// Pelajaran proyek: tinjau kandidat, setujui/tolak, nilai, jadikan skill.
+    Lessons {
+        #[command(subcommand)]
+        cmd: agent_cmd::LessonsCmd,
+    },
+    /// Lanjutkan sesi agent di client yang sama atau client lain.
+    Handoff {
+        #[command(subcommand)]
+        cmd: agent_cmd::HandoffCmd,
+    },
+    /// Agent Skills bawaan engram: pasang, hapus, status.
+    Skills {
+        #[command(subcommand)]
+        cmd: agent_cmd::SkillsCmd,
     },
     /// Hitung ulang semua embedding (setelah ganti model).
     Reembed,
@@ -810,6 +838,14 @@ async fn main() -> Result<()> {
         Cmd::Health { url } => return hub_cmd::health(url).await,
         _ => {}
     }
+    // Perintah sesi agent memakai API: server yang berjalan, atau vault dibuka di proses ini.
+    let cli = match cli {
+        Cli { cmd: Cmd::Sessions { cmd }, config, subject, json } => return agent_cmd::sessions(&config, subject.as_deref(), json, cmd).await,
+        Cli { cmd: Cmd::Lessons { cmd }, config, subject, json } => return agent_cmd::lessons(&config, subject.as_deref(), json, cmd).await,
+        Cli { cmd: Cmd::Handoff { cmd }, config, subject, json } => return agent_cmd::handoff(&config, subject.as_deref(), json, cmd).await,
+        Cli { cmd: Cmd::Skills { cmd }, json, .. } => return agent_cmd::skills_cmd(json, cmd),
+        other => other,
+    };
     if let Cmd::Hook { client, event } = &cli.cmd {
         if let Err(e) = hook::run(&cli.config, client, event).await {
             eprintln!("engram hook: {e}");
@@ -912,7 +948,7 @@ async fn main() -> Result<()> {
     let j = cli.json;
 
     match cli.cmd {
-        Cmd::Init { .. } | Cmd::Bench { .. } | Cmd::Vault { .. } | Cmd::Hook { .. } | Cmd::Login { .. } | Cmd::Logout | Cmd::Whoami | Cmd::Health { .. } => unreachable!(),
+        Cmd::Init { .. } | Cmd::Bench { .. } | Cmd::Vault { .. } | Cmd::Hook { .. } | Cmd::Login { .. } | Cmd::Logout | Cmd::Whoami | Cmd::Health { .. } | Cmd::Sessions { .. } | Cmd::Lessons { .. } | Cmd::Handoff { .. } | Cmd::Skills { .. } => unreachable!(),
         Cmd::Subject { cmd } => match cmd {
             SubjectCmd::List => {
                 let subs = rt.store.list_subjects().await?;
@@ -1121,6 +1157,21 @@ async fn main() -> Result<()> {
                     )
                 });
             }
+        }
+        Cmd::Recategorize { apply } => {
+            let r = rt.pipeline.recategorize_facts(&subject, apply).await?;
+            print(j, &r, || {
+                let mut s = format!(
+                    "{} dari {} fakta aktif {}.",
+                    r.changed,
+                    r.scanned,
+                    if r.dry_run { "akan diubah kategorinya (pratinjau; tambah --apply untuk menulis)" } else { "diubah kategorinya" }
+                );
+                for (k, n) in &r.by_change {
+                    s.push_str(&format!("\n  {n:>5}  {k}"));
+                }
+                s
+            });
         }
         Cmd::Distill => {
             let r = rt.pipeline.distill(&subject).await?;

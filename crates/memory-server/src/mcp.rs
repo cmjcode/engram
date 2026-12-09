@@ -55,7 +55,7 @@ pub enum Profile {
 }
 
 /// Tool yang masuk profil `coding`, urut sesuai prioritas pemakaian.
-pub const CODING_TOOLS: &[&str] = &["project_context", "recall", "get_episodes", "remember", "who_is", "timeline", "principles"];
+pub const CODING_TOOLS: &[&str] = &["project_context", "recall", "get_episodes", "remember", "who_is", "timeline", "principles", "curate_lesson"];
 
 /// Tool yang masuk profil `operon`, urut sesuai prioritas pemakaian agen tenant.
 pub const OPERON_TOOLS: &[&str] = &["recall", "remember", "who_is", "timeline", "principles", "project_context", "get_episodes"];
@@ -109,6 +109,18 @@ fn out_schema<T: JsonSchema>() -> Value {
     generator.root_schema_for::<T>().to_value()
 }
 
+/// Bentuk `structuredContent` tool `project_context`: teks konteks yang sama dengan
+/// `content[0].text` (sudah diurutkan & dipangkas anggaran) plus ID butir yang tampil.
+/// API HTTP `project-context` tetap mengembalikan `ProjectContext` penuh.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct ProjectContextOut {
+    project: String,
+    found: bool,
+    context: String,
+    refs: memory_retrieve::ContextRefs,
+}
+
 fn subject_prop() -> Value {
     json!({"type": "string", "description": "Memory subject ID (default: the vault's default subject)"})
 }
@@ -125,6 +137,8 @@ struct Hints {
 const READ: Hints = Hints { read_only: true, destructive: false, idempotent: true };
 /// Menambah data (tidak mengubah/menghapus yang ada); teks sama akan dideteksi duplikat.
 const APPEND: Hints = Hints { read_only: false, destructive: false, idempotent: true };
+/// Mengubah status butir yang ada secara reversibel (arsip/pulihkan), tanpa menghapus.
+const REVERSIBLE: Hints = Hints { read_only: false, destructive: false, idempotent: true };
 /// Mengubah status fakta/episode yang ada (non-destruktif, tetapi layak dikonfirmasi).
 const MUTATE: Hints = Hints { read_only: false, destructive: true, idempotent: false };
 
@@ -161,7 +175,7 @@ fn all_tools() -> Vec<Value> {
                 "subject": subject_prop(),
                 "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result (default from config, ~2500)"}
             }), &["project"]),
-            out_schema::<memory_retrieve::ProjectContext>(),
+            out_schema::<ProjectContextOut>(),
             READ,
         ),
         tool(
@@ -367,6 +381,59 @@ fn all_tools() -> Vec<Value> {
             MUTATE,
         ),
         tool(
+            "curate_lesson",
+            "Curate a project lesson",
+            "Review, write, or edit project lessons (recurring conventions, corrections, pitfalls, discoveries, workflows, debugging patterns; shown as 'ls:<id>' in project_context and the session-start context). Only lessons with status 'active' reach agents; extracted or authored lessons start as 'candidate' until reviewed. action='create' writes a new candidate from a session (kind, title, detail, applicability, optional tags, session_id or project, evidence_events); it always needs human review, so never approve your own candidate without the user's consent. action='approve' activates a candidate; action='reject' drops it for good; action='supersede' replaces it with the active lesson 'replacement'. action='archive' hides a lesson from every context (non-destructive; start 'reason' with 'salah:' when it is wrong so extraction and team sync never revive it); action='restore' makes it active again; action='edit' changes title, detail, kind, applicability, or tags. action='skill' returns the SKILL.md draft and target path for an active lesson without writing any file. Never put secrets, internal hostnames, or personal data in a lesson.",
+            schema(json!({
+                "subject": subject_prop(),
+                "id": {"type": "string", "description": "Lesson ID, with or without the 'ls:' prefix (not needed for action='create')"},
+                "action": {"type": "string", "enum": ["create", "approve", "reject", "supersede", "archive", "restore", "edit", "skill"], "description": "What to do with the lesson"},
+                "reason": {"type": "string", "description": "archive/reject/supersede: why. Prefix 'salah:' when the lesson is wrong (it will not come back)"},
+                "title": {"type": "string", "description": "create/edit: short imperative title"},
+                "detail": {"type": "string", "description": "create/edit: what failed, what worked, and how to verify it"},
+                "kind": {"type": "string", "enum": ["convention", "correction", "pitfall", "discovery", "workflow", "debugging_pattern"], "description": "create/edit: lesson kind"},
+                "applicability": {"type": "string", "description": "create/edit: when the lesson applies (trigger: a command, path, or error message)"},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "create/edit: tags (full replacement on edit)"},
+                "session_id": {"type": "string", "description": "create: the agent session the lesson comes from"},
+                "project": {"type": "string", "description": "create: project name when there is no session_id"},
+                "evidence_events": {"type": "array", "items": {"type": "string"}, "description": "create: session event IDs ('ev:...') from session_activity that support the lesson"},
+                "replacement": {"type": "string", "description": "supersede: ID of the active lesson that replaces this one"}
+            }), &["action"]),
+            out_schema::<memory_core::model::Lesson>(),
+            REVERSIBLE,
+        ),
+        tool(
+            "session_activity",
+            "Search agent session activity",
+            "Inspect the raw activity of past AI-agent sessions (prompts, shell commands, file edits and reads, MCP calls, errors, token usage), as captured by the engram hooks. Use it to answer 'what was actually run', to find a failed command and whether the retry succeeded, or to gather evidence event IDs before writing a lesson. mode='search' (default) finds events across sessions (filter by query, project, client, session_id, from/to, kinds, failed_only); mode='summary' summarises one session (files changed, failures with retry outcome, MCP usage, tokens); mode='event' returns the full text of the given event IDs; mode='filters' lists the available clients, projects, and date range. This is raw activity, not distilled memory: prefer recall or project_context for decisions and facts.",
+            schema(json!({
+                "subject": subject_prop(),
+                "mode": {"type": "string", "enum": ["search", "summary", "event", "filters"], "description": "What to return (default 'search')"},
+                "query": {"type": "string", "description": "search: words that must all appear in the tool name, summary, or text"},
+                "project": {"type": "string", "description": "search: restrict to a project"},
+                "client": {"type": "string", "description": "search: restrict to a client (e.g. 'claude-code')"},
+                "session_id": {"type": "string", "description": "search: restrict to one session; summary: the session to summarise"},
+                "from": date("search: start of time window"),
+                "to": date("search: end of time window"),
+                "kinds": {"type": "array", "items": {"type": "string", "enum": ["prompt", "assistant", "tool_call", "command", "file_edit", "file_read", "mcp", "usage", "error", "handoff"]}, "description": "search: restrict event kinds"},
+                "failed_only": {"type": "boolean", "description": "search: only failed commands, tool calls, and errors"},
+                "ids": {"type": "array", "items": {"type": "string"}, "description": "event: event IDs ('ev:...') to fetch in full"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "search: max events (default 50)"},
+                "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result"}
+            }), &[]),
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["search", "summary", "event", "filters"]},
+                    "events": {"type": "array", "items": out_schema::<memory_core::trace::SessionEvent>()},
+                    "summary": out_schema::<memory_extract::activity::SessionSummary>(),
+                    "filters": out_schema::<memory_extract::activity::ActivityFilters>()
+                },
+                "required": ["mode"]
+            }),
+            READ,
+        ),
+        tool(
             "curate",
             "Curate entities",
             "Manually curate the knowledge graph. Entity names are unique identities: one name (or alias) = one entity. action='find_entities' searches entities by name/alias (query, optional kind). action='rename_entity' renames entity 'id' to 'name' (optionally replacing 'aliases' or changing 'kind'); the old name becomes an alias. If the new name or an alias already belongs to another entity, the result is a merge preview, and calling again with confirm=true merges them into one ID (the existing owner of the name survives; the subject's own entity always survives). action='create_entity' adds an entity (name, kind); an existing name returns its owner instead. action='find_duplicates' lists groups of entities that share a name/alias. action='merge_entities' merges entity 'from' into 'into' when both are the same thing although named differently: aliases, facts, kinship, episodes and project metadata move to 'into', duplicate facts are absorbed, and 'from' is kept as status 'merged' (non-destructive). Run with dry_run=true first to preview; a real merge requires confirm=true.",
@@ -450,7 +517,7 @@ async fn curate(st: &AppState, subject: &str, args: &Value) -> Result<Value, Str
             }
             out.push('.');
             if let Some(e) = &r.into {
-                out.push_str("\n");
+                out.push('\n');
                 out.push_str(&entity_line(e));
             }
             Ok(text_result(out, Some(json!({"action": "merge_entities", "report": r}))))
@@ -516,6 +583,138 @@ async fn curate(st: &AppState, subject: &str, args: &Value) -> Result<Value, Str
     }
 }
 
+/// Satu baris teks per event sesi: ID, waktu, jenis, tanda gagal, ringkasan.
+fn event_line(e: &memory_core::trace::SessionEvent) -> String {
+    let fail = match (e.is_failure(), e.exit_code) {
+        (true, Some(c)) => format!(" GAGAL(exit {c})"),
+        (true, None) => " GAGAL".to_string(),
+        _ => String::new(),
+    };
+    let at = e.at.get(..16).unwrap_or(&e.at).replace('T', " ");
+    format!("- {} | {at} | {}{fail} | {}", e.id, e.kind.as_str(), e.summary.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// Tool `session_activity`: aktivitas mentah sesi agent (bukan memori hasil distilasi).
+async fn session_activity(st: &AppState, subject: &str, args: &Value) -> Result<Value, String> {
+    use memory_core::trace::EventKind;
+    let s = |k: &str| args[k].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+    let p = &st.rt.pipeline;
+    let mode = s("mode").unwrap_or_else(|| "search".into());
+    match mode.as_str() {
+        "search" => {
+            let mut kinds = Vec::new();
+            for k in args["kinds"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+                let kind = EventKind::parse(k).ok_or_else(|| format!("jenis event tidak dikenal: {k}"))?;
+                if !kinds.contains(&kind) {
+                    kinds.push(kind);
+                }
+            }
+            let q = memory_extract::activity::ActivityQuery {
+                query: s("query"),
+                project: s("project"),
+                client: s("client"),
+                session_id: s("session_id"),
+                from: s("from"),
+                to: s("to"),
+                kinds,
+                failed_only: args["failed_only"].as_bool().unwrap_or(false),
+                limit: args["limit"].as_u64().unwrap_or(0) as usize,
+            };
+            let events = p.search_activity(subject, &q).await.map_err(|e| e.to_string())?;
+            let mut out = String::new();
+            let mut last = "";
+            for e in &events {
+                if e.session_id != last {
+                    out.push_str(&format!("## sesi {} ({}{})\n", e.session_id, e.client, e.project.as_deref().map(|p| format!(", {p}")).unwrap_or_default()));
+                    last = &e.session_id;
+                }
+                out.push_str(&event_line(e));
+                out.push('\n');
+            }
+            if events.is_empty() {
+                out = "Tidak ada event sesi yang cocok.".into();
+            } else {
+                out.push_str("\nAmbil teks lengkap dengan mode='event' dan ids=[...].");
+            }
+            Ok(text_result(out, Some(json!({"mode": "search", "events": events}))))
+        }
+        "summary" => {
+            let sid = s("session_id").ok_or("session_id wajib diisi untuk mode='summary'")?;
+            let sum = p.session_summary(subject, &sid).await.map_err(|e| e.to_string())?;
+            let mut out = format!(
+                "Sesi {} ({}{}): {} giliran, {} event.\n",
+                sum.session.id,
+                sum.session.client,
+                sum.session.project.as_deref().map(|p| format!(", {p}")).unwrap_or_default(),
+                sum.session.prompt_counter,
+                sum.events
+            );
+            if sum.usage_reported {
+                out.push_str(&format!("Token: masuk {}, keluar {}, cache baca {}, cache tulis {}.\n", sum.usage.input_tokens, sum.usage.output_tokens, sum.usage.cache_read_tokens, sum.usage.cache_write_tokens));
+            } else {
+                out.push_str("Token: tidak dilaporkan client ini.\n");
+            }
+            if let Some(t) = &sum.first_prompt {
+                out.push_str(&format!("Permintaan awal: {}\n", t.split_whitespace().collect::<Vec<_>>().join(" ")));
+            }
+            if !sum.files_modified.is_empty() {
+                out.push_str("\n## Berkas diubah\n");
+                for f in sum.files_modified.iter().take(40) {
+                    out.push_str(&format!("- {} ({}x)\n", f.path, f.edits));
+                }
+            }
+            if !sum.failures.is_empty() {
+                out.push_str("\n## Kegagalan\n");
+                for f in sum.failures.iter().take(30) {
+                    let outcome = serde_json::to_value(f.outcome).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                    out.push_str(&format!("- {} | {} | percobaan ulang: {outcome}\n", f.event_id, f.summary.split_whitespace().collect::<Vec<_>>().join(" ")));
+                }
+            }
+            if !sum.mcp.is_empty() {
+                out.push_str("\n## MCP\n");
+                for m in &sum.mcp {
+                    out.push_str(&format!("- {}/{}: {}x ({} gagal)\n", m.server, m.tool, m.calls, m.failed));
+                }
+            }
+            Ok(text_result(out, Some(json!({"mode": "summary", "summary": sum}))))
+        }
+        "event" => {
+            let ids: Vec<String> = args["ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            if ids.is_empty() {
+                return Err("ids wajib diisi untuk mode='event'".into());
+            }
+            let events = p.events_by_ids(subject, &ids, 8000).await.map_err(|e| e.to_string())?;
+            let mut out = String::new();
+            for e in &events {
+                out.push_str(&event_line(e));
+                out.push('\n');
+                if let Some(t) = e.text.as_deref().filter(|t| !t.trim().is_empty()) {
+                    out.push_str(t.trim_end());
+                    out.push_str("\n\n");
+                }
+            }
+            if events.is_empty() {
+                out = "Event tidak ditemukan.".into();
+            }
+            Ok(text_result(out, Some(json!({"mode": "event", "events": events}))))
+        }
+        "filters" => {
+            let f = p.activity_filters(subject).await.map_err(|e| e.to_string())?;
+            let out = format!(
+                "{} sesi ({} s.d. {}).\nClient: {}\nProyek: {}\nJenis event: {}",
+                f.sessions,
+                f.from.as_deref().unwrap_or("?"),
+                f.to.as_deref().unwrap_or("?"),
+                f.clients.join(", "),
+                f.projects.join(", "),
+                f.kinds.join(", ")
+            );
+            Ok(text_result(out, Some(json!({"mode": "filters", "filters": f}))))
+        }
+        m => Err(format!("mode tidak dikenal: {m} (search|summary|event|filters)")),
+    }
+}
+
 /// Daftar tool untuk `tools/list` sesuai profil.
 pub fn tools(profile: Profile) -> Value {
     let mut v: Vec<Value> = all_tools().into_iter().filter(|t| profile.includes(t["name"].as_str().unwrap_or(""))).collect();
@@ -554,6 +753,14 @@ async fn call_tool(st: &AppState, name: &str, args: &Value) -> Result<Value, Str
     {
         let cut = memory_retrieve::fit_text(text, max_chars);
         v["content"][0]["text"] = json!(cut);
+    }
+    // `structuredContent.context` (dibaca klien yang mengutamakan keluaran terstruktur)
+    // tunduk pada pagar yang sama dengan teks.
+    if let Some(text) = v["structuredContent"]["context"].as_str()
+        && text.chars().count() > max_chars
+    {
+        let cut = memory_retrieve::fit_text(text, max_chars);
+        v["structuredContent"]["context"] = json!(cut);
     }
     Ok(v)
 }
@@ -599,26 +806,11 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                 skip_group: args["group"].as_bool() == Some(false),
             };
             let pc = r.project_context_with(&subject, &project, s("task").as_deref(), &opts).await.map_err(e)?;
-            let slim = json!({
-                "project": pc.project, "found": pc.found,
-                "entity": pc.entity.as_ref().map(|en| json!({"id": en.id, "name": en.name, "aliases": en.aliases})),
-                "current_facts": pc.current_facts.iter().map(|f| json!({"id": f.id, "statement": f.statement, "category": f.category, "valid_from": f.valid_from, "evidence": f.evidence})).collect::<Vec<_>>(),
-                "repo": pc.repo,
-                "tags": pc.meta.as_ref().map(|m| m.tags.clone()).unwrap_or_default(),
-                "related_projects": pc.related,
-                "group": pc.group.as_ref().map(|g| json!({
-                    "tags": g.group.tags, "umbrella": g.group.umbrella, "is_umbrella": g.group.is_umbrella,
-                    "members": g.member_info,
-                    "shared_facts": g.shared_facts.iter().map(|f| json!({"id": f.id, "statement": f.statement, "category": f.category, "evidence": f.evidence})).collect::<Vec<_>>(),
-                    "shared_decisions": g.shared_decisions,
-                    "lessons": g.lessons.iter().map(|l| json!({"id": l.id, "project": l.project, "kind": l.kind, "title": l.title})).collect::<Vec<_>>(),
-                    "episodes": g.episodes.iter().map(|ep| json!({"id": ep.id, "project": ep.project, "title": ep.title, "time": ep.time, "approx_tokens": ep.approx_tokens})).collect::<Vec<_>>(),
-                })),
-                "decisions": pc.decisions,
-                "lessons": pc.lessons.iter().map(|l| json!({"id": l.id, "kind": l.kind, "title": l.title, "occurrences": l.occurrences})).collect::<Vec<_>>(),
-                "principles": pc.principles.iter().map(|p| json!({"id": p.principle.id, "statement": p.principle.statement, "confidence": p.principle.confidence})).collect::<Vec<_>>(),
-                "episodes": pc.episodes.iter().map(|ep| json!({"id": ep.id, "title": ep.title, "time": ep.time, "obs_type": ep.obs_type, "approx_tokens": ep.approx_tokens})).collect::<Vec<_>>(),
-            });
+            // Klien yang menampilkan `structuredContent` (mis. Claude Code) tidak melihat teks
+            // `content`; dulu objek ini memuat 40 fakta, 15 keputusan, dan prinsip penuh tanpa
+            // urutan dan tanpa anggaran. Kini isinya teks konteks yang sama (sudah diurutkan &
+            // dipangkas) plus ID butir yang tampil, untuk get_episodes/compact/curate_lesson.
+            let slim = json!({"project": pc.project, "found": pc.found, "context": pc.context, "refs": pc.refs});
             Ok(text_result(pc.context.clone(), Some(slim)))
         }
         "get_episodes" => {
@@ -726,6 +918,52 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
             Ok(text_result(t, Some(json!({"subjects": subs}))))
         }
         "curate" => curate(st, &subject, args).await,
+        "curate_lesson" => {
+            let action = s("action").ok_or("action wajib diisi (create|approve|reject|supersede|archive|restore|edit|skill)")?;
+            let strs = |k: &str| args[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>());
+            if action == "create" {
+                let c = memory_extract::curate::LessonCreate {
+                    kind: s("kind").ok_or("kind wajib diisi")?,
+                    title: s("title").ok_or("title wajib diisi")?,
+                    detail: s("detail").ok_or("detail wajib diisi")?,
+                    applicability: s("applicability"),
+                    tags: strs("tags").unwrap_or_default(),
+                    session_id: s("session_id"),
+                    project: s("project"),
+                    evidence_events: strs("evidence_events").unwrap_or_default(),
+                };
+                let l = st.rt.pipeline.create_lesson(&subject, &c).await.map_err(|e| e.to_string())?;
+                let text = format!("Kandidat pelajaran ls:{} [{}] \"{}\" dibuat dan menunggu review pengguna (belum aktif).", l.id, l.kind.label_id(), l.title);
+                return Ok(text_result(text, Some(json!(l))));
+            }
+            let id = s("id").ok_or("id wajib diisi")?;
+            if action == "skill" {
+                let d = st.rt.pipeline.lesson_skill(&subject, id.trim_start_matches("ls:")).await.map_err(|e| e.to_string())?;
+                let l = st.rt.store.get_lesson(&d.lesson_id).await.map_err(|e| e.to_string())?.ok_or("pelajaran tidak ada")?;
+                let text = format!("Draf skill untuk ls:{} (belum ditulis). Tulis ke {} di akar proyek setelah pengguna setuju:\n\n{}", d.lesson_id, d.rel_path, d.content);
+                return Ok(text_result(text, Some(json!(l))));
+            }
+            let edit = memory_extract::curate::LessonEdit {
+                action: Some(action),
+                reason: s("reason"),
+                title: s("title"),
+                detail: s("detail"),
+                kind: s("kind"),
+                applicability: s("applicability"),
+                tags: strs("tags"),
+                replacement: s("replacement"),
+                ..Default::default()
+            };
+            let l = st.rt.pipeline.curate_lesson(&subject, &id, &edit).await.map_err(|e| e.to_string())?;
+            let state = if l.status == "archived" {
+                format!("diarsipkan{}", l.archived_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default())
+            } else {
+                l.status.clone()
+            };
+            let text = format!("Pelajaran ls:{} [{}] \"{}\" sekarang {state}.", l.id, l.kind.label_id(), l.title);
+            Ok(text_result(text, Some(json!(l))))
+        }
+        "session_activity" => session_activity(st, &subject, args).await,
         "compact" => {
             let has_plan = args.get("plan").is_some_and(|v| !v.is_null());
             let mode = s("mode").unwrap_or_else(|| if has_plan { "apply".into() } else { "candidates".into() });
@@ -956,7 +1194,7 @@ mod tests {
     #[test]
     fn every_tool_declares_title_annotations_and_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 15);
         for t in &tools {
             let name = t["name"].as_str().unwrap();
             assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name}: title");
@@ -986,7 +1224,7 @@ mod tests {
     #[test]
     fn coding_profile_exposes_only_coding_tools_in_priority_order() {
         assert_eq!(names(Profile::Coding), CODING_TOOLS);
-        assert_eq!(tools(Profile::Full).as_array().unwrap().len(), 13);
+        assert_eq!(tools(Profile::Full).as_array().unwrap().len(), 15);
         assert_eq!(Profile::parse("coding"), Some(Profile::Coding));
         assert_eq!(Profile::parse(""), Some(Profile::Full));
         assert_eq!(Profile::parse("nope"), None);

@@ -21,6 +21,7 @@ use memory_core::ids::now_rfc3339;
 use memory_core::model::{Session, SourceKind};
 use memory_core::privacy;
 use memory_core::text::truncate_chars;
+use memory_core::trace::{EventFilter, EventKind, HandoffRef, SessionEvent, TokenUsage, exit_code_from_text, is_command_tool, mcp_server_of, parse_handoff_marker};
 
 use crate::ingest::{IngestDoc, IngestOutcome};
 use crate::{ExtractError, Pipeline, Result};
@@ -73,14 +74,75 @@ pub struct TurnEnd {
     pub files_read: Vec<String>,
     #[serde(default)]
     pub files_modified: Vec<String>,
+    /// Pemakaian token giliran ini bila client melaporkannya.
+    #[serde(default)]
+    pub usage: Option<TokenUsage>,
 }
 
+/// Satu baris spool giliran. Field dan varian baru selalu `serde(default)`/tambahan, agar
+/// spool lama tetap terbaca; biner lama melewati varian yang tidak dikenalnya.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SpoolLine {
-    Prompt { text: String, at: String },
-    Tool { id: String, name: String, input: Value, response: String, failed: bool, at: String, files_read: Vec<String>, files_modified: Vec<String> },
-    Assistant { text: String, at: String },
+    Prompt {
+        text: String,
+        at: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        input: Value,
+        response: String,
+        failed: bool,
+        at: String,
+        files_read: Vec<String>,
+        files_modified: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+    Assistant {
+        text: String,
+        at: String,
+    },
+    Usage {
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        input_tokens: u64,
+        #[serde(default)]
+        output_tokens: u64,
+        #[serde(default)]
+        cache_read_tokens: u64,
+        #[serde(default)]
+        cache_write_tokens: u64,
+        at: String,
+    },
+    Error {
+        message: String,
+        at: String,
+    },
+    Handoff {
+        from_client: String,
+        from_session: String,
+        at: String,
+    },
+}
+
+/// Exit code sebuah pemanggilan tool: field numerik di respons bila ada, selain itu dari
+/// teks galat (`Exit code N`) bila pemanggilan gagal. `None` = client tidak melaporkannya.
+fn exit_code_of(resp: &Value, text: &str, failed: bool) -> Option<i32> {
+    for k in ["exit_code", "exitCode", "returncode", "return_code", "code"] {
+        if let Some(n) = resp.get(k).and_then(Value::as_i64) {
+            return i32::try_from(n).ok();
+        }
+    }
+    if failed { exit_code_from_text(text) } else { None }
+}
+
+fn duration_of(resp: &Value) -> Option<u64> {
+    ["duration_ms", "durationMs", "elapsed_ms"].iter().find_map(|k| resp.get(*k).and_then(Value::as_u64))
 }
 
 /// ID sesi yang aman sebagai kunci record & nama folder.
@@ -120,7 +182,7 @@ fn describe_input(tool_name: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
     let first_of = |keys: &[&str]| keys.iter().find_map(|k| s(k)).unwrap_or_default();
     let text = match name {
-        "Bash" | "run_command" | "exec_command" | "shell" => first_of(&["command", "CommandLine", "cmd"]),
+        "Bash" | "run_command" | "exec_command" | "shell" | "shell_command" => first_of(&["command", "CommandLine", "cmd"]),
         "Read" | "NotebookRead" | "read_file" | "view_file" => first_of(&["file_path", "notebook_path", "path", "Path", "AbsolutePath"]),
         "Edit" | "MultiEdit" | "edit_file" | "replace_file_content" => {
             let f = first_of(&["file_path", "Path", "TargetFile", "path"]);
@@ -209,6 +271,66 @@ impl Pipeline {
         s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
     }
 
+    /// Nama proyek final untuk sesi di `cwd`: nama dasar dari hook, kecuali nama itu sudah
+    /// dipakai repo lain (akar berbeda DAN remote git keduanya diketahui serta berbeda); maka
+    /// dipakai nama berkualifikasi dua (lalu tiga) segmen path, mis. `ADEMBRO/backend`.
+    /// Remote sama atau tak diketahui dianggap proyek yang sama (konservatif: dua komputer
+    /// yang tersinkron tidak terpecah). Akar yang terlihat dicatat di `ProjectMeta.root_keys`
+    /// (lokal; tidak ikut ke hub). Gagal baca/tulis metadata tidak menggagalkan sesi.
+    pub async fn resolve_project_name(&self, subject: &str, project: Option<&str>, cwd: Option<&str>) -> Option<String> {
+        use memory_core::project::{detect_git_remote, detect_project, project_key, qualified_project_name, same_remote};
+        let name = project.map(str::trim).filter(|p| !p.is_empty())?.to_string();
+        let Some(pid) = cwd.map(std::path::Path::new).and_then(detect_project).filter(|p| p.from_git && project_key(&p.name) == project_key(&name)) else {
+            return Some(name);
+        };
+        let metas = match self.store.list_project_meta(subject).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(project = %name, error = %e, "gagal membaca metadata proyek; nama dasar dipakai");
+                return Some(name);
+            }
+        };
+        let remote = detect_git_remote(&pid.root);
+        let mut candidates = vec![name.clone()];
+        candidates.extend((2..=3).filter_map(|n| qualified_project_name(&pid.root, n)));
+        for cand in &candidates {
+            let key = project_key(cand);
+            let prev = metas.iter().find(|m| m.project_key == key || project_key(&m.project) == key);
+            let compatible = match prev {
+                None => true,
+                Some(m) if m.root_keys.is_empty() || m.root_keys.contains(&pid.root_key) => true,
+                Some(m) => match (m.repo.as_deref(), remote.as_deref()) {
+                    (Some(a), Some(b)) => same_remote(a, b),
+                    _ => true,
+                },
+            };
+            if !compatible {
+                continue;
+            }
+            if prev.is_none_or(|m| !m.root_keys.contains(&pid.root_key)) {
+                let shown = prev.map(|m| m.project.clone()).unwrap_or_else(|| cand.clone());
+                let mut m = memory_core::model::ProjectMeta::build(
+                    subject,
+                    &shown,
+                    prev.and_then(|m| m.repo.as_deref()).or(remote.as_deref()),
+                    prev.map(|m| m.notes.as_str()).unwrap_or(""),
+                    prev.map(|m| m.tags.as_slice()).unwrap_or(&[]),
+                    prev,
+                );
+                m.root_keys.push(pid.root_key.clone());
+                if let Err(e) = self.store.put_project_meta(&m).await {
+                    tracing::warn!(project = %shown, error = %e, "gagal mencatat akar proyek");
+                }
+            }
+            if cand != &name {
+                tracing::info!(project = %name, qualified = %cand, "nama proyek bentrok dengan repo lain; dipakai nama berkualifikasi");
+            }
+            return Some(prev.map(|m| m.project.clone()).unwrap_or_else(|| cand.clone()));
+        }
+        // Semua kandidat bentrok (sangat jarang): pakai nama terpanjang apa adanya.
+        candidates.pop()
+    }
+
     /// Ambil sesi, atau buat bila hook `session-init` terlewat.
     async fn session_or_create(&self, subject: &str, session_id: &str, client: &str, project: Option<&str>, cwd: Option<&str>) -> Result<Session> {
         let now = now_rfc3339();
@@ -221,11 +343,12 @@ impl Pipeline {
             }
             None => {
                 self.ensure_subject(subject, None).await?;
+                let project = self.resolve_project_name(subject, project, cwd).await;
                 Session {
                     id: session_id.to_string(),
                     subject: subject.to_string(),
                     client: client.to_string(),
-                    project: project.map(str::to_string),
+                    project,
                     cwd: cwd.map(str::to_string),
                     worktree: None,
                     first_prompt: String::new(),
@@ -236,6 +359,12 @@ impl Pipeline {
                     started_at: now.clone(),
                     last_activity_at: now,
                     completed_at: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    commands: 0,
+                    failures: 0,
+                    handoff_from: None,
+                    capture: String::new(),
                 }
             }
         })
@@ -257,7 +386,7 @@ impl Pipeline {
             }
         };
         if init.project.is_some() {
-            s.project = init.project.clone();
+            s.project = self.resolve_project_name(subject, init.project.as_deref(), init.cwd.as_deref().or(s.cwd.as_deref())).await;
         }
         if init.cwd.is_some() {
             s.cwd = init.cwd.clone();
@@ -271,7 +400,15 @@ impl Pipeline {
         s.last_activity_at = now_rfc3339();
         s.status = "active".into();
         if !prompt.is_empty() {
+            // Penanda handoff: sesi ini lanjutan sesi lain (teramati, bukan terverifikasi).
+            let handoff = parse_handoff_marker(&prompt).filter(|h| clean_session_id(&h.session_id) != sid);
             self.append_spool(&sid, s.prompt_counter, &SpoolLine::Prompt { text: prompt, at: s.last_activity_at.clone() })?;
+            if let Some(h) = handoff
+                && s.handoff_from.is_none()
+            {
+                self.append_spool(&sid, s.prompt_counter, &SpoolLine::Handoff { from_client: h.client.clone(), from_session: h.session_id.clone(), at: s.last_activity_at.clone() })?;
+                s.handoff_from = Some(HandoffRef { client: h.client, session_id: clean_session_id(&h.session_id) });
+            }
         }
         self.store.put_session(&s).await?;
         if let (Some(p), Some(w)) = (s.project.as_deref(), s.worktree.as_deref()) {
@@ -328,10 +465,18 @@ impl Pipeline {
         } else {
             resp
         };
+        let exit_code = exit_code_of(&t.tool_response, &resp, t.failed);
+        let duration_ms = duration_of(&t.tool_response);
+        if is_command_tool(t.tool_name.rsplit("__").next().unwrap_or(&t.tool_name)) {
+            s.commands += 1;
+        }
+        if t.failed || exit_code.is_some_and(|c| c != 0) {
+            s.failures += 1;
+        }
         self.append_spool(
             &sid,
             prompt_n,
-            &SpoolLine::Tool { id, name: t.tool_name.clone(), input, response: resp, failed: t.failed, at: now_rfc3339(), files_read, files_modified },
+            &SpoolLine::Tool { id, name: t.tool_name.clone(), input, response: resp, failed: t.failed, at: now_rfc3339(), files_read, files_modified, exit_code, duration_ms },
         )?;
         s.tool_uses += 1;
         s.last_activity_at = now_rfc3339();
@@ -350,7 +495,7 @@ impl Pipeline {
                 SpoolLine::Prompt { .. } => {}
                 SpoolLine::Tool { .. } => tools.push(l),
                 SpoolLine::Assistant { text, .. } if assistant.trim().is_empty() => assistant = text.clone(),
-                SpoolLine::Assistant { .. } => {}
+                SpoolLine::Assistant { .. } | SpoolLine::Usage { .. } | SpoolLine::Error { .. } | SpoolLine::Handoff { .. } => {}
             }
         }
         let root = s.cwd.as_deref().map(std::path::Path::new).and_then(memory_core::project::detect_project).map(|p| p.root);
@@ -459,6 +604,22 @@ impl Pipeline {
                 self.append_spool(&sid, prompt_n, &SpoolLine::Assistant { text: clean, at: now_rfc3339() })?;
             }
         }
+        if let Some(u) = end.usage.as_ref().filter(|u| !u.is_empty()) {
+            self.append_spool(
+                &sid,
+                prompt_n,
+                &SpoolLine::Usage {
+                    model: u.model.clone(),
+                    input_tokens: u.input_tokens,
+                    output_tokens: u.output_tokens,
+                    cache_read_tokens: u.cache_read_tokens,
+                    cache_write_tokens: u.cache_write_tokens,
+                    at: now_rfc3339(),
+                },
+            )?;
+            s.input_tokens += u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
+            s.output_tokens += u.output_tokens;
+        }
         let lines = self.read_spool(&sid, prompt_n);
         let (doc, meta) = self.compose_turn(&s, prompt_n, &lines, &end);
         let title = format!("Sesi {}: {} #{}", s.client, s.project.as_deref().unwrap_or("tanpa proyek"), prompt_n);
@@ -501,12 +662,9 @@ impl Pipeline {
         Ok(out)
     }
 
-    /// Semua giliran sesi (spool aktif maupun yang sudah dirangkum) untuk tampilan detail
-    /// sesi: prompt, pemanggilan tool (input diringkas, respons dipangkas), jawaban asisten.
-    pub fn session_turns(&self, session_id: &str) -> Vec<Value> {
-        let sid = clean_session_id(session_id);
-        let dir = self.session_dir(&sid);
-        let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
+    /// Berkas spool sebuah sesi, urut nomor prompt: (nomor, sudah dirangkum, path).
+    fn spool_files(&self, sid: &str) -> Vec<(u32, bool, PathBuf)> {
+        let Ok(rd) = std::fs::read_dir(self.session_dir(sid)) else { return vec![] };
         let mut files: Vec<(u32, bool, PathBuf)> = rd
             .flatten()
             .filter_map(|e| {
@@ -518,19 +676,134 @@ impl Pipeline {
             .collect();
         files.sort();
         files
+    }
+
+    /// Event sesi dalam bentuk seragam ([`SessionEvent`]), urut waktu. Satu-satunya pembaca
+    /// spool untuk tampilan, MCP, brief handoff, evaluator, dan ekspor. `meta` mengisi
+    /// `client`/`project` bila record sesinya sudah di tangan pemanggil.
+    pub fn session_events(&self, session_id: &str, meta: Option<&Session>, filter: &EventFilter) -> Vec<SessionEvent> {
+        let sid = clean_session_id(session_id);
+        let client = meta.map(|s| s.client.clone()).unwrap_or_default();
+        let project = meta.and_then(|s| s.project.clone());
+        let mut out: Vec<SessionEvent> = Vec::new();
+        for (n, done, path) in self.spool_files(&sid) {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            for (idx, raw) in text.lines().enumerate() {
+                let Ok(line) = serde_json::from_str::<SpoolLine>(raw) else { continue };
+                let mut e = SessionEvent {
+                    id: format!("ev:{sid}:{n}:{idx}"),
+                    session_id: sid.clone(),
+                    client: client.clone(),
+                    project: project.clone(),
+                    prompt_number: n,
+                    kind: EventKind::Prompt,
+                    at: String::new(),
+                    tool: None,
+                    tool_use_id: None,
+                    summary: String::new(),
+                    text: None,
+                    failed: false,
+                    exit_code: None,
+                    duration_ms: None,
+                    mcp_server: None,
+                    files_read: vec![],
+                    files_modified: vec![],
+                    usage: None,
+                    handoff: None,
+                    input: None,
+                    summarized: done,
+                };
+                match line {
+                    SpoolLine::Prompt { text, at } => {
+                        e.summary = truncate_chars(&text.replace('\n', " "), 200);
+                        e.text = Some(text);
+                        e.at = at;
+                    }
+                    SpoolLine::Assistant { text, at } => {
+                        e.kind = EventKind::Assistant;
+                        e.summary = truncate_chars(&text.replace('\n', " "), 200);
+                        e.text = Some(text);
+                        e.at = at;
+                    }
+                    SpoolLine::Tool { id, name, input, response, failed, at, files_read, files_modified, exit_code, duration_ms } => {
+                        e.kind = EventKind::of_tool(&name);
+                        if e.kind == EventKind::ToolCall {
+                            // Nama berawalan lain (mis. `functions__Bash`): klasifikasi dari nama pendek.
+                            e.kind = EventKind::of_tool(name.rsplit("__").next().unwrap_or(&name));
+                        }
+                        e.mcp_server = mcp_server_of(&name).map(str::to_string);
+                        e.summary = describe_input(&name, &input);
+                        e.text = Some(response).filter(|r| !r.is_empty());
+                        e.failed = failed;
+                        e.exit_code = exit_code;
+                        e.duration_ms = duration_ms;
+                        e.files_read = files_read;
+                        e.files_modified = files_modified;
+                        e.input = filter.with_input.then_some(input);
+                        e.tool_use_id = Some(id);
+                        e.tool = Some(name);
+                        e.at = at;
+                    }
+                    SpoolLine::Usage { model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, at } => {
+                        e.kind = EventKind::Usage;
+                        e.summary = format!("masuk {} / keluar {} token{}", input_tokens + cache_read_tokens + cache_write_tokens, output_tokens, if model.is_empty() { String::new() } else { format!(" ({model})") });
+                        e.usage = Some(TokenUsage { model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens });
+                        e.at = at;
+                    }
+                    SpoolLine::Error { message, at } => {
+                        e.kind = EventKind::Error;
+                        e.failed = true;
+                        e.summary = truncate_chars(&message.replace('\n', " "), 200);
+                        e.text = Some(message);
+                        e.at = at;
+                    }
+                    SpoolLine::Handoff { from_client, from_session, at } => {
+                        e.kind = EventKind::Handoff;
+                        e.summary = format!("lanjutan dari {from_client} sesi {from_session}");
+                        e.handoff = Some(HandoffRef { client: from_client, session_id: from_session });
+                        e.at = at;
+                    }
+                }
+                if !filter.matches(&e) {
+                    continue;
+                }
+                if filter.text_max > 0
+                    && let Some(t) = e.text.as_mut()
+                    && t.chars().count() > filter.text_max
+                {
+                    *t = truncate_chars(t, filter.text_max);
+                }
+                out.push(e);
+            }
+        }
+        if filter.limit > 0 && out.len() > filter.limit {
+            out.drain(..out.len() - filter.limit);
+        }
+        out
+    }
+
+    /// Semua giliran sesi (spool aktif maupun yang sudah dirangkum) untuk tampilan detail
+    /// sesi: prompt, pemanggilan tool (input diringkas, respons dipangkas), jawaban asisten.
+    pub fn session_turns(&self, session_id: &str) -> Vec<Value> {
+        let sid = clean_session_id(session_id);
+        let events = self.session_events(&sid, None, &EventFilter::default());
+        self.spool_files(&sid)
             .into_iter()
-            .map(|(n, done, p)| {
-                let lines: Vec<SpoolLine> = std::fs::read_to_string(&p).map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()).unwrap_or_default();
-                let items: Vec<Value> = lines
+            .map(|(n, done, _)| {
+                let items: Vec<Value> = events
                     .iter()
-                    .map(|l| match l {
-                        SpoolLine::Prompt { text, at } => json!({"kind": "prompt", "text": text, "at": at}),
-                        SpoolLine::Assistant { text, at } => json!({"kind": "assistant", "text": text, "at": at}),
-                        SpoolLine::Tool { id, name, input, response, failed, at, files_read, files_modified } => json!({
-                            "kind": "tool", "id": id, "name": name, "summary": describe_input(name, input),
-                            "response": truncate_chars(response, 600), "failed": failed, "at": at,
-                            "files_read": files_read, "files_modified": files_modified,
-                        }),
+                    .filter(|e| e.prompt_number == n)
+                    .filter_map(|e| match e.kind {
+                        EventKind::Prompt => Some(json!({"kind": "prompt", "text": e.text, "at": e.at, "event_id": e.id})),
+                        EventKind::Assistant => Some(json!({"kind": "assistant", "text": e.text, "at": e.at, "event_id": e.id})),
+                        k if k.is_tool() => Some(json!({
+                            "kind": "tool", "id": e.tool_use_id, "name": e.tool, "summary": e.summary,
+                            "response": truncate_chars(e.text.as_deref().unwrap_or(""), 600), "failed": e.failed, "at": e.at,
+                            "files_read": e.files_read, "files_modified": e.files_modified,
+                            "event_id": e.id, "event_kind": k.as_str(), "exit_code": e.exit_code,
+                        })),
+                        // Pemakaian token, galat, dan penanda handoff tampil di lensa, bukan di alur giliran.
+                        _ => None,
                     })
                     .collect();
                 json!({"prompt_number": n, "summarized": done, "items": items})

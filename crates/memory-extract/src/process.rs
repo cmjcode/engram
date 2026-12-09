@@ -91,6 +91,8 @@ pub struct EpisodeCommit {
     pub rejected: u32,
     pub quarantined: u32,
     pub lessons: u32,
+    /// Pelajaran yang baru lahir sebagai `candidate` (menunggu gerbang review).
+    pub candidate_lessons: Vec<String>,
 }
 
 fn parse_date(s: &str) -> Option<NaiveDate> {
@@ -147,7 +149,8 @@ impl Pipeline {
         };
 
         let lock = self.subject_lock(&subject.id).await;
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
+        let mut gate_ids: Vec<String> = Vec::new();
         // Muat ulang subjek di dalam kunci (self entity mungkin baru dibuat).
         let subject = self.store.get_subject(&subject.id).await?.unwrap_or(subject);
         let ctx = SourceCtx::from(source);
@@ -182,6 +185,7 @@ impl Pipeline {
                     stats.facts += c.facts;
                     stats.facts_rejected += c.rejected;
                     stats.quarantined += c.quarantined;
+                    gate_ids.extend(c.candidate_lessons);
                 }
             }
         }
@@ -190,6 +194,11 @@ impl Pipeline {
             && stats.episodes > 0
         {
             self.bump_session_episodes(sid, stats.episodes).await?;
+        }
+        // Gerbang review memanggil LLM dan mengambil kunci sendiri: jalankan setelah kunci dilepas.
+        drop(guard);
+        if !gate_ids.is_empty() {
+            self.gate_new_lessons(&subject.id, &gate_ids).await;
         }
         Ok(stats)
     }
@@ -319,10 +328,17 @@ impl Pipeline {
                     body.push_str(&format!("- {}\n", q.trim()));
                 }
             }
-            let obs_type = match o.obs_type.trim().to_lowercase().as_str() {
+            // F4: usulan/opsi agent yang belum diputuskan pengguna bukan keputusan dan bukan
+            // pelajaran (dulu "usulan A" tercatat sebagai konvensi padahal diputuskan B).
+            let decisions: Vec<Decision> = o.decisions.iter().filter(|d| !d.is_proposal()).cloned().collect();
+            let only_proposals = !o.decisions.is_empty() && decisions.is_empty();
+            let mut obs_type = match o.obs_type.trim().to_lowercase().as_str() {
                 t @ ("decision" | "bugfix" | "discovery" | "feature" | "refactor" | "change") => t.to_string(),
                 _ => "change".to_string(),
             };
+            if obs_type == "decision" && only_proposals {
+                obs_type = "change".to_string();
+            }
             let importance = match obs_type.as_str() {
                 "decision" | "bugfix" => 0.85,
                 "discovery" | "feature" => 0.75,
@@ -333,13 +349,19 @@ impl Pipeline {
                 summary: truncate_chars(o.narrative.trim(), 400),
                 entities: o.entities.clone(),
                 facts: o.facts.iter().filter(|f| quote_supported(&f.quote, &text)).cloned().collect(),
-                decisions: o.decisions.clone(),
+                decisions,
                 quotes: quotes.clone(),
                 obs_type: Some(obs_type),
                 concepts: o.concepts.clone(),
                 files_read: if o.files_read.is_empty() { meta_files("files_read") } else { o.files_read.clone() },
                 files_modified: if o.files_modified.is_empty() { meta_files("files_modified") } else { o.files_modified.clone() },
-                lessons: o.lessons.iter().filter(|l| l.quote.trim().is_empty() || quote_supported(&l.quote, &text)).cloned().collect(),
+                lessons: o
+                    .lessons
+                    .iter()
+                    .filter(|l| !is_proposal_label(l.decided_by.as_deref()))
+                    .filter(|l| l.quote.trim().is_empty() || quote_supported(&l.quote, &text))
+                    .cloned()
+                    .collect(),
                 ..Default::default()
             };
             let seg = Segment { start: i, end: i, text: body, topic: o.title.trim().to_string(), about_subject: true, speaker: None, significance: Some(0.9), date: Some(observed.clone()) };
@@ -602,18 +624,21 @@ impl Pipeline {
             // berarti "sejak saat itu"; akhirnya ditentukan fakta yang menggantikannya.
             let point_preference = kind == FactKind::Preference && !matches!(ftime, TimeRef::Range { .. } | TimeRef::Past);
             let (valid_to, ongoing) = if point_preference || frt.ongoing { (None, frt.start.is_some()) } else { (frt.end.map(iso), false) };
-            let confidence = (fo.confidence.unwrap_or(0.7).clamp(0.0, 1.0) * conf_factor).clamp(0.0, 1.0);
+            // Kategori dari LLM divalidasi terhadap daftar baku & jenis pelaku (F2).
+            let cat = normalize_fact_category(&category_key(&fo.category, &fo.predicate), &fo.predicate, kind_of(&fo.subject));
+            let confidence = (fo.confidence.unwrap_or(0.7).clamp(0.0, 1.0) * conf_factor * cat.confidence_factor).clamp(0.0, 1.0);
             let quarantined = confidence < self.cfg.pipeline.min_fact_confidence;
             let fact = Fact {
                 id: det_id(&[ep_id, "fact", &fi.to_string()]),
                 subject: subject.id.clone(),
                 entity_id: ent.clone(),
                 predicate: fo.predicate.trim().to_string(),
-                category: category_key(&fo.category, &fo.predicate),
+                category: cat.category.as_str().to_string(),
                 object_entity: obj,
                 object_text: fo.object.trim().to_string(),
                 kind,
-                exclusive: fo.exclusive,
+                // Kategori yang diganti tidak lagi cocok dengan kelompok eksklusif LLM.
+                exclusive: fo.exclusive && !cat.changed && cat.category != FactCategory::Lainnya,
                 time: ftime,
                 valid_from: frt.start.map(iso),
                 valid_to,
@@ -719,6 +744,9 @@ impl Pipeline {
 
         // Pelajaran proyek: dedup per (subjek, proyek, judul ternormalisasi); kemunculan bertambah.
         let mut lessons_out: Vec<Lesson> = Vec::new();
+        // Gerbang review hanya untuk pelajaran dari sesi agent; sumber lain (memoar, catatan
+        // yang ditulis pengguna) langsung aktif seperti sebelumnya.
+        let gated = src.kind == SourceKind::AgentSession && self.cfg.lessons.review_gate.trim() != "off";
         for lo in ext.lessons.iter().filter(|l| !l.title.trim().is_empty()) {
             if !lo.quote.trim().is_empty() && !quote_supported(&lo.quote, &seg.text) {
                 continue;
@@ -737,6 +765,11 @@ impl Pipeline {
                     if l.detail.trim().is_empty() {
                         l.detail = lo.detail.trim().to_string();
                     }
+                    if l.applicability.trim().is_empty()
+                        && let Some(a) = lo.applicability.as_deref().map(str::trim).filter(|a| !a.is_empty())
+                    {
+                        l.applicability = a.to_string();
+                    }
                     l
                 }
                 None => Lesson {
@@ -749,12 +782,21 @@ impl Pipeline {
                     detail: lo.detail.trim().to_string(),
                     occurrences: 1,
                     evidence: vec![ev],
-                    status: "active".into(),
+                    status: if gated { "candidate".into() } else { "active".into() },
                     promoted_to: None,
+                    archived_reason: None,
+                    curated_at: None,
+                    applicability: lo.applicability.as_deref().map(str::trim).unwrap_or_default().to_string(),
+                    origin: "extracted".into(),
+                    source_session: src.session_id.clone(),
                     created_at: now.clone(),
                     updated_at: now.clone(),
+                    ..Default::default()
                 },
             };
+            if lesson.status == "candidate" && lesson.created_at == now {
+                out.candidate_lessons.push(lesson.id.clone());
+            }
             lesson.updated_at = now.clone();
             lessons_out.push(lesson);
         }

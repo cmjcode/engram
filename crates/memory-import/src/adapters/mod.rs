@@ -1,5 +1,6 @@
 //! Deteksi format dan adapter per format.
 
+pub mod agent;
 mod chat_export;
 mod email;
 mod telegram;

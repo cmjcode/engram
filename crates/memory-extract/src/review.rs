@@ -87,6 +87,13 @@ impl Pipeline {
                     self.store.patch("fact", &id, json!({"status": status})).await?;
                 }
             }
+            (ReviewKind::LessonCandidate, d) => {
+                if let Some(id) = s("lesson") {
+                    let action = if matches!(d, Decision::Approve | Decision::KeepBoth) { "approve" } else { "reject" };
+                    let edit = crate::curate::LessonEdit { action: Some(action.into()), reason: note.clone(), ..Default::default() };
+                    self.curate_lesson(&r.subject, &id, &edit).await?;
+                }
+            }
             (ReviewKind::Reflective, d) => {
                 if let (Some(table), Some(id)) = (s("table"), s("id")) {
                     if !matches!(table.as_str(), "principle" | "disposition") {

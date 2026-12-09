@@ -1,0 +1,8 @@
+{
+  "name": "engram",
+  "description": "Cross-tool long-term memory for coding agents: recall project context, distill sessions into reviewed lessons, promote lessons to project skills, and hand sessions off between agents.",
+  "version": "0.8.0",
+  "author": { "name": "engram" },
+  "homepage": "https://github.com/cmjcode/engram",
+  "license": "AGPL-3.0-or-later"
+}

@@ -71,6 +71,24 @@ fn short_stack(object: &str) -> String {
     o.trim_matches(|c| c == '`' || c == '.').to_string()
 }
 
+/// Nilai tech stack yang layak tampil di peta grup: nama teknologi pendek, bukan pengenal
+/// kode (`repo_bundle::known_roots`, `quick_share_state`) atau kalimat.
+fn is_stack_name(s: &str) -> bool {
+    if s.is_empty() || s.chars().count() > 40 || s.contains("github.com/") || s.split_whitespace().count() > 3 {
+        return false;
+    }
+    if s.contains("::") || s.contains('(') || s.contains('{') {
+        return false;
+    }
+    // snake_case huruf kecil satu kata = nama fungsi/variabel, bukan teknologi.
+    let one_word = !s.contains(' ');
+    !(one_word && s.contains('_') && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+}
+
+/// Pelajaran grup minimal muncul dua kali, atau relevan dengan tugas yang sedang dikerjakan.
+const GROUP_LESSON_MIN_OCCURRENCES: u32 = 2;
+const GROUP_LESSON_TASK_RELEVANCE: f32 = 0.5;
+
 fn is_role_fact(f: &Fact) -> bool {
     let p = format!(" {} ", f.predicate.to_lowercase());
     let o = f.object_text.to_lowercase();
@@ -149,6 +167,7 @@ impl Retriever {
         metas: &[ProjectMeta],
         cwds: &[String],
         own_lesson_ids: &HashSet<String>,
+        task: Option<&str>,
     ) -> Result<Option<GroupContext>> {
         let Some(group) = memory_core::project::resolve_group(metas, proj, cwds.iter().map(String::as_str)) else {
             return Ok(None);
@@ -209,7 +228,7 @@ impl Retriever {
             let mut seen: HashSet<String> = HashSet::new();
             for f in mine.iter().filter(|f| f.category == "tech_stack") {
                 let s = short_stack(&f.object_text);
-                if !s.is_empty() && s.chars().count() <= 40 && !s.contains("github.com/") && seen.insert(memory_core::text::normalize(&s)) {
+                if is_stack_name(&s) && seen.insert(memory_core::text::normalize(&s)) {
                     stack.push(s);
                 }
             }
@@ -261,7 +280,13 @@ impl Retriever {
         }
 
         // Ragamkan: paling banyak 3 pelajaran dan 2 sesi per repo, agar satu repo aktif tidak mendominasi.
-        let mut lessons: Vec<Lesson> = lessons.into_iter().filter(|l| !own_lesson_ids.contains(&l.id)).collect();
+        // Pelajaran sekali-muncul dari repo lain jarang berlaku lintas repo ("Bedakan atribut
+        // versi iOS" di konteks backend): hanya yang berulang, atau yang relevan dengan `task`.
+        let relevant = |l: &Lesson| {
+            l.occurrences >= GROUP_LESSON_MIN_OCCURRENCES
+                || task.is_some_and(|t| memory_core::text::semantic_text_similarity(t, &format!("{} {}", l.title, l.detail)) >= GROUP_LESSON_TASK_RELEVANCE)
+        };
+        let mut lessons: Vec<Lesson> = lessons.into_iter().filter(|l| !own_lesson_ids.contains(&l.id) && relevant(l)).collect();
         lessons.sort_by_key(|l| std::cmp::Reverse(l.occurrences));
         let mut per: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         lessons.retain(|l| {
@@ -372,5 +397,15 @@ mod tests {
         assert!(starts_cleanly("**Budi** membangun"));
         assert!(!starts_cleanly("yml` (dengan zona waktu"));
         assert_eq!(first_sentence("Layanan Go 1.23 untuk stok. Kalimat kedua.", 100), "Layanan Go 1.23 untuk stok");
+    }
+
+    #[test]
+    fn group_stack_rejects_code_identifiers() {
+        for good in ["Go", "Rust", "Axum 0.8", "SurrealDB", "Redis Streams", "deadpool-redis"] {
+            assert!(is_stack_name(good), "{good}");
+        }
+        for bad in ["repo_bundle::known_roots", "quick_share_state", "fn main()", "dipakai untuk menyimpan banyak data", ""] {
+            assert!(!is_stack_name(bad), "{bad}");
+        }
     }
 }

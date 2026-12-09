@@ -373,7 +373,8 @@ impl Pipeline {
             }
 
             // 2. Tutup fakta yang sudah berakhir masa berlakunya (menjadi riwayat 'dulu').
-            for c in plan.fact_closures {
+            for mut c in plan.fact_closures {
+                c.fact_id = c.fact_id.trim().trim_start_matches("f:").to_string();
                 if touched_facts.contains(&c.fact_id) {
                     continue;
                 }
@@ -403,6 +404,8 @@ impl Pipeline {
 
             // 3. Tolak fakta sesaat/noise operasional.
             for fid in plan.fact_rejections {
+                // Konteks proyek menampilkan fakta sebagai `f:<id>`; terima kedua bentuk.
+                let fid = fid.trim().trim_start_matches("f:").to_string();
                 if touched_facts.contains(&fid) {
                     continue;
                 }

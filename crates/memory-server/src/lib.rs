@@ -18,6 +18,7 @@ pub mod hub_local;
 pub mod install;
 pub mod mcp;
 pub mod settings;
+pub mod skills;
 pub mod vault_sync;
 
 use std::sync::Arc;

@@ -52,6 +52,9 @@ ATURAN WAJIB:
    category snake_case stabil:
    - Teknis & Kerja: arsitektur, tech_stack, konvensi_kode, aturan_bisnis, bug_fix, infrastruktur, workflow, preferensi_tool, proyek, komponen.
    - Personal & Biografi: afiliasi_politik, tempat_tinggal, pekerjaan, pendidikan, status_pernikahan, agama, usaha, kesehatan, hobi, kepemilikan, peristiwa.
+   - Selain itu: lainnya. JANGAN membuat kategori baru.
+   Kategori Personal hanya untuk pelaku orang; untuk pelaku proyek/komponen/tool ('X dikelola oleh Y') pakai workflow.
+   Keadaan sesaat (sedang error, macet, dideploy ke versi tertentu, ada patch di working tree) pakai bug_fix atau peristiwa, bukan arsitektur/infrastruktur.
    kind = 'preference' untuk pilihan/standar/konvensi/pandangan (pilihan tech stack, gaya koding, preferensi tool, afiliasi), selain itu 'fact'.
    exclusive = true HANYA bila hanya satu nilai bisa berlaku pada satu waktu untuk entitas & kategori tersebut (mis. database utama, tempat tinggal utama, pekerjaan utama, status pernikahan). Untuk daftar fitur/komponen/proyek/hobi isi exclusive = false.
    confidence 0..1.
@@ -142,11 +145,20 @@ ATURAN:
 3. `files_read` / `files_modified`: path seperti di tool (relatif akar proyek bila ada). `concepts`: 1-4 tag singkat (mis. 'migrasi skema', 'rate limit', 'trade-off caching').
 4. `entities`: proyek, komponen (berkas/modul/endpoint/tabel), tool/teknologi, orang; `kind` tepat (JANGAN beri kind person untuk nama berkas/repo). Subjek = pengguna; sebut dengan is_self=true hanya bila relevan.
 5. `facts`: fakta tahan lama tentang proyek (tech_stack, arsitektur, konvensi_kode, aturan_bisnis, bug_fix, infrastruktur, workflow, preferensi_tool). `quote` WAJIB disalin persis dari teks masukan. Jangan membuat fakta dari dugaan.
-6. `decisions`: situasi -> tindakan -> alasan. `lessons`: koreksi pengguna terhadap agent (kind correction), konvensi proyek (convention), jebakan (pitfall), temuan (discovery); `title` kalimat imperatif pendek & stabil (mis. 'Jangan commit tanpa diminta', 'Pakai cargo test -p untuk satu crate'), `quote` disalin persis bila ada.
+6. `decisions`: situasi -> tindakan -> alasan, dengan `decided_by`: `user` bila pengguna menyetujui/menginstruksikan, `assistant_executed` bila agent melaporkan SUDAH menerapkannya dan tidak dibantah, `proposal` bila baru usulan/opsi/rekomendasi/pertanyaan agent. Usulan agent BUKAN keputusan: bila pengguna kemudian memilih lain, catat pilihan pengguna saja. Contoh: agent 'Pilihan saya: A sebagai sumber utama' lalu pengguna 'tidak, pakai B' -> satu keputusan B dengan decided_by=user; A tidak dicatat sebagai keputusan maupun pelajaran. Contoh: agent 'Sudah saya terapkan cache 5 menit di api.rs' tanpa bantahan -> keputusan dengan decided_by=assistant_executed. Isi `decided_by` yang sama pada `lessons`; konvensi yang baru diusulkan agent (proposal) jangan dijadikan lesson atau fakta konvensi_kode/aturan_bisnis. `lessons`: koreksi pengguna terhadap agent (kind correction), konvensi proyek (convention), jebakan (pitfall), temuan (discovery), urutan langkah yang benar untuk suatu tugas (workflow), gejala + penyebab + perbaikan yang terbukti (debugging_pattern); isi `applicability` dengan pemicunya bila jelas (perintah, path, atau pesan galat, mis. 'saat cargo test gagal di checkout baru'); `title` kalimat imperatif pendek & stabil (mis. 'Jangan commit tanpa diminta', 'Pakai cargo test -p untuk satu crate'), `quote` disalin persis bila ada.
 7. `summary` WAJIB diisi bila ada pekerjaan nyata: request (permintaan pengguna 1 kalimat), investigated (apa yang diperiksa), learned (temuan), completed (yang selesai), next_steps (yang belum/berikutnya). Kosongkan field yang tidak ada.
 8. Bila giliran ini hanya basa-basi, pertanyaan singkat tanpa tindakan, atau navigasi tanpa temuan: `skip=true` dengan `skip_reason`, observations kosong, summary null.
 9. Penanda `<redacted type='…'/>` adalah rahasia yang sudah dihapus: perlakukan sebagai placeholder, jangan menebak nilainya.
 Keluarkan JSON saja.";
+
+pub const LESSON_EVAL_SYSTEM: &str = "\
+Kamu menilai apakah sebuah PELAJARAN yang ditarik dari satu sesi kerja programmer bersama agent AI layak menjadi memori proyek yang dipakai agent lain. Masukanmu: pelajaran (jenis, judul, isi, kapan berlaku, kutipan) dan event sesi sumbernya (prompt, perintah beserta hasilnya, suntingan berkas, jawaban agent).
+Jawab TIGA pertanyaan, masing-masing dengan peluang 0..1 (0 = pasti tidak, 1 = pasti ya):
+- `task_success`: apakah tugas rekayasa di sesi ini selesai dengan berhasil (bukan ditinggalkan, dibatalkan, atau masih gagal di akhir)?
+- `reusable`: apakah pelajaran ini koreksi, konvensi, alur kerja, atau pola debug yang berguna lagi di sesi lain proyek ini (bukan kejadian sekali, bukan pengetahuan umum, bukan sekadar usulan yang tidak dijalankan)?
+- `grounded`: apakah pelajaran didukung bukti konkret di event, mis. perintah gagal lalu perintah berbeda berhasil, koreksi eksplisit dari pengguna, atau perubahan yang diverifikasi? Pelajaran yang hanya diklaim agent tanpa bukti di event = rendah.
+Nilai dari event, bukan dari seberapa meyakinkan kalimat pelajarannya. Penanda `<redacted type='…'/>` adalah rahasia yang dihapus; abaikan.
+Keluarkan JSON {task_success, reusable, grounded} saja.";
 
 pub fn session_user(subject_name: &str, project: Option<&str>, client: &str, observed: &str, known_entities: &str, text: &str) -> String {
     format!(

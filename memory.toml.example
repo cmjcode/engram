@@ -71,6 +71,7 @@ tool_budget_tokens = 2500     # anggaran teks tool MCP lain (project_context, ge
 group_budget_tokens = 3000    # tambahan untuk bagian "Ekosistem grup" project_context (proyek bertag sama, mis. VOLTUNES)
 min_similarity = 0.35
 graph_hops = 2
+principle_min_relevance = 0.45  # prinsip kerja di bawah relevansi ini tidak tampil di project_context/konteks awal sesi
 
 [privacy]                    # penyaring sebelum teks disimpan (hook agent, remember, import)
 redact = true               # ganti rahasia (API key, token, kunci privat, kredensial URL) dengan <redacted type='…'/>
@@ -84,6 +85,17 @@ max_chars = 9500            # Claude Code memotong keluaran hook > 10.000 karakt
 observations = 30           # baris indeks observasi terbaru
 sessions = 3                # ringkasan sesi terakhir
 include_all_clients = true
+decisions_pct = 30          # bagian indeks untuk keputusan & aturan lama yang masih berlaku
+frequent_pct = 20           # bagian indeks untuk episode yang paling sering dirujuk
+decisions_window_days = 90  # jendela waktu keputusan & aturan
+
+[lessons]                    # gerbang review pelajaran proyek dari sesi agent
+review_gate = "auto"        # auto = dinilai lalu disetujui/ditolak/masuk review | always = selalu menunggu manusia | off = langsung aktif
+auto_accept_score = 0.75    # skor minimal persetujuan otomatis (mode auto)
+min_task_success = 0.50     # prasyarat persetujuan otomatis: tugas di sesi sumber berhasil
+min_score = 0.60            # di bawah ini kandidat ditolak otomatis
+eval_max_events = 80        # event sesi terbanyak yang dikirim ke evaluator (llm.light_model)
+eval_field_chars = 1200     # batas karakter tiap teks event
 
 [repo_share]                 # memori tim lewat hub; per repo: `engram login` lalu `engram repo init` / `join`
 enabled = true              # false = tanpa pull/push otomatis (perintah manual tetap jalan)
@@ -125,6 +137,8 @@ retry_failed_minutes = 10   # proses ulang otomatis sumber gagal bila server LLM
 retry_failed_max = 20       # batas proses ulang otomatis per sumber
 storage_compact_hours = 24  # pemadatan fisik database (buang versi lama di db-skv/), 0 = mati
 export_keep = 7             # folder ekspor otomatis terbaru yang disimpan di exports/ (0 = semua)
+session_sync_secs = 0       # impor sesi dari session store client tanpa hook (Codex CLI), 0 = mati; cek dulu: engram sessions sync --dry-run
+session_sync_max_turns = 20 # batas giliran per putaran otomatis (tiap giliran memicu ekstraksi LLM)
 
 [server]
 bind = "127.0.0.1:7878"

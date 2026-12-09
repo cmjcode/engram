@@ -14,6 +14,7 @@ pub mod project;
 pub mod score;
 pub mod text;
 pub mod time;
+pub mod trace;
 
 pub use config::MemoryConfig;
 pub use ids::new_id;

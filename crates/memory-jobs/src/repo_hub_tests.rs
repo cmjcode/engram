@@ -92,8 +92,11 @@ fn lesson(subject: &str, title: &str) -> Lesson {
         evidence: vec![Evidence { episode_id: "ep-lokal".into(), quote: String::new() }],
         status: "active".into(),
         promoted_to: None,
+        archived_reason: None,
+        curated_at: None,
         created_at: now.clone(),
         updated_at: now,
+        ..Default::default()
     }
 }
 

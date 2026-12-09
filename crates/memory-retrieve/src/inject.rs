@@ -44,7 +44,10 @@ pub struct InjectResult {
 #[derive(Debug, Clone, Copy)]
 struct Plan {
     sessions: usize,
-    observations: usize,
+    /// Kuota per keranjang indeks observasi (lihat [`crate::pick_index`]).
+    obs_recent: usize,
+    obs_decisions: usize,
+    obs_frequent: usize,
     facts: usize,
     lessons: usize,
     principles: usize,
@@ -56,7 +59,7 @@ struct Parts<'a> {
     project: Option<&'a str>,
     client: Option<&'a str>,
     summaries: &'a [Episode],
-    observations: &'a [Episode],
+    observations: &'a crate::Picked,
     facts: &'a [crate::FactView],
     lessons: &'a [Lesson],
     principles: &'a [Principle],
@@ -89,7 +92,7 @@ fn render(p: &Parts<'_>, plan: Plan) -> String {
         out.push_str("\n## Konvensi & jebakan proyek\n");
         for l in p.lessons.iter().take(plan.lessons) {
             let n = if l.occurrences > 1 { format!(" (x{})", l.occurrences) } else { String::new() };
-            out.push_str(&format!("- [{}] {}{n}\n", l.kind.label_id(), l.title));
+            out.push_str(&format!("- [{}] {}{n} ls:{}\n", l.kind.label_id(), l.title, l.id));
         }
     }
     if plan.facts > 0 && !p.facts.is_empty() {
@@ -104,32 +107,41 @@ fn render(p: &Parts<'_>, plan: Plan) -> String {
             out.push_str(&format!("- {}\n", pr.statement));
         }
     }
-    if plan.observations > 0 && !p.observations.is_empty() {
-        out.push_str("\n## Indeks observasi terbaru (ID | tanggal | jenis | judul | biaya)\n");
-        let mut last_date = String::new();
-        for e in p.observations.iter().take(plan.observations) {
-            let date = e.created_at.chars().take(10).collect::<String>();
-            if date != last_date {
-                out.push_str(&format!("### {date}\n"));
-                last_date = date.clone();
+    let buckets: [(&str, &[Episode], usize); 3] = [
+        ("### Terbaru", &p.observations.recent, plan.obs_recent),
+        ("### Keputusan & aturan (masih berlaku sampai digantikan)", &p.observations.decisions, plan.obs_decisions),
+        ("### Sering dirujuk", &p.observations.frequent, plan.obs_frequent),
+    ];
+    if buckets.iter().any(|(_, eps, n)| *n > 0 && !eps.is_empty()) {
+        out.push_str("\n## Indeks observasi (ID | tanggal | jenis | judul | biaya)\n");
+        for (title, eps, n) in buckets {
+            if n == 0 || eps.is_empty() {
+                continue;
             }
-            let proj = if p.project.is_none() { e.project.as_deref() } else { None };
-            out.push_str(&index_line(
-                &e.id,
-                &e.created_at.chars().take(16).collect::<String>().replace('T', " "),
-                e.obs_type.as_deref(),
-                proj,
-                &e.title,
-                e.approx_tokens(),
-            ));
+            out.push_str(title);
             out.push('\n');
+            for e in eps.iter().take(n) {
+                let proj = if p.project.is_none() { e.project.as_deref() } else { None };
+                out.push_str(&index_line(
+                    &e.id,
+                    &e.created_at.chars().take(16).collect::<String>().replace('T', " "),
+                    e.obs_type.as_deref(),
+                    proj,
+                    &e.title,
+                    e.approx_tokens(),
+                ));
+                out.push('\n');
+            }
         }
     }
     out.push_str("\nJenis bertanda [keputusan], [bugfix], [pelajaran] biasanya paling layak diambil dulu. Fakta diberi status berlaku/dulu oleh engram; jangan mengarang di luar memori.\n");
     out
 }
 
-fn reduce(plan: Plan, obs_total: usize) -> Option<Plan> {
+/// Buang satu bagian termahal. Urutan: kutipan sesi, prinsip, sesi, fakta, observasi
+/// terbaru, pelajaran; lalu sisa terakhir. Keranjang keputusan & aturan dipangkas paling akhir
+/// (setelah terbaru dan sering dirujuk) karena paling jarang bisa ditemukan ulang lewat recall.
+fn reduce(plan: Plan) -> Option<Plan> {
     let mut p = plan;
     if p.session_excerpt > 0 {
         p.session_excerpt = 0;
@@ -139,16 +151,20 @@ fn reduce(plan: Plan, obs_total: usize) -> Option<Plan> {
         p.sessions /= 2;
     } else if p.facts > 4 {
         p.facts /= 2;
-    } else if p.observations > 8 {
-        p.observations /= 2;
+    } else if p.obs_recent > 4 {
+        p.obs_recent /= 2;
     } else if p.lessons > 4 {
         p.lessons /= 2;
     } else if p.facts > 0 {
         p.facts = 0;
     } else if p.sessions > 0 {
         p.sessions = 0;
-    } else if p.observations > 1 {
-        p.observations = (p.observations / 2).max(1).min(obs_total.max(1));
+    } else if p.obs_recent > 0 {
+        p.obs_recent /= 2;
+    } else if p.obs_frequent > 0 {
+        p.obs_frequent /= 2;
+    } else if p.obs_decisions > 1 {
+        p.obs_decisions /= 2;
     } else if p.lessons > 0 {
         p.lessons = 0;
     } else {
@@ -199,35 +215,46 @@ impl Retriever {
         let lessons_fut = async {
             Ok::<_, crate::RetrieveError>(self.store.list_lessons(subject, &names, Some("active"), 10).await?)
         };
+        let since = (chrono::Utc::now() - chrono::Duration::days(i64::from(ic.decisions_window_days))).format("%Y-%m-%d").to_string();
+        let rules_fut = async { Ok::<_, crate::RetrieveError>(self.store.rule_episodes(subject, &names, &since, n_obs.max(1)).await?) };
+        let freq_fut = async { Ok::<_, crate::RetrieveError>(self.store.frequent_episodes(subject, &names, n_obs.max(1)).await?) };
         let princ_fut = async {
             match project {
-                // Urutan relevansi butuh embedding. Konteks awal sesi dibatasi waktu oleh hook
-                // (client ~2,5 detik), jadi bila embedding lambat/mati pakai urutan keyakinan.
+                // Relevansi butuh embedding. Konteks awal sesi dibatasi waktu oleh hook (client
+                // ~2,5 detik), jadi bila embedding lambat pakai urutan keyakinan, maks. 2.
                 Some(p) => {
-                    let ranked = tokio::time::timeout(std::time::Duration::from_millis(1200), self.principles(subject, Some(p))).await;
+                    let ranked = tokio::time::timeout(std::time::Duration::from_millis(1200), self.relevant_principles(subject, p, 3)).await;
                     let views = match ranked {
                         Ok(r) => r?,
                         Err(_) => {
                             tracing::warn!("embedding prinsip melewati batas waktu; konteks awal sesi memakai urutan keyakinan");
-                            self.principles(subject, None).await?
+                            crate::dedup_principles(self.principles(subject, None).await?, 2)
                         }
                     };
-                    Ok::<_, crate::RetrieveError>(views.into_iter().take(3).map(|v| v.principle).collect::<Vec<_>>())
+                    Ok::<_, crate::RetrieveError>(views.into_iter().map(|v| v.principle).collect::<Vec<_>>())
                 }
                 None => Ok(vec![]),
             }
         };
-        let (recent, proj_ent, lessons, principles) = tokio::try_join!(recent_fut, ent_fut, lessons_fut, princ_fut)?;
+        let (recent, proj_ent, lessons, principles, rules, frequent) = tokio::try_join!(recent_fut, ent_fut, lessons_fut, princ_fut, rules_fut, freq_fut)?;
 
+        let not_summary = |e: &&Episode| e.obs_type.as_deref() != Some("session_summary");
         let summaries: Vec<Episode> =
             recent.iter().filter(|e| e.obs_type.as_deref() == Some("session_summary")).take(n_sess.max(1)).cloned().collect();
-        let observations: Vec<Episode> =
-            recent.iter().filter(|e| e.obs_type.as_deref() != Some("session_summary")).take(n_obs.max(1)).cloned().collect();
+        let obs_recent: Vec<Episode> = recent.iter().filter(not_summary).cloned().collect();
+        let obs_rules: Vec<Episode> = rules.iter().filter(not_summary).cloned().collect();
+        let obs_frequent: Vec<Episode> = frequent.iter().filter(not_summary).cloned().collect();
+        let quotas = crate::Quotas::split(n_obs.max(1), ic.decisions_pct, ic.frequent_pct);
+        let observations = crate::pick_index(&obs_recent, &obs_rules, &obs_frequent, quotas);
         let mut facts: Vec<crate::FactView> = Vec::new();
         if let Some(ent) = proj_ent
             && let Some(w) = self.who_is_id(subject, &ent.id).await?
         {
-            facts = w.current_facts.into_iter().filter(|f| !is_event_fact(&f.category)).take(12).collect();
+            // Hanya fakta dengan pelaku = proyek ini, tanpa kembar; fakta di mana proyek hanya
+            // objek ("X terintegrasi dengan proyek ini") tidak masuk konteks awal sesi.
+            let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            let (actor, _) = crate::arrange_project_facts(w.current_facts, |f| f.entity.eq_ignore_ascii_case(&ent.name), &today);
+            facts = actor.into_iter().filter(|f| !is_event_fact(&f.category)).take(12).collect();
         }
         let found = !summaries.is_empty() || !observations.is_empty() || !facts.is_empty() || !lessons.is_empty();
         if !found {
@@ -243,12 +270,21 @@ impl Retriever {
             lessons: &lessons,
             principles: &principles,
         };
-        let mut plan = Plan { sessions: n_sess, observations: n_obs, facts: 8, lessons: 8, principles: 3, session_excerpt: 400 };
+        let mut plan = Plan {
+            sessions: n_sess,
+            obs_recent: observations.recent.len(),
+            obs_decisions: observations.decisions.len(),
+            obs_frequent: observations.frequent.len(),
+            facts: 8,
+            lessons: 8,
+            principles: 3,
+            session_excerpt: 400,
+        };
         let mut text = render(&parts, plan);
         let mut reductions = 0u32;
         let mut over = false;
         while text.chars().count() > max_chars {
-            match reduce(plan, observations.len()) {
+            match reduce(plan) {
                 Some(p) => {
                     plan = p;
                     reductions += 1;
@@ -266,7 +302,9 @@ impl Retriever {
             text,
             found: true,
             project: project.map(str::to_string),
-            observations: plan.observations.min(observations.len()),
+            observations: plan.obs_recent.min(observations.recent.len())
+                + plan.obs_decisions.min(observations.decisions.len())
+                + plan.obs_frequent.min(observations.frequent.len()),
             sessions: plan.sessions.min(summaries.len()),
             reductions,
             over_budget: over,
@@ -274,8 +312,28 @@ impl Retriever {
     }
 
     /// Riwayat satu berkas dari memori (untuk disisipkan sebelum agent membaca/mengubahnya).
-    pub async fn file_context(&self, subject: &str, path: &str, limit: usize, max_chars: usize) -> Result<Option<String>> {
-        let eps = self.store.episodes_touching_file(subject, path, limit.clamp(1, 30)).await?;
+    ///
+    /// `project` = proyek sesi: berkas dicocokkan lewat akhiran path relatif, sehingga
+    /// `src/lib.rs` proyek lain ikut cocok. Bila `project` diisi, episode yang tercatat untuk
+    /// proyek lain dibuang (episode tanpa proyek tetap boleh).
+    pub async fn file_context(&self, subject: &str, path: &str, project: Option<&str>, limit: usize, max_chars: usize) -> Result<Option<String>> {
+        let limit = limit.clamp(1, 30);
+        let names = match project.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => self.store.project_names(subject, p).await?,
+            None => vec![],
+        };
+        let fetch = if names.is_empty() { limit } else { limit * 4 };
+        let eps: Vec<Episode> = self
+            .store
+            .episodes_touching_file(subject, path, fetch)
+            .await?
+            .into_iter()
+            .filter(|e| match (&e.project, names.is_empty()) {
+                (_, true) | (None, _) => true,
+                (Some(ep), false) => names.iter().any(|n| memory_core::project::same_project(ep, n)),
+            })
+            .take(limit)
+            .collect();
         if eps.is_empty() {
             return Ok(None);
         }

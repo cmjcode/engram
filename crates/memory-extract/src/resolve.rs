@@ -84,6 +84,20 @@ impl<'a> Resolver<'a> {
         Ok(self.p.store.resolve_entity(id).await?)
     }
 
+    /// Kedua nama proyek punya `ProjectMeta.root_keys` yang sama-sama terisi dan tidak beririsan?
+    /// Gagal baca metadata dianggap tidak diketahui (tidak memblokir).
+    async fn distinct_project_roots(&self, a: &str, b: &str) -> bool {
+        use memory_core::project::project_key;
+        let (ka, kb) = (project_key(a), project_key(b));
+        if ka == kb {
+            return false;
+        }
+        let Ok(metas) = self.p.store.list_project_meta(&self.subject.id).await else { return false };
+        let roots = |k: &str| metas.iter().find(|m| m.project_key == k || project_key(&m.project) == k).map(|m| m.root_keys.clone()).unwrap_or_default();
+        let (ra, rb) = (roots(&ka), roots(&kb));
+        !ra.is_empty() && !rb.is_empty() && !ra.iter().any(|r| rb.contains(r))
+    }
+
     fn touch(&mut self, entity: Entity, is_new: bool, changed: bool) -> String {
         let id = entity.id.clone();
         let entry = self.touched.entry(id.clone()).or_insert(Touched { entity: entity.clone(), is_new, changed });
@@ -277,6 +291,11 @@ impl<'a> Resolver<'a> {
             // Guardrail teknis: jangan pernah menggabungkan atau meminta review untuk dua
             // microservice/repo/file/komponen yang secara struktural berbeda.
             if are_distinct_technical_names(&probe.name, &cand.name) {
+                continue;
+            }
+            // Dua proyek yang tercatat berasal dari akar repo lokal berbeda (lihat
+            // `Pipeline::resolve_project_name`) tidak boleh digabung, walau namanya mirip.
+            if kind == EntityKind::Project && self.distinct_project_roots(&probe.name, &cand.name).await {
                 continue;
             }
             let auto = hit.similarity >= pc.entity_auto_merge

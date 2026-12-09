@@ -869,3 +869,312 @@ fn duplicate_groups(facts: &[Fact]) -> Vec<Vec<&Fact>> {
     groups.sort_by(|a, b| a[0].id.cmp(&b[0].id));
     groups
 }
+
+/// Kurasi satu pelajaran proyek (konvensi/jebakan) oleh pengguna atau agent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LessonEdit {
+    /// `archive` | `restore` | `edit` | `approve` (kandidat menjadi aktif) | `reject`
+    /// (kandidat/aktif menjadi ditolak) | `supersede` (digantikan `replacement`) |
+    /// `set_skill` (catat `skill_path`). Kosong = turunkan dari `status` atau sunting saja.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// `active` | `archived` (alternatif `action`, untuk PATCH API).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Alasan arsip. Awali dengan `salah:` bila pelajaran keliru, agar tidak dihidupkan
+    /// kembali oleh ekstraksi atau impor repo tim.
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// `convention` | `correction` | `pitfall` | `discovery` | `workflow` | `debugging_pattern`.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Kapan pelajaran berlaku (pemicu: perintah, path, pesan galat).
+    #[serde(default)]
+    pub applicability: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// ID pelajaran pengganti untuk aksi `supersede` (harus `active`).
+    #[serde(default)]
+    pub replacement: Option<String>,
+    /// Path `SKILL.md` untuk aksi `set_skill`; string kosong menghapusnya.
+    #[serde(default)]
+    pub skill_path: Option<String>,
+}
+
+/// Kandidat pelajaran yang ditulis orang atau agent dari sebuah sesi (bukan hasil ekstraksi).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LessonCreate {
+    /// `convention` | `correction` | `pitfall` | `discovery` | `workflow` | `debugging_pattern`.
+    pub kind: String,
+    /// Kalimat imperatif pendek.
+    pub title: String,
+    /// Isi pelajaran: apa yang salah, apa yang berhasil, dan bagaimana memastikannya.
+    pub detail: String,
+    #[serde(default)]
+    pub applicability: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Sesi agent sumber pelajaran; proyeknya menjadi proyek pelajaran.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Proyek pelajaran bila tidak ada `session_id` (atau untuk menimpa proyek sesi).
+    #[serde(default)]
+    pub project: Option<String>,
+    /// ID event sesi (`ev:...`) yang menjadi bukti.
+    #[serde(default)]
+    pub evidence_events: Vec<String>,
+}
+
+fn clean_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in tags {
+        let t = t.trim().trim_start_matches('#').to_lowercase();
+        if !t.is_empty() && t.chars().count() <= 40 && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out.truncate(12);
+    out
+}
+
+impl Pipeline {
+    /// Arsipkan, pulihkan, atau sunting pelajaran. Non-destruktif: arsip hanya mengubah
+    /// status, sehingga pelajaran hilang dari `project_context` dan konteks awal sesi tetapi
+    /// riwayat & buktinya tetap ada.
+    pub async fn curate_lesson(&self, subject: &str, id: &str, e: &LessonEdit) -> Result<Lesson> {
+        let id = id.trim().trim_start_matches("ls:");
+        let lock = self.subject_lock(subject).await;
+        let _g = lock.lock().await;
+        let mut l = self.store.get_lesson(id).await?.ok_or_else(|| ExtractError::Invalid(format!("pelajaran {id} tidak ada")))?;
+        if l.subject != subject {
+            return Err(ExtractError::Invalid(format!("pelajaran {id} bukan milik subjek {subject}")));
+        }
+        let action = e.action.as_deref().map(str::trim).map(str::to_lowercase);
+        let target = match (action.as_deref(), e.status.as_deref().map(str::trim)) {
+            (Some("archive"), _) | (None, Some("archived")) => Some("archived"),
+            (Some("restore"), _) | (None, Some("active")) => Some("active"),
+            (Some("approve"), _) => Some("approved"),
+            (Some("reject"), _) | (None, Some("rejected")) => Some("rejected"),
+            (Some("supersede"), _) => Some("superseded"),
+            (Some("edit" | "set_skill") | None, None) => None,
+            (Some("edit" | "set_skill"), Some(s)) | (None, Some(s)) => return Err(ExtractError::Invalid(format!("status tidak dikenal: {s} (active|archived|rejected)"))),
+            (Some(a), _) => return Err(ExtractError::Invalid(format!("aksi tidak dikenal: {a} (archive|restore|edit|approve|reject|supersede|set_skill)"))),
+        };
+        let reason = e.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        let now = now_rfc3339();
+        // Keputusan atas kandidat menutup item review-nya (bila masih terbuka).
+        let mut close_review: Option<ReviewStatus> = None;
+        match target {
+            Some("archived") => {
+                l.status = "archived".into();
+                l.archived_reason = reason.map(str::to_string).or(l.archived_reason.take());
+                close_review = Some(ReviewStatus::Rejected);
+            }
+            Some("active") => {
+                l.status = "active".into();
+                l.archived_reason = None;
+                l.superseded_by = None;
+                close_review = Some(ReviewStatus::Approved);
+            }
+            Some("approved") => {
+                if !matches!(l.status.as_str(), "candidate" | "active" | "rejected") {
+                    return Err(ExtractError::Invalid(format!("pelajaran berstatus {} tidak bisa disetujui (pakai restore)", l.status)));
+                }
+                l.status = "active".into();
+                l.archived_reason = None;
+                l.review_note = reason.map(str::to_string);
+                l.reviewed_at = Some(now.clone());
+                close_review = Some(ReviewStatus::Approved);
+            }
+            Some("rejected") => {
+                l.status = "rejected".into();
+                l.review_note = reason.map(str::to_string).or(l.review_note.take());
+                l.reviewed_at = Some(now.clone());
+                close_review = Some(ReviewStatus::Rejected);
+            }
+            Some("superseded") => {
+                let rid = e.replacement.as_deref().map(|r| r.trim().trim_start_matches("ls:")).filter(|r| !r.is_empty()).ok_or_else(|| ExtractError::Invalid("supersede butuh `replacement` (ID pelajaran pengganti)".into()))?;
+                if rid == l.id {
+                    return Err(ExtractError::Invalid("pelajaran tidak bisa menggantikan dirinya sendiri".into()));
+                }
+                let rep = self.store.get_lesson(rid).await?.ok_or_else(|| ExtractError::Invalid(format!("pelajaran pengganti {rid} tidak ada")))?;
+                if rep.subject != subject || rep.status != "active" {
+                    return Err(ExtractError::Invalid(format!("pelajaran pengganti {rid} harus milik subjek yang sama dan berstatus active (sekarang: {})", rep.status)));
+                }
+                l.status = "superseded".into();
+                l.superseded_by = Some(rep.id);
+                l.review_note = reason.map(str::to_string).or(l.review_note.take());
+                l.reviewed_at = Some(now.clone());
+                close_review = Some(ReviewStatus::Rejected);
+            }
+            _ => {}
+        }
+        if let Some(a) = e.applicability.as_deref() {
+            l.applicability = a.trim().to_string();
+        }
+        if let Some(t) = e.tags.as_deref() {
+            l.tags = clean_tags(t);
+        }
+        if action.as_deref() == Some("set_skill") {
+            l.skill_path = e.skill_path.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+        }
+        if let Some(t) = e.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            let key = Lesson::title_key_of(t);
+            if key.is_empty() {
+                return Err(ExtractError::Invalid("judul pelajaran kosong setelah dinormalisasi".into()));
+            }
+            if key != l.title_key
+                && let Some(other) = self.store.lesson_by_key(subject, l.project.as_deref(), &key).await?
+                && other.id != l.id
+            {
+                return Err(ExtractError::Invalid(format!("judul sudah dipakai pelajaran lain: {} ({})", other.title, other.id)));
+            }
+            l.title = t.to_string();
+            l.title_key = key;
+        }
+        if let Some(d) = e.detail.as_deref() {
+            l.detail = d.trim().to_string();
+        }
+        if let Some(k) = e.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            l.kind = LessonKind::parse(k);
+        }
+        l.curated_at = Some(now.clone());
+        l.updated_at = now.clone();
+        self.store.put_lesson(&l).await?;
+        if let Some(st) = close_review
+            && let Some(mut r) = self.store.get_review(&crate::evaluate::lesson_review_id(&l.id)).await?
+            && r.status == ReviewStatus::Open
+        {
+            r.status = st;
+            r.note = reason.map(str::to_string);
+            r.resolved_at = Some(now);
+            self.store.put_review(&r).await?;
+        }
+        Ok(l)
+    }
+
+    /// Tulis kandidat pelajaran dari sebuah sesi (atau untuk sebuah proyek). Selalu lahir
+    /// sebagai `candidate` dengan item review terbuka: yang menulis bukan yang menyetujui.
+    pub async fn create_lesson(&self, subject: &str, c: &LessonCreate) -> Result<Lesson> {
+        let kind = LessonKind::parse_strict(&c.kind).ok_or_else(|| ExtractError::Invalid(format!("jenis pelajaran tidak dikenal: {} (convention|correction|pitfall|discovery|workflow|debugging_pattern)", c.kind)))?;
+        let title = c.title.trim();
+        let detail = c.detail.trim();
+        let key = Lesson::title_key_of(title);
+        if key.is_empty() || detail.is_empty() {
+            return Err(ExtractError::Invalid("judul dan isi pelajaran wajib diisi".into()));
+        }
+        let applicability = c.applicability.as_deref().map(str::trim).unwrap_or_default();
+        // Memori dibagikan ke semua agent proyek ini: rahasia tidak boleh masuk.
+        let (_, hits) = memory_core::privacy::redact(&format!("{title}\n{detail}\n{applicability}\n{}", c.tags.join(" ")), &self.cfg.privacy);
+        if hits > 0 {
+            return Err(ExtractError::Invalid("pelajaran memuat rahasia (token/kredensial); deskripsikan saja, jangan sertakan nilainya".into()));
+        }
+        let lock = self.subject_lock(subject).await;
+        let _g = lock.lock().await;
+        let mut project = c.project.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
+        let mut source_session = None;
+        if let Some(sid) = c.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let sid = crate::session::clean_session_id(sid);
+            let s = self.store.get_session(&sid).await?.filter(|s| s.subject == subject).ok_or_else(|| ExtractError::Invalid(format!("sesi {sid} tidak ada")))?;
+            if project.is_none() {
+                project = s.project.clone();
+            }
+            source_session = Some(sid);
+        }
+        if project.is_none() && source_session.is_none() {
+            return Err(ExtractError::Invalid("isi `session_id` (sesi sumber) atau `project`".into()));
+        }
+        let mut evidence_events: Vec<String> = Vec::new();
+        for id in &c.evidence_events {
+            let (sess, _, _) = memory_core::trace::parse_event_id(id).ok_or_else(|| ExtractError::Invalid(format!("ID event tidak valid: {id}")))?;
+            if source_session.as_deref().is_some_and(|s| s != sess) {
+                return Err(ExtractError::Invalid(format!("event {id} bukan dari sesi sumber")));
+            }
+            if !evidence_events.contains(id) {
+                evidence_events.push(id.trim().to_string());
+            }
+        }
+        if let Some(other) = self.store.lesson_by_key(subject, project.as_deref(), &key).await? {
+            return Err(ExtractError::Invalid(format!("pelajaran berjudul sama sudah ada: {} ({}, status {})", other.title, other.id, other.status)));
+        }
+        let now = now_rfc3339();
+        let l = Lesson {
+            id: det_id(&["lesson", subject, project.as_deref().unwrap_or(""), &key]),
+            subject: subject.to_string(),
+            project,
+            kind,
+            title: title.to_string(),
+            title_key: key,
+            detail: detail.to_string(),
+            status: "candidate".into(),
+            applicability: applicability.to_string(),
+            tags: clean_tags(&c.tags),
+            origin: "authored".into(),
+            source_session,
+            evidence_events,
+            created_at: now.clone(),
+            updated_at: now,
+            ..Default::default()
+        };
+        self.store.put_lesson(&l).await?;
+        self.open_lesson_review(&l).await?;
+        Ok(l)
+    }
+}
+
+/// Hasil `recategorize_facts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct RecategorizeReport {
+    pub dry_run: bool,
+    pub scanned: usize,
+    pub changed: usize,
+    /// Jumlah per perubahan `lama -> baru`.
+    pub by_change: std::collections::BTreeMap<String, usize>,
+    /// Contoh (maks. 30): `[id, pelaku, predikat, lama, baru]`.
+    pub samples: Vec<[String; 5]>,
+}
+
+impl Pipeline {
+    /// Terapkan aturan kategori fakta (F2, [`normalize_fact_category`]) ke fakta aktif yang
+    /// sudah ada. Bawaan dry-run. Hanya fakta yang kategorinya berubah yang ditulis ulang,
+    /// agar tidak memicu penulisan massal (value log SurrealKV pernah membengkak karenanya).
+    pub async fn recategorize_facts(&self, subject: &str, apply: bool) -> Result<RecategorizeReport> {
+        let lock = self.subject_lock(subject).await;
+        let _g = lock.lock().await;
+        let facts = self.store.list_facts(subject, Some(FactStatus::Active), 1_000_000).await?;
+        let mut kinds: HashMap<String, (EntityKind, String)> = HashMap::new();
+        let mut rep = RecategorizeReport { dry_run: !apply, scanned: facts.len(), ..Default::default() };
+        for mut f in facts {
+            let (kind, name) = match kinds.get(&f.entity_id) {
+                Some(k) => k.clone(),
+                None => {
+                    let k = self.store.get_entity(&f.entity_id).await?.map(|e| (e.kind, e.name)).unwrap_or((EntityKind::Person, String::new()));
+                    kinds.insert(f.entity_id.clone(), k.clone());
+                    k
+                }
+            };
+            let check = normalize_fact_category(&f.category, &f.predicate, kind);
+            let new_cat = check.category.as_str();
+            if new_cat == f.category {
+                continue;
+            }
+            rep.changed += 1;
+            *rep.by_change.entry(format!("{} -> {new_cat}", if f.category.is_empty() { "(kosong)" } else { &f.category })).or_default() += 1;
+            if rep.samples.len() < 30 {
+                rep.samples.push([f.id.clone(), name, f.predicate.clone(), f.category.clone(), new_cat.to_string()]);
+            }
+            if apply {
+                f.category = new_cat.to_string();
+                if check.changed {
+                    f.exclusive = false;
+                }
+                self.store.put_fact(&f).await?;
+            }
+        }
+        Ok(rep)
+    }
+}

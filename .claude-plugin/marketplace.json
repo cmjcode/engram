@@ -1,0 +1,11 @@
+{
+  "name": "engram",
+  "owner": { "name": "engram" },
+  "plugins": [
+    {
+      "name": "engram",
+      "source": "./agent-skills",
+      "description": "Skills and MCP server for engram, the cross-tool long-term memory for coding agents."
+    }
+  ]
+}

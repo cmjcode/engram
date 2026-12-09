@@ -1060,6 +1060,8 @@ code {
 .badge.l-correction { background: rgba(200, 109, 0, 0.14); color: var(--warn); }
 .badge.l-convention { background: rgba(2, 132, 199, 0.14); color: #0369a1; }
 .badge.l-discovery { background: rgba(27, 154, 67, 0.14); color: var(--ok); }
+.badge.l-workflow { background: rgba(13, 148, 136, 0.14); color: #0f766e; }
+.badge.l-debugging_pattern { background: rgba(124, 58, 237, 0.14); color: #6d28d9; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .badge.t-decision { color: #c4b5fd; }
   :root:not([data-theme="light"]) .badge.t-discovery, :root:not([data-theme="light"]) .badge.l-convention { color: #7dd3fc; }
@@ -1134,6 +1136,9 @@ a.tag-chip:hover { background: rgba(13, 148, 136, 0.22); }
 .turn-item.tool.failed { outline: 1px solid rgba(220, 38, 38, 0.4); }
 .turn-item.born { cursor: pointer; border: 1px dashed var(--line); background: transparent; }
 .turn-item pre.small { font-size: 11px; max-height: 120px; overflow: auto; margin: 4px 0 0; }
+.lenses details.lens { margin-top: 8px; }
+.lenses details.lens > summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.lesson-actions { margin-top: 6px; align-items: center; }
 
 /* Review: pilihan massal & perbandingan */
 .card.rev { display: flex; gap: 10px; }

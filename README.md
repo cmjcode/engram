@@ -136,6 +136,27 @@ engram repo push | pull | status            # send / fetch / inspect (automatic 
 engram repo migrate                         # move the old .engram/members/ bundle to the hub, clean the repo
 ```
 
+### Learning loop: reviewed lessons, session activity, skills, handoff
+
+Lessons extracted from a session start as **candidates** and reach agents only after review
+(`[lessons] review_gate = "auto" | "always" | "off"`; `auto` lets the light model score a candidate against the
+session's own events and queues the uncertain ones for you). The raw trace of each session (commands with exit
+codes, file edits, MCP calls, token usage) stays queryable, and a session can be continued in another agent.
+
+```sh
+engram lessons list --status candidate      # review queue; approve <id> | reject <id> | supersede <id> --by <id>
+engram lessons evaluate [--dry-run]         # score candidates with the light model and apply the gate
+engram lessons promote <id> [--preview]     # active lesson -> .agents/skills/<slug>/SKILL.md in the repo
+engram sessions show <id> [--events]        # files changed, failures + retry outcome, MCP calls, tokens
+engram sessions export --out trace.jsonl    # JSONL, schema engram.session_event.v1, redacted
+engram sessions sync --dry-run              # import sessions from clients without hooks (Codex CLI)
+engram handoff resume <id> [--to <client>]  # continue a session in the same or another agent
+engram skills install                       # Agent Skills: engram-recall, -distill, -promote, -handoff
+```
+
+Agents reach the same data through the MCP tools `session_activity` (read-only) and `curate_lesson`
+(`create | approve | reject | supersede | skill`). Details: [docs/PANDUAN.md](docs/PANDUAN.md).
+
 ### Team memory through the hub
 
 Everyone with access to a repository shares its project memory: conventions and pitfalls, decisions,

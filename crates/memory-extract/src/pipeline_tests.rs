@@ -852,3 +852,42 @@ async fn approving_a_merge_review_uses_the_same_transactional_merge() {
     // Idempoten: merge ulang dari entitas yang sudah tergabung tidak error.
     p.merge_entities("r_a", "r_b").await.unwrap();
 }
+
+/// Dua repo berbeda bernama `backend` (remote git berbeda) tidak boleh menjadi satu proyek;
+/// repo yang sama dari akar lain / tanpa remote tetap memakai nama dasar.
+#[tokio::test]
+async fn two_repos_with_same_name_get_distinct_projects() {
+    let (p, _d) = pipeline_with(|_req| Err(memory_llm::LlmError::Other("llm offline".into()))).await;
+    // Folder sementara OS diabaikan oleh deteksi proyek, jadi buat di dalam target crate.
+    let base = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let mk = |org: &str, remote: Option<&str>| {
+        let root = base.path().join(org).join("backend");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let cfg = remote.map(|r| format!("[remote \"origin\"]\n\turl = {r}\n")).unwrap_or_default();
+        std::fs::write(root.join(".git").join("config"), cfg).unwrap();
+        root.to_string_lossy().to_string()
+    };
+    let a = mk("ALPHA", Some("git@github.com:alpha/backend.git"));
+    let b = mk("BETA", Some("git@github.com:beta/backend.git"));
+    let c = mk("GAMMA", None);
+    let a2 = mk("ALPHA2", Some("https://github.com/alpha/backend"));
+
+    let name = |cwd: String| {
+        let p = &p;
+        async move { p.resolve_project_name("budi", Some("backend"), Some(&cwd)).await.unwrap() }
+    };
+    assert_eq!(name(a.clone()).await, "backend");
+    assert_eq!(name(b.clone()).await, "BETA/backend", "remote berbeda → nama berkualifikasi");
+    assert_eq!(name(a).await, "backend", "akar yang sama stabil");
+    assert_eq!(name(b).await, "BETA/backend", "akar yang sama stabil");
+    assert_eq!(name(c).await, "backend", "remote tak diketahui → dianggap sama (konservatif)");
+    assert_eq!(name(a2).await, "backend", "klon lain dari remote yang sama → proyek yang sama");
+    // Nama yang bukan basename repo (pilihan pengguna) tidak disentuh.
+    assert_eq!(p.resolve_project_name("budi", Some("lain"), None).await.as_deref(), Some("lain"));
+
+    let metas = p.store.list_project_meta("budi").await.unwrap();
+    let be = metas.iter().find(|m| m.project == "backend").unwrap();
+    assert_eq!(be.root_keys.len(), 3, "{:?}", be.root_keys);
+    let beta = metas.iter().find(|m| m.project == "BETA/backend").unwrap();
+    assert_eq!(beta.root_keys.len(), 1);
+}

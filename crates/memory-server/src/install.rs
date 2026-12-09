@@ -470,6 +470,7 @@ const CODING_RULE_BLOCK: &str = "<!-- ENGRAM_START -->
 - **Awal tugas**: panggil `project_context` (parameter `project` = nama repositori/folder kerja, `task` = tugas saat ini) sebelum membaca kode, agar keputusan arsitektur, konvensi, dan akar masalah bug dari sesi sebelumnya ikut dipertimbangkan. Untuk pertanyaan spesifik pakai `recall` dengan parameter `project`.
 - **Fakta berlabel waktu**: hasil tool membedakan fakta yang masih berlaku dan riwayat. Jangan menyajikan fakta lama sebagai kondisi sekarang; bila tool menjawab tidak ada catatan, katakan apa adanya.
 - **Simpan keputusan (`remember`)**: setelah keputusan teknis, perubahan arsitektur, konvensi baru, atau akar masalah bug ditemukan, simpan ringkasannya lewat `remember` dengan `source` berformat `<client>:<nama-project>` (misal `codex:LLM-MEMORY`); tulis `[[Nama-Project]]` untuk menautkan project lain.
+- **Koreksi pelajaran (`curate_lesson`)**: bila konvensi/jebakan bertanda `ls:<id>` di konteks ternyata salah (mis. usulan yang tidak jadi diterapkan), arsipkan dengan `curate_lesson(id, action=\"archive\", reason=\"salah: ...\")` lalu simpan keputusan yang benar lewat `remember`.
 <!-- ENGRAM_END -->";
 
 fn strip_marker_block(text: &str, start: &str, end: &str) -> String {

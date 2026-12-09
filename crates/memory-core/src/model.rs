@@ -216,6 +216,24 @@ pub struct Decision {
     pub reason: Option<String>,
     #[serde(default)]
     pub quote: Option<String>,
+    /// Siapa yang memutuskan: `user` (pengguna menyetujui/menginstruksikan),
+    /// `assistant_executed` (agent melaporkan sudah menerapkannya dan tidak dibatalkan), atau
+    /// `proposal` (baru usulan/opsi agent). Usulan tidak disimpan sebagai keputusan/pelajaran.
+    /// Kosong = data lama/ekstraksi tanpa label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+}
+
+impl Decision {
+    /// Hanya usulan/opsi dari agent, belum diputuskan.
+    pub fn is_proposal(&self) -> bool {
+        is_proposal_label(self.decided_by.as_deref())
+    }
+}
+
+/// Label `decided_by` yang berarti usulan (toleran ejaan).
+pub fn is_proposal_label(label: Option<&str>) -> bool {
+    matches!(label.map(|s| s.trim().to_lowercase()).as_deref(), Some("proposal" | "usulan" | "suggestion" | "option" | "opsi"))
 }
 
 /// Sinyal bahwa cerita menunjukkan (polarity 1) atau membantah/meninggalkan
@@ -634,6 +652,194 @@ pub struct Evidence {
     pub quote: String,
 }
 
+/// Kategori fakta yang dikenal. Disimpan di DB sebagai string snake_case ([`Self::as_str`])
+/// agar data lama tetap terbaca; nilai bebas dari LLM dinormalisasi lewat
+/// [`normalize_fact_category`] sebelum disimpan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FactCategory {
+    Arsitektur,
+    TechStack,
+    KonvensiKode,
+    AturanBisnis,
+    BugFix,
+    Infrastruktur,
+    Workflow,
+    PreferensiTool,
+    Proyek,
+    Komponen,
+    AfiliasiPolitik,
+    TempatTinggal,
+    Pekerjaan,
+    Pendidikan,
+    StatusPernikahan,
+    Agama,
+    Usaha,
+    Kesehatan,
+    Hobi,
+    Kepemilikan,
+    Peristiwa,
+    Lainnya,
+}
+
+impl FactCategory {
+    pub const ALL: [FactCategory; 22] = [
+        FactCategory::Arsitektur,
+        FactCategory::TechStack,
+        FactCategory::KonvensiKode,
+        FactCategory::AturanBisnis,
+        FactCategory::BugFix,
+        FactCategory::Infrastruktur,
+        FactCategory::Workflow,
+        FactCategory::PreferensiTool,
+        FactCategory::Proyek,
+        FactCategory::Komponen,
+        FactCategory::AfiliasiPolitik,
+        FactCategory::TempatTinggal,
+        FactCategory::Pekerjaan,
+        FactCategory::Pendidikan,
+        FactCategory::StatusPernikahan,
+        FactCategory::Agama,
+        FactCategory::Usaha,
+        FactCategory::Kesehatan,
+        FactCategory::Hobi,
+        FactCategory::Kepemilikan,
+        FactCategory::Peristiwa,
+        FactCategory::Lainnya,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FactCategory::Arsitektur => "arsitektur",
+            FactCategory::TechStack => "tech_stack",
+            FactCategory::KonvensiKode => "konvensi_kode",
+            FactCategory::AturanBisnis => "aturan_bisnis",
+            FactCategory::BugFix => "bug_fix",
+            FactCategory::Infrastruktur => "infrastruktur",
+            FactCategory::Workflow => "workflow",
+            FactCategory::PreferensiTool => "preferensi_tool",
+            FactCategory::Proyek => "proyek",
+            FactCategory::Komponen => "komponen",
+            FactCategory::AfiliasiPolitik => "afiliasi_politik",
+            FactCategory::TempatTinggal => "tempat_tinggal",
+            FactCategory::Pekerjaan => "pekerjaan",
+            FactCategory::Pendidikan => "pendidikan",
+            FactCategory::StatusPernikahan => "status_pernikahan",
+            FactCategory::Agama => "agama",
+            FactCategory::Usaha => "usaha",
+            FactCategory::Kesehatan => "kesehatan",
+            FactCategory::Hobi => "hobi",
+            FactCategory::Kepemilikan => "kepemilikan",
+            FactCategory::Peristiwa => "peristiwa",
+            FactCategory::Lainnya => "lainnya",
+        }
+    }
+
+    /// Parse toleran: huruf kecil, spasi/tanda hubung → `_`, plus sinonim umum.
+    /// `None` = tidak dikenal.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let k: String = raw.trim().to_lowercase().chars().map(|c| if c == ' ' || c == '-' { '_' } else { c }).collect();
+        if let Some(c) = Self::ALL.iter().copied().find(|c| c.as_str() == k) {
+            return Some(c);
+        }
+        Some(match k.as_str() {
+            "architecture" | "pola_arsitektur" | "desain" | "design" => FactCategory::Arsitektur,
+            "teknologi" | "technology" | "stack" | "techstack" | "dependensi" | "dependency" | "library" | "framework" => FactCategory::TechStack,
+            "konvensi" | "convention" | "coding_convention" | "gaya_kode" => FactCategory::KonvensiKode,
+            "aturan" | "business_rule" | "aturan_domain" | "rule" => FactCategory::AturanBisnis,
+            "bug" | "bugfix" | "perbaikan_bug" | "masalah" | "issue" => FactCategory::BugFix,
+            "infra" | "infrastructure" | "deployment" | "deploy" | "konfigurasi" | "config" | "configuration" => FactCategory::Infrastruktur,
+            "alur_kerja" | "proses" | "process" => FactCategory::Workflow,
+            "tool" | "tools" | "preferensi" | "preference" => FactCategory::PreferensiTool,
+            "project" => FactCategory::Proyek,
+            "component" | "fitur" | "feature" | "modul" | "module" => FactCategory::Komponen,
+            "politik" | "partai" | "political_affiliation" => FactCategory::AfiliasiPolitik,
+            "domisili" | "alamat" | "residence" | "lokasi" => FactCategory::TempatTinggal,
+            "job" | "karier" | "karir" | "career" | "occupation" | "profesi" => FactCategory::Pekerjaan,
+            "education" | "sekolah" | "kuliah" => FactCategory::Pendidikan,
+            "pernikahan" | "marriage" | "marital_status" => FactCategory::StatusPernikahan,
+            "religion" | "kepercayaan" => FactCategory::Agama,
+            "bisnis" | "business" => FactCategory::Usaha,
+            "health" => FactCategory::Kesehatan,
+            "hobby" | "minat" => FactCategory::Hobi,
+            "aset" | "ownership" | "milik" => FactCategory::Kepemilikan,
+            "event" | "kejadian" => FactCategory::Peristiwa,
+            "other" | "umum" | "lain" => FactCategory::Lainnya,
+            _ => return None,
+        })
+    }
+
+    /// Kategori biografi pribadi: tidak masuk akal untuk pelaku proyek/komponen/alat.
+    pub fn is_personal(self) -> bool {
+        matches!(
+            self,
+            FactCategory::AfiliasiPolitik
+                | FactCategory::StatusPernikahan
+                | FactCategory::Agama
+                | FactCategory::Kesehatan
+                | FactCategory::TempatTinggal
+                | FactCategory::Pendidikan
+                | FactCategory::Hobi
+        )
+    }
+}
+
+/// Pengali keyakinan untuk fakta yang kategorinya tidak dikenal dan jatuh ke `lainnya`.
+pub const UNKNOWN_CATEGORY_CONFIDENCE: f32 = 0.8;
+
+/// Hasil normalisasi kategori fakta.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CategoryCheck {
+    pub category: FactCategory,
+    /// Pengali `confidence` (1.0 = tidak berubah).
+    pub confidence_factor: f32,
+    /// Kategori diganti dari jawaban LLM (bukan sekadar ejaan/sinonim): fakta tidak boleh
+    /// diperlakukan saling-eksklusif, karena kelompok eksklusifnya tidak lagi sesuai.
+    pub changed: bool,
+}
+
+/// Normalisasi kategori fakta dari LLM menurut daftar baku, jenis entitas pelaku, dan predikat.
+///
+/// - Kategori asing → `lainnya`, keyakinan × [`UNKNOWN_CATEGORY_CONFIDENCE`].
+/// - Pelaku proyek/komponen/alat/organisasi dengan kategori biografi pribadi
+///   ("BACKEND/ dikelola oleh X" sebagai `afiliasi_politik`) → `workflow` untuk predikat
+///   pengelolaan, selain itu `lainnya`. Kategori eksklusif yang ngawur bisa menutup fakta
+///   benar saat rekonsiliasi, jadi ini penting.
+/// - Pelaku orang dengan `tech_stack`/`komponen` → `preferensi_tool`.
+/// - Keadaan sesaat ("mengalami macet", "dideploy ke versi v0.3.0", "memiliki patch") →
+///   `bug_fix` atau `peristiwa`, agar tidak tampil sebagai fakta arsitektur yang berlaku.
+pub fn normalize_fact_category(raw: &str, predicate: &str, actor: EntityKind) -> CategoryCheck {
+    let parsed = FactCategory::parse(raw).or_else(|| if raw.trim().is_empty() { FactCategory::parse(predicate) } else { None });
+    let (mut cat, factor, mut changed) = match parsed {
+        Some(c) => (c, 1.0, false),
+        None => (FactCategory::Lainnya, UNKNOWN_CATEGORY_CONFIDENCE, true),
+    };
+    let p = format!(" {} ", predicate.trim().to_lowercase());
+    let has = |ks: &[&str]| ks.iter().any(|k| p.contains(k));
+    let non_person = matches!(actor, EntityKind::Project | EntityKind::Component | EntityKind::Tool | EntityKind::Org);
+    let personal_ok_for_org = matches!(cat, FactCategory::TempatTinggal | FactCategory::AfiliasiPolitik);
+    if non_person && cat.is_personal() && !(actor == EntityKind::Org && personal_ok_for_org) {
+        cat = if has(&[" dikelola", " dikerjakan", " dikembangkan", " dimiliki", " dipelihara", " dibuat oleh"]) {
+            FactCategory::Workflow
+        } else {
+            FactCategory::Lainnya
+        };
+        changed = true;
+    } else if actor == EntityKind::Person && matches!(cat, FactCategory::TechStack | FactCategory::Komponen) {
+        cat = FactCategory::PreferensiTool;
+        changed = true;
+    }
+    if !matches!(cat, FactCategory::BugFix | FactCategory::Peristiwa) {
+        if has(&[" mengalami ", " memiliki bug", " macet", " galat", " crash"]) {
+            cat = FactCategory::BugFix;
+            changed = true;
+        } else if has(&[" dideploy ke versi", " deploy ke versi", " dirilis versi", " memiliki patch", " sedang "]) {
+            cat = FactCategory::Peristiwa;
+            changed = true;
+        }
+    }
+    CategoryCheck { category: cat, confidence_factor: factor, changed }
+}
+
 /// Lapisan 2: fakta bitemporal. Tidak pernah dihapus atau ditimpa; fakta
 /// yang berubah ditutup dengan `valid_to` dan `superseded_by`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -907,6 +1113,8 @@ pub enum ReviewKind {
     Quarantine,
     /// Prinsip/disposisi yang lolos verifikasi tapi butuh konfirmasi.
     Reflective,
+    /// Kandidat pelajaran proyek yang menunggu keputusan manusia.
+    LessonCandidate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
@@ -973,6 +1181,23 @@ pub struct Session {
     pub last_activity_at: String,
     #[serde(default)]
     pub completed_at: Option<String>,
+    /// Pemakaian token yang dilaporkan client, dijumlah sepanjang sesi.
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Jumlah perintah shell dan jumlah pemanggilan tool yang gagal.
+    #[serde(default)]
+    pub commands: u32,
+    #[serde(default)]
+    pub failures: u32,
+    /// Sesi asal bila sesi ini lanjutan (penanda handoff teramati di prompt pertama).
+    #[serde(default)]
+    pub handoff_from: Option<crate::trace::HandoffRef>,
+    /// Jalur penangkapan: `hook` (bawaan, kosong = hook) atau `poll` (dibaca dari session
+    /// store milik client).
+    #[serde(default)]
+    pub capture: String,
 }
 
 fn default_session_status() -> String {
@@ -991,6 +1216,10 @@ pub enum LessonKind {
     Pitfall,
     /// Temuan tentang cara kerja sistem.
     Discovery,
+    /// Alur kerja: urutan langkah yang benar untuk suatu tugas di proyek ini.
+    Workflow,
+    /// Pola debug: gejala, penyebab, dan jalan perbaikan yang terbukti.
+    DebuggingPattern,
 }
 
 impl LessonKind {
@@ -999,6 +1228,8 @@ impl LessonKind {
             "correction" | "koreksi" => LessonKind::Correction,
             "pitfall" | "gotcha" | "jebakan" => LessonKind::Pitfall,
             "discovery" | "temuan" => LessonKind::Discovery,
+            "workflow" | "alur" | "alur_kerja" => LessonKind::Workflow,
+            "debugging_pattern" | "debugging-pattern" | "debug" | "pola_debug" => LessonKind::DebuggingPattern,
             _ => LessonKind::Convention,
         }
     }
@@ -1008,8 +1239,46 @@ impl LessonKind {
             LessonKind::Convention => "konvensi",
             LessonKind::Pitfall => "jebakan",
             LessonKind::Discovery => "temuan",
+            LessonKind::Workflow => "alur",
+            LessonKind::DebuggingPattern => "pola debug",
         }
     }
+    /// Nama stabil (sama dengan bentuk serde), untuk filter dan frontmatter skill.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LessonKind::Correction => "correction",
+            LessonKind::Convention => "convention",
+            LessonKind::Pitfall => "pitfall",
+            LessonKind::Discovery => "discovery",
+            LessonKind::Workflow => "workflow",
+            LessonKind::DebuggingPattern => "debugging_pattern",
+        }
+    }
+    /// Urai nama jenis secara ketat (untuk filter: nama asing = galat, bukan daftar kosong).
+    pub fn parse_strict(s: &str) -> Option<Self> {
+        let k = Self::parse(s);
+        (k != LessonKind::Convention || matches!(s.trim().to_ascii_lowercase().as_str(), "convention" | "konvensi")).then_some(k)
+    }
+}
+
+/// Status pelajaran yang dikenal.
+pub const LESSON_STATUSES: &[&str] = &["candidate", "active", "archived", "promoted", "rejected", "superseded"];
+
+/// Hasil penilaian evaluator atas kandidat pelajaran (tiga peluang 0..1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LessonEval {
+    /// Tugas di sesi sumber selesai dengan berhasil (prasyarat, bukan satu suara).
+    pub task_success: f32,
+    /// Pelajaran dapat dipakai ulang (koreksi, alur, atau pola debug).
+    pub reusable: f32,
+    /// Pelajaran didukung bukti konkret di event sesi.
+    pub grounded: f32,
+    /// Rata-rata ketiganya.
+    pub score: f32,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub at: String,
 }
 
 /// Pelajaran proyek: konvensi, koreksi, atau jebakan yang berulang. Judul yang
@@ -1032,15 +1301,83 @@ pub struct Lesson {
     pub occurrences: u32,
     #[serde(default)]
     pub evidence: Vec<Evidence>,
-    /// `active` | `archived` | `promoted` (sudah menjadi prinsip)
+    /// `candidate` (menunggu review) | `active` | `archived` | `promoted` (sudah menjadi
+    /// prinsip) | `rejected` | `superseded`. Hanya `active` yang sampai ke agent dan hub.
     #[serde(default = "default_session_status")]
     pub status: String,
     #[serde(default)]
     pub promoted_to: Option<String>,
+    /// Alasan kurasi saat diarsipkan. Berawalan `salah:` = pelajaran keliru; ekstraksi dan
+    /// impor repo tim tidak boleh menghidupkannya kembali.
+    #[serde(default)]
+    pub archived_reason: Option<String>,
+    /// Waktu terakhir dikurasi manual (arsip/pulihkan/sunting).
+    #[serde(default)]
+    pub curated_at: Option<String>,
+    /// Kapan pelajaran berlaku: pemicu berupa perintah, path, atau pesan galat.
+    #[serde(default)]
+    pub applicability: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// `extracted` (dari pipeline; kosong = extracted) | `authored` (ditulis orang/agent
+    /// dari sebuah sesi) | `imported` (dari repo tim).
+    #[serde(default)]
+    pub origin: String,
+    /// Sesi agent yang melahirkan pelajaran ini.
+    #[serde(default)]
+    pub source_session: Option<String>,
+    /// ID event sesi (`ev:...`) yang menjadi bukti.
+    #[serde(default)]
+    pub evidence_events: Vec<String>,
+    #[serde(default)]
+    pub eval: Option<LessonEval>,
+    /// Catatan saat disetujui/ditolak.
+    #[serde(default)]
+    pub review_note: Option<String>,
+    #[serde(default)]
+    pub reviewed_at: Option<String>,
+    /// ID pelajaran pengganti (status `superseded`).
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    /// Path `SKILL.md` bila pelajaran sudah dipromosikan menjadi skill proyek.
+    #[serde(default)]
+    pub skill_path: Option<String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+}
+
+impl Default for Lesson {
+    fn default() -> Self {
+        Lesson {
+            id: String::new(),
+            subject: String::new(),
+            project: None,
+            kind: LessonKind::default(),
+            title: String::new(),
+            title_key: String::new(),
+            detail: String::new(),
+            occurrences: 1,
+            evidence: Vec::new(),
+            status: "active".into(),
+            promoted_to: None,
+            archived_reason: None,
+            curated_at: None,
+            applicability: String::new(),
+            tags: Vec::new(),
+            origin: String::new(),
+            source_session: None,
+            evidence_events: Vec::new(),
+            eval: None,
+            review_note: None,
+            reviewed_at: None,
+            superseded_by: None,
+            skill_path: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
 }
 
 /// Metadata proyek yang diisi pengguna: repositori git, catatan bergaya Obsidian
@@ -1067,6 +1404,10 @@ pub struct ProjectMeta {
     /// Tag grup proyek (tanpa `#`), mis. `OPERON`, `backend/api`.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// [`crate::project::root_key_of`] akar repo lokal yang pernah terlihat untuk nama ini.
+    /// Dipakai agar dua repo berbeda yang kebetulan bernama sama tidak digabung.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_keys: Vec<String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -1089,6 +1430,7 @@ impl ProjectMeta {
             notes: notes.trim_end().to_string(),
             links,
             tags: crate::project::normalize_tags(tags),
+            root_keys: prev.map(|p| p.root_keys.clone()).unwrap_or_default(),
             created_at: prev.map(|p| p.created_at.clone()).filter(|c| !c.is_empty()).unwrap_or_else(|| now.clone()),
             updated_at: now,
         }
@@ -1100,6 +1442,28 @@ fn default_occurrences() -> u32 {
 }
 
 impl Lesson {
+    /// Diarsipkan karena keliru (bukan sekadar usang): jangan dihidupkan kembali otomatis.
+    pub fn is_rejected(&self) -> bool {
+        self.status == "rejected" || (self.status == "archived" && self.archived_reason.as_deref().is_some_and(|r| r.trim_start().to_lowercase().starts_with("salah:")))
+    }
+
+    /// Nama folder skill: `[a-z0-9-]`, paling panjang 64 karakter, dari judul ternormalisasi.
+    pub fn skill_slug(&self) -> String {
+        let mut out = String::new();
+        for c in self.title_key.chars() {
+            if c.is_ascii_alphanumeric() {
+                out.push(c.to_ascii_lowercase());
+            } else if !out.ends_with('-') && !out.is_empty() {
+                out.push('-');
+            }
+            if out.len() >= 64 {
+                break;
+            }
+        }
+        let out = out.trim_matches('-').to_string();
+        if out.is_empty() { format!("pelajaran-{}", self.id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect::<String>().to_lowercase()) } else { out }
+    }
+
     /// Kunci dedup judul: huruf kecil, tanpa tanda baca, spasi tunggal.
     pub fn title_key_of(title: &str) -> String {
         let mut out = String::new();
@@ -1242,5 +1606,32 @@ mod tests {
             parse_source_tag("claude-code"),
             (Some("claude-code".into()), None)
         );
+    }
+
+    #[test]
+    fn fact_category_normalization_rules() {
+        use super::{EntityKind, FactCategory as C, UNKNOWN_CATEGORY_CONFIDENCE, normalize_fact_category as norm};
+        // Pelaku proyek dengan kategori biografi: "dikelola oleh" -> workflow.
+        let c = norm("afiliasi_politik", "dikelola oleh", EntityKind::Project);
+        assert_eq!((c.category, c.changed), (C::Workflow, true));
+        assert_eq!(norm("afiliasi_politik", "mendukung", EntityKind::Project).category, C::Lainnya);
+        // Orang + tech_stack -> preferensi_tool.
+        assert_eq!(norm("tech_stack", "menggunakan", EntityKind::Person).category, C::PreferensiTool);
+        // Orang tetap boleh berafiliasi politik.
+        assert_eq!(norm("afiliasi_politik", "mendukung", EntityKind::Person), super::CategoryCheck { category: C::AfiliasiPolitik, confidence_factor: 1.0, changed: false });
+        // Kategori asing -> lainnya, keyakinan turun.
+        let u = norm("latensi_konteks", "memiliki", EntityKind::Project);
+        assert_eq!((u.category, u.confidence_factor), (C::Lainnya, UNKNOWN_CATEGORY_CONFIDENCE));
+        // Sinonim & ejaan.
+        assert_eq!(norm("Tech Stack", "menggunakan", EntityKind::Project).category, C::TechStack);
+        assert_eq!(norm("teknologi", "menggunakan", EntityKind::Project).category, C::TechStack);
+        assert_eq!(norm("fitur", "memiliki", EntityKind::Project).category, C::Komponen);
+        // Keadaan sesaat.
+        assert_eq!(norm("infrastruktur", "dideploy ke versi", EntityKind::Project).category, C::Peristiwa);
+        assert_eq!(norm("arsitektur", "mengalami", EntityKind::Project).category, C::BugFix);
+        // Semua nilai baku bolak-balik.
+        for c in C::ALL {
+            assert_eq!(C::parse(c.as_str()), Some(c));
+        }
     }
 }

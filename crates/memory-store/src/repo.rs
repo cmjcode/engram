@@ -440,6 +440,42 @@ impl Store {
         .await
     }
 
+    /// Episode keputusan/aturan (obs_type `decision`/`lesson`, atau episode yang memuat
+    /// keputusan) sejak `since` (ISO), terbaru dulu. Untuk keranjang "Keputusan & aturan"
+    /// di indeks konteks: aturan lama yang masih berlaku tidak tergeser observasi hari ini.
+    pub async fn rule_episodes(&self, subject: &str, projects: &[String], since: &str, limit: usize) -> Result<Vec<Episode>> {
+        let mut cond = String::from(
+            "subject = $s AND status = 'active' AND created_at >= $since AND (obs_type IN ['decision', 'lesson'] OR array::len(decisions ?? []) > 0)",
+        );
+        let mut b = binds! {"s" => subject, "since" => since};
+        if !projects.is_empty() {
+            cond.push_str(" AND project IN $projs");
+            b.insert("projs".into(), json!(projects));
+        }
+        self.rows_as(&format!("{EP} WHERE {cond} ORDER BY created_at DESC, id LIMIT {limit};"), b).await
+    }
+
+    /// Episode yang paling sering diceritakan ulang/dirujuk (`retell_count` tertinggi).
+    pub async fn frequent_episodes(&self, subject: &str, projects: &[String], limit: usize) -> Result<Vec<Episode>> {
+        let mut cond = String::from("subject = $s AND status = 'active' AND retell_count > 0");
+        let mut b = binds! {"s" => subject};
+        if !projects.is_empty() {
+            cond.push_str(" AND project IN $projs");
+            b.insert("projs".into(), json!(projects));
+        }
+        self.rows_as(&format!("{EP} WHERE {cond} ORDER BY retell_count DESC, created_at DESC, id LIMIT {limit};"), b).await
+    }
+
+    /// Episode aktif yang menyebut entitas, terbaru dulu (untuk konteks proyek: yang lama
+    /// sudah terwakili ringkasan/fakta, yang baru lebih mungkin masih berlaku).
+    pub async fn episodes_mentioning_recent(&self, entity_id: &str, limit: usize) -> Result<Vec<Episode>> {
+        self.rows_as(
+            &format!("{EP} WHERE entity_ids CONTAINS $e AND status = 'active' ORDER BY created_at DESC, id LIMIT {limit};"),
+            binds! {"e" => entity_id},
+        )
+        .await
+    }
+
     /// Ambil episode yang menyebut salah satu dari `entity_ids` dalam satu query (batch).
     pub async fn episodes_mentioning_any(&self, entity_ids: &[String], limit: usize) -> Result<Vec<Episode>> {
         if entity_ids.is_empty() {
@@ -555,12 +591,18 @@ impl Store {
 
     /// Semua nama yang merujuk proyek `name`: nama entitas proyek beserta alias-aliasnya
     /// (dan varian huruf kecil / segmen terakhir), untuk filter `project IN [...]`.
+    ///
+    /// Hanya entitas `Project` (entitas `Org` hanya bila namanya sama persis) dan hanya alias
+    /// yang berbentuk nama proyek ([`memory_core::project::is_project_like_alias`]): alias
+    /// berupa path berkas/URL/frasa membuat episode & pelajaran proyek lain ikut terbawa.
     pub async fn project_names(&self, subject: &str, name: &str) -> Result<Vec<String>> {
         let mut names: Vec<String> = vec![name.trim().to_string()];
+        let key = normalize(name);
         for e in self.entities_by_alias(subject, name).await? {
-            if e.kind == EntityKind::Project || e.kind == EntityKind::Org {
+            let take = e.kind == EntityKind::Project || (e.kind == EntityKind::Org && normalize(&e.name) == key);
+            if take {
                 names.push(e.name.clone());
-                names.extend(e.aliases.iter().cloned());
+                names.extend(e.aliases.iter().filter(|a| memory_core::project::is_project_like_alias(a)).cloned());
             }
         }
         Ok(memory_core::project::project_variants(names.iter().map(String::as_str)))
