@@ -406,6 +406,30 @@ impl Episode {
         (self.text.chars().count() + self.summary.chars().count() + decisions + quotes) / 4 + 40
     }
 
+    /// Tanggal episode untuk indeks dan pengurutan, sama di semua tool (hook awal sesi,
+    /// `project_context`, `recall`, grup): tanggal kejadian (`time_start`), lalu tanggal rekam
+    /// (`observed_at`), lalu tanggal lokal `created_at`. Episode rollup yang mencakup beberapa
+    /// hari ditulis sebagai rentang (`2026-11-02..11-26`). `created_at` saja tidak dipakai karena
+    /// itu waktu masuk ke vault (impor ulang/merge membuatnya jauh setelah kejadian) dan UTC.
+    pub fn index_date(&self) -> String {
+        let day = |s: &str| s.get(..10).filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok()).map(str::to_string);
+        let start = self
+            .time_start
+            .as_deref()
+            .and_then(day)
+            .or_else(|| day(&self.observed_at))
+            .unwrap_or_else(|| crate::time::local_day(&self.created_at));
+        let Some(end) = self.time_end.as_deref().and_then(day).filter(|e| *e > start && start.len() == 10) else {
+            return start;
+        };
+        let (sy, ey) = (&start[..4], &end[..4]);
+        // Presisi tahun ("2026" disimpan 2026-01-01..2026-12-31): cukup tahunnya.
+        if start.ends_with("-01-01") && end.ends_with("-12-31") {
+            return if sy == ey { sy.to_string() } else { format!("{sy}–{ey}") };
+        }
+        if sy == ey { format!("{start}..{}", &end[5..]) } else { format!("{start}..{end}") }
+    }
+
     /// Label waktu manusiawi dengan fallback ke `time_start`, `observed_at`, atau `created_at`
     /// bila `time` bernilai `TimeRef::Unknown`.
     pub fn time_label(&self) -> String {

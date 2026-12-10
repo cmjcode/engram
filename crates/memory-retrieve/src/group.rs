@@ -397,7 +397,7 @@ pub fn render_group(g: &GroupContext, own: &str, task: Option<&str>, push: &mut 
     if !g.episodes.is_empty() {
         push("### Sesi terbaru di grup (get_episodes(ids=[...]))");
         for ep in &g.episodes {
-            let date = ep.time_start.as_deref().unwrap_or(&ep.time);
+            let date = if ep.date.is_empty() { ep.time_start.as_deref().unwrap_or(&ep.time) } else { ep.date.as_str() };
             if !push(&crate::index_line(&ep.id, date, ep.obs_type.as_deref(), ep.project.as_deref(), &ep.title, ep.approx_tokens)) {
                 return;
             }

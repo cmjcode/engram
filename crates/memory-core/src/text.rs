@@ -132,6 +132,28 @@ pub fn content_tokens(s: &str) -> std::collections::HashSet<String> {
     tokens(s).into_iter().filter(|w| w.chars().count() > 2 && !STOPWORDS.contains(&w.as_str())).collect()
 }
 
+/// Frasa ketiadaan ("tidak memiliki jalur kurasi manual"): keadaan yang berakhir begitu
+/// fiturnya ditambahkan, sehingga cepat usang bila tidak ada yang menutupnya.
+pub const ABSENCE_PHRASES: &[&str] = &[
+    "tidak ada",
+    "tidak memiliki",
+    "belum memiliki",
+    "belum ada",
+    "tidak punya",
+    "belum punya",
+    "tidak mendukung",
+    "belum mendukung",
+    "does not have",
+    "has no",
+    "lacks",
+];
+
+/// Apakah `s` menyatakan ketiadaan sesuatu (lihat [`ABSENCE_PHRASES`]); dicocokkan per kata utuh.
+pub fn is_absence_claim(s: &str) -> bool {
+    let padded = format!(" {} ", normalize(s));
+    ABSENCE_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
+}
+
 /// Kutipan dianggap didukung sumber bila (setelah normalisasi) merupakan
 /// substring sumber, atau ada jendela di sumber dengan overlap token >= 80%
 /// (toleransi kesalahan transkripsi kecil).

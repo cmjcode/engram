@@ -115,7 +115,7 @@ pub fn assemble_index(r: &RecallResult, reference: &str, as_of: bool, budget_tok
     if !r.episodes.is_empty() {
         push("## Indeks memori (ambil detail dengan get_episodes(ids=[...]))".into(), &mut out);
         for e in &r.episodes {
-            let date = e.time_start.as_deref().unwrap_or(&e.time);
+            let date = if e.date.is_empty() { e.time_start.as_deref().unwrap_or(&e.time) } else { e.date.as_str() };
             // Biaya ambil penuh, bukan panjang cuplikan (cuplikan selalu dipotong 600 karakter).
             let tok =
                 if e.approx_tokens > 0 { e.approx_tokens } else { (e.excerpt.chars().count().max(e.summary.chars().count()) / 4).max(20) };

@@ -413,21 +413,78 @@ pub fn looks_like_path(s: &str) -> bool {
 
 /// Periksa daftar path berkas relatif terhadap akar proyek `root`; kembalikan daftar
 /// berkas yang sudah tidak ada di disk (dihapus/dipindah sejak memori direkam).
+///
+/// Ekstraksi sering mencatat berkas tanpa foldernya (`recall.rs`) atau relatif terhadap
+/// subfolder (`memory-extract/src/review.rs`). Path seperti itu tidak dicek di akar saja
+/// (dulu `recall.rs` dilaporkan hilang padahal ada di `crates/memory-retrieve/src/`): berkas
+/// dianggap masih ada bila ada berkas repo yang path-nya sama atau berakhiran `/<path>`.
 pub fn check_stale_files(root: &Path, files: &[String]) -> Vec<String> {
     if !root.is_dir() {
         return vec![];
     }
+    let mut index: Option<RepoFiles> = None;
     let mut stale = Vec::new();
     for f in files {
-        let f = f.trim().replace('\\', "/");
+        let f = f.trim().trim_start_matches("./").replace('\\', "/");
         if f.is_empty() || f.starts_with('/') || f.contains("..") || !looks_like_path(&f) {
             continue;
         }
-        if !root.join(&f).exists() && !stale.contains(&f) {
-            stale.push(f);
+        if root.join(&f).exists() || stale.contains(&f) {
+            continue;
         }
+        let idx = index.get_or_insert_with(|| RepoFiles::scan(root));
+        // Indeks terpotong (repo sangat besar): jangan menuduh berkas hilang tanpa bukti.
+        if idx.truncated || idx.contains_suffix(&f) {
+            continue;
+        }
+        stale.push(f);
     }
     stale
+}
+
+/// Folder yang tidak pernah berisi berkas sumber yang dirujuk memori.
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", ".cache", ".idea"];
+/// Batas berkas yang dipindai untuk pencocokan nama berkas.
+const MAX_REPO_FILES: usize = 60_000;
+
+/// Daftar path relatif (pemisah `/`) semua berkas repo, tanpa proses eksternal.
+struct RepoFiles {
+    paths: Vec<String>,
+    truncated: bool,
+}
+
+impl RepoFiles {
+    fn scan(root: &Path) -> Self {
+        let mut out = RepoFiles { paths: Vec::new(), truncated: false };
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if ft.is_dir() {
+                    if !SKIP_DIRS.contains(&name.as_ref()) {
+                        stack.push(entry.path());
+                    }
+                } else if ft.is_file() {
+                    if out.paths.len() >= MAX_REPO_FILES {
+                        out.truncated = true;
+                        return out;
+                    }
+                    if let Ok(rel) = entry.path().strip_prefix(root) {
+                        out.paths.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn contains_suffix(&self, f: &str) -> bool {
+        let tail = format!("/{f}");
+        self.paths.iter().any(|p| p == f || p.ends_with(&tail))
+    }
 }
 
 /// ID record metadata proyek yang deterministik dari (subjek, kunci proyek), sehingga
@@ -797,6 +854,34 @@ mod tests {
         std::fs::write(dir.join("src/text.rs"), "").unwrap();
         let files: Vec<String> = ["src/text.rs", "src/gone.rs", "memory_core::text", "RecallOut"].iter().map(|s| s.to_string()).collect();
         assert_eq!(check_stale_files(&dir, &files), vec!["src/gone.rs".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_check_finds_bare_and_subfolder_relative_names() {
+        use super::*;
+        // Kasus nyata ENGRAM: memori mencatat "recall.rs" dan "memory-extract/src/review.rs",
+        // berkasnya ada di crates/...; dulu dilaporkan "sudah tidak ada di disk".
+        let dir = std::env::temp_dir().join(format!("engram-stale-bare-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("crates/memory-retrieve/src")).unwrap();
+        std::fs::create_dir_all(dir.join("crates/memory-extract/src")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
+        std::fs::write(dir.join("crates/memory-retrieve/src/recall.rs"), "").unwrap();
+        std::fs::write(dir.join("crates/memory-extract/src/review.rs"), "").unwrap();
+        std::fs::write(dir.join("target/debug/only_in_target.rs"), "").unwrap();
+        let files: Vec<String> = [
+            "recall.rs",
+            "memory-extract/src/review.rs",
+            "./crates/memory-retrieve/src/recall.rs",
+            "gone.rs",
+            "only_in_target.rs",
+            "call.rs",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // "call.rs" tidak boleh cocok dengan ".../recall.rs" (harus batas folder); target/ diabaikan.
+        assert_eq!(check_stale_files(&dir, &files), vec!["gone.rs".to_string(), "only_in_target.rs".to_string(), "call.rs".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

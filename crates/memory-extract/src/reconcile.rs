@@ -313,9 +313,20 @@ const RESOLVE_WORDS: &[&str] = &[
     "fix",
     "resolved",
     "added",
+    "mengimplementasikan",
+    "diimplementasikan",
+    "implementasi",
+    "menerapkan",
+    "diterapkan",
+    "implemented",
 ];
+/// Kata yang menandai rencana/usulan: teks seperti "Rencana perbaikan X" belum menyelesaikan X.
+const PLAN_WORDS: &[&str] =
+    &["rencana", "berencana", "merencanakan", "direncanakan", "usulan", "mengusulkan", "diusulkan", "proposal", "plan", "planned", "todo"];
+/// Frasa yang menyatakan masalah SUDAH selesai ("retell_count tidak lagi terinflasi").
+const RESOLVED_STATE_PHRASES: &[&str] = &["tidak lagi", "sudah tidak", "no longer", "sudah diperbaiki", "telah diperbaiki"];
 /// Jenis episode yang dianggap menyelesaikan masalah yang topiknya sama.
-pub const RESOLVING_OBS_TYPES: &[&str] = &["bugfix", "fitur", "feature", "perubahan", "change"];
+pub const RESOLVING_OBS_TYPES: &[&str] = &["bugfix", "fitur", "feature", "perubahan", "change", "refactor"];
 /// Token topik yang harus sama antara fakta masalah dan penyelesainya.
 const RESOLVE_MIN_TOPIC_HITS: usize = 2;
 
@@ -350,20 +361,42 @@ fn version_fact(f: &Fact) -> Option<Vec<u64>> {
     if has_word(&t, VERSION_WORDS) { version_in(&t) } else { None }
 }
 
+/// Fakta yang menyatakan masalah atau ketiadaan yang bisa selesai. Fakta yang justru
+/// melaporkan perbaikan ("bug_fix: retell_count tidak lagi terinflasi") BUKAN masalah:
+/// dulu kata "bug" di predikat `bug_fix` membuatnya ditutup oleh episode bugfix bertopik
+/// sama pada hari yang sama, sehingga perbaikan yang masih berlaku tampil sebagai riwayat.
 pub fn is_problem_fact(f: &Fact) -> bool {
-    let t = fact_text(f);
-    let n = normalize(&t);
-    has_word(&t, PROBLEM_WORDS) || ABSENCE_PHRASES.iter().any(|p| n.contains(p))
+    // Predikat "bug_fix" hanyalah label kategori yang disalin LLM: bukan bukti masalah ("bug")
+    // maupun bukti penyelesaian ("fix"); yang menentukan adalah isi pernyataannya.
+    let t = fact_text(f).replace("bug_fix", " ").replace("bugfix", " ");
+    if reports_resolved_state(&t) {
+        return false;
+    }
+    has_word(&t, PROBLEM_WORDS) || memory_core::text::is_absence_claim(&t)
 }
 
-/// Frasa ketiadaan ("tidak memiliki tool annotations"): keadaan yang selesai begitu fiturnya ditambahkan.
-const ABSENCE_PHRASES: &[&str] = &["tidak ada", "tidak memiliki", "belum memiliki", "belum ada", "tidak punya", "belum punya"];
+/// Teks yang menyatakan sesuatu sudah diperbaiki/selesai (kata perbaikan atau "tidak lagi").
+fn reports_resolved_state(text: &str) -> bool {
+    let padded = format!(" {} ", normalize(text));
+    has_word(text, RESOLVE_WORDS) || RESOLVED_STATE_PHRASES.iter().any(|p| padded.contains(&format!(" {p} ")))
+}
 
 /// Teks episode (judul + ringkasan) yang melaporkan penyelesaian: memuat kata seperti
-/// "memperbaiki", "perbaikan", "ditambahkan". Dipakai untuk episode tanpa `obs_type`
-/// (mis. dari `remember`) yang tetap menutup masalah bertopik sama.
+/// "memperbaiki", "perbaikan", "ditambahkan", "mengimplementasikan", dan bukan rencana.
 pub fn text_reports_resolution(text: &str) -> bool {
-    has_word(text, RESOLVE_WORDS)
+    has_word(text, RESOLVE_WORDS) && !has_word(text, PLAN_WORDS)
+}
+
+/// Apakah episode (jenis + judul/ringkasan) menyelesaikan masalah bertopik sama. Jenis
+/// bugfix/fitur/perubahan/refactor selalu; jenis lain (temuan, keputusan, tanpa jenis) bila
+/// teksnya melaporkan penyelesaian. Dulu episode "temuan" berjudul "Implementasi Kurasi
+/// Manual" tidak dihitung, sehingga fakta "tidak memiliki jalur kurasi manual" tetap berlaku.
+pub fn is_resolving_episode(obs_type: Option<&str>, title_summary: &str) -> bool {
+    let t = obs_type.map(|t| t.trim().to_lowercase()).unwrap_or_default();
+    if matches!(t.as_str(), "dead_end" | "session_summary") {
+        return false;
+    }
+    RESOLVING_OBS_TYPES.contains(&t.as_str()) || text_reports_resolution(title_summary)
 }
 
 /// Token topik (stem, tanpa stopword & kata penanda masalah) untuk mencocokkan masalah dengan penyelesainya.
@@ -376,7 +409,11 @@ fn topic_stems(s: &str) -> std::collections::HashSet<String> {
 }
 
 fn close_on(f: &mut Fact, day: &str, by: Option<&str>) {
-    let close = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok().and_then(|d| d.pred_opt()).map(iso).unwrap_or_else(|| day.to_string());
+    let mut close = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok().and_then(|d| d.pred_opt()).map(iso).unwrap_or_else(|| day.to_string());
+    // Diselesaikan pada hari yang sama dengan awalnya: tutup di hari itu, jangan sebelum mulai.
+    if let Some(from) = f.valid_from.as_deref().filter(|v| v.len() == 10 && close.as_str() < *v) {
+        close = from.to_string();
+    }
     f.valid_to = Some(close);
     f.ongoing = false;
     if f.superseded_by.is_none() {
@@ -515,6 +552,42 @@ mod tests {
         assert_eq!(up[0].superseded_by.as_deref(), Some("fix"));
         // Tanpa penyelesai, tidak ada yang ditutup.
         assert!(lifecycle_updates(&[bug], &[], None, "2026-12-09").is_empty());
+    }
+
+    #[test]
+    fn fix_fact_is_not_a_problem_and_never_closes_before_it_starts() {
+        // Kasus nyata f:c722be85 (2026-12-10): "Engram bug_fix retell_count tidak lagi terinflasi ..."
+        // dianggap fakta masalah karena kata "bug", lalu ditutup episode bugfix hari yang sama.
+        let mut fixed = pf("rc", "bug_fix", "retell_count tidak lagi terinflasi karena snapshot dokumen impor ulang");
+        fixed.category = "bug_fix".into();
+        fixed.valid_from = Some("2026-12-10".into());
+        assert!(!is_problem_fact(&fixed));
+        let up = lifecycle_updates(
+            std::slice::from_ref(&fixed),
+            &[],
+            Some("Perbaikan retell_count menggelembung akibat snapshot dokumen"),
+            "2026-12-10",
+        );
+        assert!(up.is_empty(), "{up:?}");
+        // Masalah yang masih terbuka di kategori bug_fix tetap masalah.
+        let mut open = pf("rp", "bug_fix", "repoint_entity tidak memindahkan ProjectMeta");
+        open.category = "bug_fix".into();
+        assert!(is_problem_fact(&pf("k", "tidak memiliki", "jalur kurasi manual")));
+        // Masalah yang dimulai dan diselesaikan pada hari yang sama ditutup di hari itu.
+        open.object_text = "bug repoint_entity tidak memindahkan ProjectMeta".into();
+        open.valid_from = Some("2026-12-09".into());
+        let up = lifecycle_updates(&[open], &[], Some("Perbaikan repoint_entity memindahkan ProjectMeta"), "2026-12-09");
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].valid_to.as_deref(), Some("2026-12-09"));
+    }
+
+    #[test]
+    fn resolving_episode_needs_type_or_completed_non_plan_text() {
+        assert!(is_resolving_episode(Some("bugfix"), "apa saja"));
+        assert!(is_resolving_episode(Some("discovery"), "Implementasi Kurasi Manual Entitas"));
+        assert!(!is_resolving_episode(Some("discovery"), "Rencana perbaikan kurasi manual"));
+        assert!(!is_resolving_episode(None, "Kendala sinkronisasi entitas"));
+        assert!(!is_resolving_episode(Some("dead_end"), "Mencoba memperbaiki X lewat Y, gagal"));
     }
 
     fn find<'a>(v: &'a [Fact], id: &str) -> &'a Fact {

@@ -20,6 +20,9 @@ pub struct EpisodeRef {
     pub title: String,
     pub time: String,
     pub time_start: Option<String>,
+    /// Tanggal indeks ([`Episode::index_date`]): sama di semua tool.
+    #[serde(default)]
+    pub date: String,
     pub excerpt: String,
     #[serde(default)]
     pub obs_type: Option<String>,
@@ -37,6 +40,7 @@ impl From<&Episode> for EpisodeRef {
             title: e.title.clone(),
             time: e.time_label(),
             time_start: e.time_start.clone(),
+            date: e.index_date(),
             excerpt: if e.summary.is_empty() { e.text.chars().take(300).collect() } else { e.summary.clone() },
             obs_type: e.obs_type.clone(),
             project: e.project.clone(),
@@ -251,10 +255,40 @@ pub const PRINCIPLE_STRONG_MARGIN: f32 = 0.10;
 /// Prinsip yang skornya tertinggal lebih dari ini dari prinsip teratas dibuang.
 pub const PRINCIPLE_RELATIVE_GAP: f32 = 0.08;
 
+fn topic_stems(s: &str) -> HashSet<String> {
+    memory_core::text::content_tokens(s).iter().map(|w| memory_core::text::stem_word(w)).collect()
+}
+
 /// Jumlah token topik (tanpa stopword, di-stem) yang sama antara `query` dan `text`.
 pub fn lexical_hits(query: &str, text: &str) -> usize {
-    let stems = |s: &str| memory_core::text::content_tokens(s).iter().map(|w| memory_core::text::stem_word(w)).collect::<HashSet<String>>();
-    stems(query).intersection(&stems(text)).count()
+    topic_stems(query).intersection(&topic_stems(text)).count()
+}
+
+/// Stem yang muncul di lebih dari 5% teks (min. 3 teks) dari `texts`. Di kumpulan prinsip
+/// kata seperti "pengembangan", "sistem", atau "guna" ("kegunaan" ~ "penggunaan") ada di
+/// puluhan prinsip, sehingga kecocokan pada kata itu bukan bukti satu topik: dulu task
+/// "evaluasi kegunaan engram" memunculkan prinsip UI egui dan Android WebView karena "guna".
+pub fn common_stems<'a>(texts: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    let mut df: HashMap<String, usize> = HashMap::new();
+    let mut n = 0usize;
+    for t in texts {
+        n += 1;
+        for st in topic_stems(t) {
+            *df.entry(st).or_default() += 1;
+        }
+    }
+    let limit = (n / 20).max(3);
+    df.into_iter().filter(|(_, c)| *c > limit).map(|(st, _)| st).collect()
+}
+
+/// [`lexical_hits`] tanpa stem umum (`common`, lihat [`common_stems`]).
+pub fn rare_lexical_hits(query: &str, text: &str, common: &HashSet<String>) -> usize {
+    topic_stems(query).intersection(&topic_stems(text)).filter(|st| !common.contains(*st)).count()
+}
+
+/// Teks prinsip untuk pencocokan leksikal.
+pub fn principle_lexical_text(p: &memory_core::model::Principle) -> String {
+    format!("{} {}", p.statement, p.domain)
 }
 
 /// Saring prinsip berskor embedding. Semua pernyataan prinsip berpola sama ("Dalam
@@ -594,7 +628,7 @@ impl Retriever {
             }
             items.push(TimelineItem {
                 kind: "episode".into(),
-                date: e.time_start.clone().or(e.time_end.clone()),
+                date: Some(e.index_date()),
                 label: if e.title.is_empty() { e.text.chars().take(80).collect() } else { e.title.clone() },
                 id: e.id.clone(),
                 life_phase: e.life_phase.clone(),
@@ -671,7 +705,7 @@ impl Retriever {
             .iter()
             .map(|e| TimelineItem {
                 kind: "episode".into(),
-                date: Some(memory_core::time::local_day(&e.created_at)),
+                date: Some(e.index_date()),
                 label: if e.title.is_empty() { e.text.chars().take(80).collect() } else { e.title.clone() },
                 id: e.id.clone(),
                 life_phase: e.life_phase.clone(),
@@ -723,10 +757,13 @@ impl Retriever {
         if !ranked {
             return Ok(vec![]);
         }
+        let texts: Vec<String> = all.iter().map(|p| principle_lexical_text(&p.principle)).collect();
+        let common = common_stems(texts.iter().map(String::as_str));
         let scored = all
             .into_iter()
-            .map(|p| {
-                let hits = lexical_hits(situation, &format!("{} {}", p.principle.statement, p.principle.domain));
+            .zip(texts)
+            .map(|(p, text)| {
+                let hits = rare_lexical_hits(situation, &text, &common);
                 let c = p.relevance;
                 (p, c, hits)
             })
@@ -1318,7 +1355,7 @@ impl Retriever {
                 }
                 for ep in eps {
                     let r = EpisodeRef::from(ep);
-                    let date = r.time_start.as_deref().unwrap_or(&r.time);
+                    let date = r.date.as_str();
                     let proj_label = if label_project { ep.project.as_deref() } else { None };
                     if !push(&crate::index_line(&r.id, date, r.obs_type.as_deref(), proj_label, &r.title, r.approx_tokens), &mut ctx) {
                         break 'sections;
@@ -1501,6 +1538,42 @@ mod principle_filter_tests {
         assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec!["kuat"]);
         assert!(filter_principle_scores::<&str>(vec![("lemah", 0.30, 5)], 0.45).is_empty());
     }
+
+    #[test]
+    fn absence_claims_get_a_check_note_sooner() {
+        let fv = |statement: &str, from: &str| -> FactView {
+            serde_json::from_value(serde_json::json!({
+                "id": "f", "entity": "Engram", "statement": statement, "category": "arsitektur",
+                "valid_from": from, "valid_to": null, "current": true, "observed_at": from,
+                "status": "active", "confidence": 1.0, "time": "", "evidence": [], "superseded_by": null
+            }))
+            .unwrap()
+        };
+        let today = "2026-12-10";
+        assert_eq!(
+            freshness_note(&fv("Engram tidak memiliki jalur kurasi manual", "2026-11-30"), today),
+            " (klaim ketiadaan, 10 hari; cek kode)"
+        );
+        assert_eq!(freshness_note(&fv("Engram tidak memiliki jalur kurasi manual", "2026-12-09"), today), "");
+        assert_eq!(freshness_note(&fv("Engram memakai SurrealKV", "2026-11-30"), today), "");
+        assert_eq!(freshness_note(&fv("Engram memakai SurrealKV", "2026-10-01"), today), " (belum dicek, 70 hari)");
+    }
+
+    #[test]
+    fn common_principle_words_are_not_topic_matches() {
+        // Kasus nyata: task "evaluasi kegunaan engram untuk agen AI" cocok dengan prinsip UI egui,
+        // LIKE matching, dan Android WebView hanya lewat stem "guna" (kegunaan ~ penggunaan).
+        let mut corpus: Vec<String> = (0..40)
+            .map(|i| format!("Dalam pengembangan sistem modul{i}, ia membatasi penggunaan komponen berat demi stabilitas"))
+            .collect();
+        corpus.push("Dalam pengembangan UI, ia meninggalkan komponen bawaan dengan penggunaan egui Area".into());
+        corpus.push("Dalam pengembangan memori agen AI, ia menolak fakta usang di konteks agen".into());
+        let common = common_stems(corpus.iter().map(String::as_str));
+        let task = "evaluasi kegunaan engram untuk agen AI";
+        assert!(lexical_hits(task, &corpus[40]) > 0, "tanpa penyaring, 'guna' cocok");
+        assert_eq!(rare_lexical_hits(task, &corpus[40], &common), 0);
+        assert!(rare_lexical_hits(task, &corpus[41], &common) >= 1, "'agen' jarang: tetap dihitung");
+    }
 }
 
 /// Keputusan beserta episode & tanggal asalnya (untuk urutan, sitasi, dan dedup).
@@ -1532,17 +1605,23 @@ fn near_duplicate_decision(a: &Decision, b: &Decision) -> bool {
 
 /// Fakta yang belum pernah dicek dan berumur lebih dari ini diberi catatan umur.
 const UNVERIFIED_NOTE_DAYS: i64 = 30;
+/// Klaim ketiadaan ("tidak memiliki X") lebih cepat usang: diberi catatan setelah sekian hari.
+const ABSENCE_NOTE_DAYS: i64 = 3;
 
 /// Catatan kesegaran fakta untuk agent: " (dicek 2026-12-10)" bila pernah dipastikan lewat
-/// `feedback` useful, " (belum dicek, 45 hari)" bila sudah lama tidak dikonfirmasi; kosong selain itu.
+/// `feedback` useful; untuk klaim ketiadaan yang sudah beberapa hari " (klaim ketiadaan, 10 hari;
+/// cek kode)" karena fitur yang dulu belum ada sering sudah ditambahkan tanpa ada yang menutup
+/// faktanya (kasus "Engram tidak memiliki jalur kurasi manual" padahal curate.rs sudah ada);
+/// " (belum dicek, 45 hari)" bila sudah lama tidak dikonfirmasi; kosong selain itu.
 pub fn freshness_note(f: &FactView, today: &str) -> String {
     if let Some(v) = f.verified_at.as_deref().filter(|v| !v.is_empty()) {
         return format!(" (dicek {v})");
     }
     let parse = |s: &str| chrono::NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok();
     let since = f.valid_from.as_deref().and_then(parse).or_else(|| parse(&f.observed_at));
-    match (since, parse(today)) {
-        (Some(d), Some(t)) if (t - d).num_days() > UNVERIFIED_NOTE_DAYS => format!(" (belum dicek, {} hari)", (t - d).num_days()),
-        _ => String::new(),
+    let Some(age) = since.zip(parse(today)).map(|(d, t)| (t - d).num_days()) else { return String::new() };
+    if age >= ABSENCE_NOTE_DAYS && memory_core::text::is_absence_claim(&f.statement) {
+        return format!(" (klaim ketiadaan, {age} hari; cek kode)");
     }
+    if age > UNVERIFIED_NOTE_DAYS { format!(" (belum dicek, {age} hari)") } else { String::new() }
 }

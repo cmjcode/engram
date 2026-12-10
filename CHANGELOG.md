@@ -6,6 +6,30 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
 ## [Unreleased]
 
 ### Fixed
+- **Absence facts no longer outlive the feature that ends them.** "Engram has no manual curation path" stayed
+  current although `curate.rs` existed: the implementing episode was typed "discovery" and dated the same day.
+  Any episode whose title/summary reports a fix or implementation (not a plan) now resolves same-topic
+  problem/absence facts; `engram repair` breaks same-day ties by ingest time and skips facts from the resolver
+  itself. Closing never sets `valid_to` before `valid_from`. Absence claims older than 3 days and never
+  verified are marked "(klaim ketiadaan, N hari; cek kode)" in `project_context` and the SessionStart hook.
+- **Fix facts are not problem facts.** "bug_fix: retell_count no longer inflates" was closed by the same day's
+  bugfix episode because of the word "bug"; statements reporting a resolved state ("tidak lagi", "fixed")
+  stay current, and the `bug_fix` predicate label counts as neither problem nor fix.
+- **False "file no longer on disk" warnings.** Bare file names (`recall.rs`) and paths relative to a subfolder
+  (`memory-extract/src/review.rs`) are matched against every repo file (skipping `target/`, `node_modules/`, …).
+- **Irrelevant principles.** Topic words shared by more than 5% of principles ("pengembangan", "sistem", "guna"
+  from kegunaan/penggunaan) no longer count as topic matches in `project_context`, `principles` and `recall`.
+  The SessionStart hook shows no principles when embedding times out instead of the most confident ones.
+- **Recall noise.** Facts about the subject need their own topic match (the evidence bonus alone pulled in
+  "Pamungkas Jayuda memeriksa server engram"); project-scoped recall shows no dispositions unless asked
+  (`kinds=["disposition"]`), and long queries need two shared words for a disposition; other-project episodes
+  must score at least half of the best own-project hit; rollups over ~8k tokens are ranked slightly lower.
+- **Near-duplicate observations collapse** in the session index, `project_context` and `recall` (same session,
+  or same project and day, with mostly the same topic words). The session extractor is told to keep one fix in
+  one observation and to skip process trivia ("commit already existed").
+- **One date per episode everywhere.** The SessionStart hook showed the UTC ingest time (`created_at`) while
+  `project_context` showed the event date; all indexes now use `Episode::index_date` (event date, then
+  recorded date, then local ingest date; rollups as `2026-11-02..11-26`).
 - **`retell_count` no longer inflates (seen at 10,504).** Re-imported document snapshots ("Folder penting"
   updates) and agent-session turns on the same topic no longer count as retellings; only conversational and
   biographic sources do. `engram repair` recomputes inflated counts (compact rollups still count recursively).

@@ -15,7 +15,7 @@ use memory_store::repo::EpisodeFilter;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::reconcile::{RESOLVING_OBS_TYPES, is_problem_fact, lifecycle_updates, text_reports_resolution};
+use crate::reconcile::{is_problem_fact, is_resolving_episode, lifecycle_updates};
 use crate::{Pipeline, Result};
 
 /// Hasil `repair_memory`.
@@ -46,15 +46,42 @@ fn episode_day(e: &Episode) -> String {
 }
 
 fn is_resolver_episode(e: &Episode) -> bool {
-    match e.obs_type.as_deref().map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty()) {
-        Some(t) => RESOLVING_OBS_TYPES.contains(&t.as_str()),
-        None => text_reports_resolution(&format!("{} {}", e.title, e.summary)),
+    is_resolving_episode(e.obs_type.as_deref(), &format!("{} {}", e.title, e.summary))
+}
+
+/// Episode penyelesai untuk [`backfill_lifecycle`].
+#[derive(Debug, Clone, Default)]
+pub struct ResolverEp {
+    pub id: String,
+    /// Tanggal kejadian (ISO).
+    pub day: String,
+    /// Waktu masuk vault (RFC 3339): pemecah seri bila fakta dan penyelesai bertanggal sama.
+    pub created_at: String,
+    /// Judul + ringkasan.
+    pub text: String,
+}
+
+impl ResolverEp {
+    fn of(e: &Episode) -> Self {
+        Self { id: e.id.clone(), day: episode_day(e), created_at: e.created_at.clone(), text: format!("{} {}", e.title, e.summary) }
+    }
+
+    /// Fakta `f` terjadi sebelum penyelesai ini: hari lebih awal, atau hari sama tetapi fakta
+    /// lebih dulu masuk vault dan tidak berasal dari episode penyelesai itu sendiri. Dulu hanya
+    /// hari yang lebih awal yang dihitung, sehingga masalah dan implementasinya pada hari yang
+    /// sama (rencana pagi, implementasi sore) tidak pernah tertutup.
+    fn comes_after(&self, f: &Fact) -> bool {
+        let fd = fact_day(f);
+        fd < self.day
+            || (fd == self.day
+                && !f.created_at.is_empty()
+                && f.created_at < self.created_at
+                && !f.evidence.iter().any(|e| e.episode_id == self.id))
     }
 }
 
-/// Fakta berlaku yang ditutup oleh fakta lain atau episode penyelesai yang LEBIH BARU
-/// (`resolvers` = `(tanggal ISO, judul + ringkasan)`). Fungsi murni.
-pub fn backfill_lifecycle(facts: &[Fact], resolvers: &[(String, String)]) -> Vec<(Fact, &'static str)> {
+/// Fakta berlaku yang ditutup oleh fakta lain atau episode penyelesai yang LEBIH BARU. Fungsi murni.
+pub fn backfill_lifecycle(facts: &[Fact], resolvers: &[ResolverEp]) -> Vec<(Fact, &'static str)> {
     let mut closed: HashMap<String, (Fact, &'static str)> = HashMap::new();
     let mut by_day: Vec<&Fact> = facts.iter().filter(|f| f.status == FactStatus::Active).collect();
     by_day.sort_by_key(|f| fact_day(f));
@@ -71,16 +98,16 @@ pub fn backfill_lifecycle(facts: &[Fact], resolvers: &[(String, String)]) -> Vec
         }
     }
     // 2. Episode penyelesai yang lebih baru menutup masalah bertopik sama.
-    for (day, text) in resolvers {
+    for r in resolvers {
         let open: Vec<Fact> = by_day
             .iter()
-            .filter(|o| o.is_current() && is_problem_fact(o) && !closed.contains_key(&o.id) && fact_day(o) < *day)
+            .filter(|o| o.is_current() && is_problem_fact(o) && !closed.contains_key(&o.id) && r.comes_after(o))
             .map(|o| (*o).clone())
             .collect();
         if open.is_empty() {
             continue;
         }
-        for c in lifecycle_updates(&open, &[], Some(text), day) {
+        for c in lifecycle_updates(&open, &[], Some(&r.text), &r.day) {
             closed.entry(c.id.clone()).or_insert((c, "episode penyelesai"));
         }
     }
@@ -155,11 +182,11 @@ impl Pipeline {
             if list.len() < 2 && !has_problem {
                 continue;
             }
-            let resolvers: Vec<(String, String)> = if has_problem {
+            let resolvers: Vec<ResolverEp> = if has_problem {
                 let mut eps = self.store.episodes_mentioning(entity_id, RESOLVER_EPISODES_PER_ENTITY).await?;
                 eps.retain(|e| e.status == EpisodeStatus::Active && is_resolver_episode(e));
-                let mut r: Vec<(String, String)> = eps.iter().map(|e| (episode_day(e), format!("{} {}", e.title, e.summary))).collect();
-                r.sort();
+                let mut r: Vec<ResolverEp> = eps.iter().map(ResolverEp::of).collect();
+                r.sort_by(|a, b| (&a.day, &a.created_at).cmp(&(&b.day, &b.created_at)));
                 r
             } else {
                 vec![]
@@ -239,14 +266,48 @@ mod tests {
     #[test]
     fn problem_closed_only_by_later_resolver_with_topic() {
         let facts = vec![fact("p", "tidak memiliki", "tool annotations readOnlyHint destructiveHint", "2026-12-01")];
-        let early = vec![("2026-11-20".to_string(), "Menambahkan tool annotations readOnlyHint".to_string())];
+        let early = vec![res("e", "2026-11-20", "2026-11-20T10:00:00Z", "Menambahkan tool annotations readOnlyHint")];
         assert!(backfill_lifecycle(&facts, &early).is_empty(), "penyelesai lebih lama tidak menutup");
-        let other = vec![("2026-12-05".to_string(), "Memperbaiki ukuran output recall".to_string())];
+        let other = vec![res("o", "2026-12-05", "2026-12-05T10:00:00Z", "Memperbaiki ukuran output recall")];
         assert!(backfill_lifecycle(&facts, &other).is_empty(), "topik lain tidak menutup");
-        let fix = vec![("2026-12-05".to_string(), "Menambahkan tool annotations readOnlyHint pada MCP".to_string())];
+        let fix = vec![res("f", "2026-12-05", "2026-12-05T10:00:00Z", "Menambahkan tool annotations readOnlyHint pada MCP")];
         let out = backfill_lifecycle(&facts, &fix);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].1, "episode penyelesai");
+    }
+
+    fn res(id: &str, day: &str, created_at: &str, text: &str) -> ResolverEp {
+        ResolverEp { id: id.into(), day: day.into(), created_at: created_at.into(), text: text.into() }
+    }
+
+    #[test]
+    fn same_day_implementation_closes_absence_fact() {
+        // Kasus nyata ENGRAM 2026-11-30: pagi "belum punya jalur kurasi manual" (rencana), lalu
+        // episode temuan "Implementasi Kurasi Manual Entitas" hari yang sama. Fakta ketiadaan
+        // dulu tetap berlaku karena penyelesai harus bertanggal lebih baru dan jenisnya temuan.
+        let mut absent = fact("k", "tidak memiliki", "jalur kurasi manual", "2026-11-30");
+        absent.created_at = "2026-11-30T11:15:02Z".into();
+        absent.evidence = vec![memory_core::model::Evidence { episode_id: "plan".into(), quote: String::new() }];
+        let mut e: Episode = serde_json::from_value(serde_json::json!({
+            "id": "impl", "subject": "s", "source_id": "x", "text": "", "obs_type": "discovery",
+            "title": "Implementasi Kurasi Manual Entitas LLM-MEMORY (ENGRAM)",
+            "summary": "mengimplementasikan modul curate.rs dengan endpoint API dan MCP tool",
+            "observed_at": "2026-11-30", "created_at": "2026-12-09T09:01:21Z"
+        }))
+        .unwrap();
+        assert!(is_resolver_episode(&e));
+        let out = backfill_lifecycle(std::slice::from_ref(&absent), &[ResolverEp::of(&e)]);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].0.valid_to.as_deref(), Some("2026-11-30"), "tidak boleh ditutup sebelum mulai");
+        // Episode rencana sendiri (bertanggal sama, berisi "Rencana Perbaikan") bukan penyelesai.
+        e.title = "Kendala Kurasi Manual dan Rencana Perbaikan LLM-MEMORY".into();
+        e.summary = "belum memiliki jalur kurasi manual".into();
+        assert!(!is_resolver_episode(&e));
+        // Fakta yang berasal dari episode penyelesai itu sendiri tidak ditutup olehnya.
+        let mut own = absent.clone();
+        own.evidence = vec![memory_core::model::Evidence { episode_id: "impl2".into(), quote: String::new() }];
+        let r = res("impl2", "2026-11-30", "2026-12-09T09:01:21Z", "Implementasi kurasi manual jalur baru");
+        assert!(backfill_lifecycle(&[own], &[r]).is_empty());
     }
 
     #[test]

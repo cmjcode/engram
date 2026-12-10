@@ -746,14 +746,10 @@ impl Pipeline {
         }
 
         // Siklus hidup lintas kategori: versi lama & masalah yang sudah diselesaikan ditutup.
-        // Penyelesai: episode bugfix/fitur/perubahan, atau episode tanpa jenis (mis. dari `remember`)
-        // yang judul/ringkasannya melaporkan perbaikan.
+        // Penyelesai: episode bugfix/fitur/perubahan/refactor, atau episode jenis lain (temuan,
+        // tanpa jenis dari `remember`) yang judul/ringkasannya melaporkan perbaikan/implementasi.
         let resolver_text = format!("{} {}", ext.title, ext.summary);
-        let resolver = match ext.obs_type.as_deref().map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty()) {
-            Some(t) => crate::reconcile::RESOLVING_OBS_TYPES.contains(&t.as_str()),
-            None => crate::reconcile::text_reports_resolution(&resolver_text),
-        }
-        .then_some(resolver_text);
+        let resolver = crate::reconcile::is_resolving_episode(ext.obs_type.as_deref(), &resolver_text).then_some(resolver_text);
         actions.extend(self.lifecycle_actions(&actions, &res, resolver.as_deref(), &iso(observed_date)).await?);
 
         // Keputusan, kutipan, sinyal sifat: hanya kutipan yang ada di teks.

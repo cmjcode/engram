@@ -67,6 +67,9 @@ pub struct EpisodeHit {
     pub excerpt: String,
     pub time: String,
     pub time_start: Option<String>,
+    /// Tanggal indeks ([`Episode::index_date`]): sama di semua tool.
+    #[serde(default)]
+    pub date: String,
     pub life_phase: Option<String>,
     #[serde(default)]
     pub project: Option<String>,
@@ -219,6 +222,34 @@ fn disposition_score(query_toks: &HashSet<String>, normalized_query: &str, d: &D
         return 1.0;
     }
     overlap(query_toks, &format!("{} {}", d.label, d.description))
+}
+
+/// Token query yang muncul di label/deskripsi disposisi.
+fn disposition_hits(query_toks: &HashSet<String>, d: &Disposition) -> usize {
+    let t: HashSet<String> = tokens(&format!("{} {}", d.label, d.description)).into_iter().collect();
+    query_toks.iter().filter(|q| t.contains(*q)).count()
+}
+
+/// Query panjang (≥ 4 token topik) butuh ≥ 2 token sama: satu kata bersama bukan topik yang sama.
+fn min_disposition_hits(query_tokens: usize) -> usize {
+    if query_tokens >= 4 { 2 } else { 1 }
+}
+
+/// Episode di atas ukuran ini (perkiraan token penuh) dianggap rollup raksasa.
+const GIANT_EPISODE_TOKENS: usize = 8_000;
+/// Kecocokan topik minimum untuk fakta yang entitasnya subjek sendiri.
+const SELF_FACT_MIN_TOPIC: f32 = 0.2;
+/// Episode proyek lain (bukan grup) dalam recall berlingkup proyek harus berskor setidaknya
+/// sebesar ini relatif terhadap episode proyek itu yang terbaik.
+const FOREIGN_MIN_RELATIVE: f32 = 0.5;
+
+/// Recall berlingkup proyek: buang episode proyek lain yang skornya jauh di bawah episode
+/// proyek ini yang terbaik (dulu rollup VOLTUNES 38 ribu token masuk indeks query ENGRAM).
+/// `hits` sudah urut skor menurun. Episode tanpa proyek dan episode grup tidak disentuh.
+fn prune_foreign_hits(hits: &mut Vec<EpisodeHit>) {
+    let own = |h: &EpisodeHit| h.via.iter().any(|v| v == "project" || v == "group");
+    let Some(best_own) = hits.iter().find(|h| own(h)).map(|h| h.score) else { return };
+    hits.retain(|h| own(h) || h.project.is_none() || h.score >= best_own * FOREIGN_MIN_RELATIVE);
 }
 
 /// Kecocokan kata sederhana antara query dan teks (0..1).
@@ -452,6 +483,9 @@ impl Retriever {
             // Niat waktu ("sesi terakhir", "kemarin", "latest"): episode baru naik tajam,
             // tanpa ini episode 2026-11-02 mengalahkan episode hari ini untuk "perbaikan terakhir".
             let recency_mult = if recent_intent { recency_boost(&episode_day_of(e), &reference) } else { 1.0 };
+            // Rollup raksasa (puluhan ribu token) cocok dengan hampir semua query lewat fulltext/graf
+            // dan mahal bila diambil; turunkan sedikit agar episode spesifik menang bila setara.
+            let size_mult = if e.approx_tokens() > GIANT_EPISODE_TOKENS { 0.75 } else { 1.0 };
 
             hits.push(EpisodeHit {
                 id: e.id.clone(),
@@ -460,6 +494,7 @@ impl Retriever {
                 excerpt: truncate_chars(&e.text, 600),
                 time: e.time_label(),
                 time_start: e.time_start.clone(),
+                date: e.index_date(),
                 life_phase: e.life_phase.clone(),
                 project: e.project.clone(),
                 obs_type: e.obs_type.clone(),
@@ -470,12 +505,29 @@ impl Retriever {
                     * (0.75 + 0.5 * e.importance)
                     * proj_boost
                     * rerank_mult
-                    * recency_mult,
+                    * recency_mult
+                    * size_mult,
                 via,
             });
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-        hits.truncate(limit);
+        if want_project.is_some() {
+            prune_foreign_hits(&mut hits);
+        }
+        // Dua observasi kembar (satu perbaikan dicatat dari dua giliran sesi) cukup sekali.
+        let mut kept: Vec<EpisodeHit> = Vec::with_capacity(hits.len().min(limit));
+        for h in hits {
+            if kept.len() >= limit {
+                break;
+            }
+            let dup = by_id
+                .get(h.id.as_str())
+                .is_some_and(|e| kept.iter().any(|k| by_id.get(k.id.as_str()).is_some_and(|ke| crate::near_duplicate_episode(ke, e))));
+            if !dup {
+                kept.push(h);
+            }
+        }
+        let mut hits = kept;
 
         // 3. Fakta: ambil secara batch, skor hibrida (stem/trigram + bukti episode), dan isolasi per proyek bila diminta.
         // Tanpa stopword: "dan"/"cara" di query tidak boleh dihitung sebagai kecocokan topik.
@@ -540,11 +592,20 @@ impl Retriever {
                     continue;
                 }
                 let text = format!("{} {} {}", f.predicate, f.object_text, f.category.replace('_', " "));
-                let mut s = overlap(&qtoks, &text).max(semantic_text_similarity(&q.query, &text));
+                let topic = overlap(&qtoks, &text).max(semantic_text_similarity(&q.query, &text));
+                let about_self = self_id.as_deref() == Some(f.entity_id.as_str());
+                // Fakta tentang subjek sendiri ("Pamungkas Jayuda memeriksa server engram") ikut
+                // setiap kali buktinya berasal dari episode teratas, walau tidak menyangkut
+                // pertanyaannya. Untuk subjek, wajib ada kecocokan topik sendiri.
+                if about_self && topic < SELF_FACT_MIN_TOPIC {
+                    continue;
+                }
+                let mut s = topic;
                 if f.evidence.iter().any(|e| top_eps.contains(e.episode_id.as_str())) {
                     s += 0.5;
                 }
-                if named.contains(f.entity_id.as_str()) || f.object_entity.as_deref().is_some_and(|o| named.contains(o)) {
+                let names_entity = |id: &str| named.contains(id) && self_id.as_deref() != Some(id);
+                if names_entity(&f.entity_id) || f.object_entity.as_deref().is_some_and(names_entity) {
                     s += 0.3;
                 }
                 if s >= 0.3 {
@@ -611,11 +672,14 @@ impl Retriever {
                         .embed_cached(&all.iter().map(|p| memory_core::text::principle_core(&p.statement).to_string()).collect::<Vec<_>>())
                         .await
                 {
+                    let common = crate::tools::common_stems(
+                        all.iter().map(crate::tools::principle_lexical_text).collect::<Vec<_>>().iter().map(String::as_str),
+                    );
                     let scored: Vec<(Principle, f32, usize)> = all
                         .into_iter()
                         .zip(vecs)
                         .map(|(p, v)| {
-                            let hits = crate::tools::lexical_hits(&q.query, &format!("{} {}", p.statement, p.domain));
+                            let hits = crate::tools::rare_lexical_hits(&q.query, &crate::tools::principle_lexical_text(&p), &common);
                             (p, cosine(&v, qv), hits)
                         })
                         .collect();
@@ -639,7 +703,10 @@ impl Retriever {
             }
         }
         let mut dispositions = Vec::new();
-        if q.wants("disposition") {
+        // Sifat subjek melengkapi pertanyaan tentang orangnya, bukan pencarian teknis berlingkup
+        // proyek: di sana satu kata yang kebetulan sama ("diperbaiki") memunculkan sifat acak.
+        let explicit_dispositions = q.kinds.iter().any(|k| k == "disposition");
+        if q.wants("disposition") && (want_project.is_none() || explicit_dispositions) {
             let nq = normalize(&q.query);
             let mut scored: Vec<(Disposition, f32)> = Vec::new();
             for d in self.store.list_dispositions(&q.subject).await? {
@@ -648,7 +715,7 @@ impl Retriever {
                     continue;
                 }
                 let score = disposition_score(&qtoks, &nq, &d);
-                if score >= LEXICAL_MIN_OVERLAP {
+                if score >= LEXICAL_MIN_OVERLAP && (score >= 1.0 || disposition_hits(&qtoks, &d) >= min_disposition_hits(qtoks.len())) {
                     scored.push((d, score));
                 }
             }
@@ -714,6 +781,46 @@ mod unit {
         assert_eq!(disposition_score(&content_tokens(q), &normalize(q), &d), 1.0);
         let q = "build tes lolos";
         assert!(disposition_score(&content_tokens(q), &normalize(q), &d) >= LEXICAL_MIN_OVERLAP);
+    }
+
+    #[test]
+    fn single_shared_word_does_not_make_long_query_match_disposition() {
+        let q = "kenapa retell_count menggelembung dan bagaimana diperbaiki";
+        let d = disposition("ketelitian dalam keamanan", "Subjek memastikan kredensial diperbaiki dan diuji otomatis.");
+        let toks = content_tokens(q);
+        assert!(disposition_hits(&toks, &d) < min_disposition_hits(toks.len()));
+    }
+
+    fn hit(id: &str, project: Option<&str>, via: &[&str], score: f32) -> EpisodeHit {
+        EpisodeHit {
+            id: id.into(),
+            title: String::new(),
+            summary: String::new(),
+            excerpt: String::new(),
+            time: String::new(),
+            time_start: None,
+            date: String::new(),
+            life_phase: None,
+            project: project.map(str::to_string),
+            obs_type: None,
+            retell_count: 0,
+            approx_tokens: 0,
+            score,
+            via: via.iter().map(|v| v.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn foreign_project_hits_must_be_close_to_best_own_hit() {
+        let mut hits = vec![
+            hit("own", Some("ENGRAM"), &["project", "fulltext"], 1.0),
+            hit("strong-foreign", Some("VOLTUNES"), &["fulltext"], 0.6),
+            hit("weak-foreign", Some("VOLTUNES"), &["fulltext"], 0.3),
+            hit("no-project", None, &["vector"], 0.1),
+            hit("group", Some("SIBLING"), &["group"], 0.05),
+        ];
+        prune_foreign_hits(&mut hits);
+        assert_eq!(hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), vec!["own", "strong-foreign", "no-project", "group"]);
     }
 
     #[test]

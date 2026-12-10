@@ -79,7 +79,7 @@ fn render(p: &Parts<'_>, plan: Plan) -> String {
     if plan.sessions > 0 && !p.summaries.is_empty() {
         out.push_str("\n## Sesi terakhir\n");
         for e in p.summaries.iter().take(plan.sessions) {
-            let date = memory_core::time::local_day(&e.created_at);
+            let date = e.index_date();
             out.push_str(&format!("- ep:{} | {date} | {}\n", e.id, if e.title.is_empty() { "(ringkasan sesi)" } else { &e.title }));
             if plan.session_excerpt > 0 {
                 for line in truncate_chars(&e.text, plan.session_excerpt).lines().filter(|l| !l.trim().is_empty()) {
@@ -97,8 +97,9 @@ fn render(p: &Parts<'_>, plan: Plan) -> String {
     }
     if plan.facts > 0 && !p.facts.is_empty() {
         out.push_str("\n## Fakta arsitektur yang berlaku\n");
+        let today = memory_core::time::today_iso();
         for f in p.facts.iter().take(plan.facts) {
-            out.push_str(&format!("- {}\n", f.statement));
+            out.push_str(&format!("- {}{}\n", f.statement, crate::tools::freshness_note(f, &today)));
         }
     }
     if plan.principles > 0 && !p.principles.is_empty() {
@@ -122,14 +123,7 @@ fn render(p: &Parts<'_>, plan: Plan) -> String {
             out.push('\n');
             for e in eps.iter().take(n) {
                 let proj = if p.project.is_none() { e.project.as_deref() } else { None };
-                out.push_str(&index_line(
-                    &e.id,
-                    &e.created_at.chars().take(16).collect::<String>().replace('T', " "),
-                    e.obs_type.as_deref(),
-                    proj,
-                    &e.title,
-                    e.approx_tokens(),
-                ));
+                out.push_str(&index_line(&e.id, &e.index_date(), e.obs_type.as_deref(), proj, &e.title, e.approx_tokens()));
                 out.push('\n');
             }
         }
@@ -219,15 +213,17 @@ impl Retriever {
         let princ_fut = async {
             match project {
                 // Relevansi butuh embedding. Konteks awal sesi dibatasi waktu oleh hook (client
-                // ~2,5 detik), jadi bila embedding lambat pakai urutan keyakinan, maks. 2.
+                // ~2,5 detik), jadi bila embedding lambat bagian prinsip dikosongkan: prinsip
+                // berurutan keyakinan tanpa relevansi (UI egui, pakan broiler) di proyek lain
+                // hanya memakan token dan menyesatkan.
                 Some(p) => {
                     let ranked =
                         tokio::time::timeout(std::time::Duration::from_millis(1200), self.relevant_principles(subject, p, 3)).await;
                     let views = match ranked {
                         Ok(r) => r?,
                         Err(_) => {
-                            tracing::warn!("embedding prinsip melewati batas waktu; konteks awal sesi memakai urutan keyakinan");
-                            crate::dedup_principles(self.principles(subject, None).await?, 2)
+                            tracing::warn!("embedding prinsip melewati batas waktu; konteks awal sesi tanpa prinsip");
+                            vec![]
                         }
                     };
                     Ok::<_, crate::RetrieveError>(views.into_iter().map(|v| v.principle).collect::<Vec<_>>())
@@ -349,7 +345,7 @@ impl Retriever {
             let changed = if e.files_modified.iter().any(|f| path.ends_with(f.as_str()) || f.ends_with(path)) { " [diubah]" } else { "" };
             out.push_str(&format!(
                 "{}{changed}\n",
-                index_line(&e.id, &memory_core::time::local_day(&e.created_at), e.obs_type.as_deref(), None, &e.title, e.approx_tokens())
+                index_line(&e.id, &e.index_date(), e.obs_type.as_deref(), None, &e.title, e.approx_tokens())
             ));
         }
         Ok(Some(crate::fit_text(&out, max_chars.clamp(300, 10_000))))
