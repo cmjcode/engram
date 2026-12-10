@@ -6,9 +6,9 @@ use memory_llm::ChatRequest;
 use memory_llm::mock::last_user;
 use serde_json::{Value, json};
 
+use crate::Pipeline;
 use crate::ingest::IngestDoc;
 use crate::testkit::pipeline_with;
-use crate::Pipeline;
 
 fn units(user: &str) -> Vec<(usize, String)> {
     user.lines()
@@ -47,13 +47,37 @@ fn llm(req: &ChatRequest) -> memory_llm::Result<String> {
                                   "facts": [], "kin": [], "decisions": [], "quotes": [], "trait_signals": [], "emotions": []});
             let facts = out["facts"].as_array_mut().unwrap();
             if text.contains("Partai A") {
-                facts.push(fact("Budi", "mendukung", "Partai A", "afiliasi_politik", "preference", json!({"kind": "age", "age": 20}), "saya pendukung Partai A"));
+                facts.push(fact(
+                    "Budi",
+                    "mendukung",
+                    "Partai A",
+                    "afiliasi_politik",
+                    "preference",
+                    json!({"kind": "age", "age": 20}),
+                    "saya pendukung Partai A",
+                ));
             }
             if text.contains("Partai B") {
-                facts.push(fact("Budi", "mendukung", "Partai B", "afiliasi_politik", "preference", json!({"kind": "age", "age": 40}), "saya pindah mendukung Partai B"));
+                facts.push(fact(
+                    "Budi",
+                    "mendukung",
+                    "Partai B",
+                    "afiliasi_politik",
+                    "preference",
+                    json!({"kind": "age", "age": 40}),
+                    "saya pindah mendukung Partai B",
+                ));
             }
             if text.contains("karangan") {
-                facts.push(fact("Budi", "tinggal di", "Paris", "tempat_tinggal", "fact", json!({"kind": "unknown"}), "saya tinggal di Paris sejak lahir"));
+                facts.push(fact(
+                    "Budi",
+                    "tinggal di",
+                    "Paris",
+                    "tempat_tinggal",
+                    "fact",
+                    json!({"kind": "unknown"}),
+                    "saya tinggal di Paris sejak lahir",
+                ));
             }
             if text.contains("Pakde Karno") {
                 out["entities"].as_array_mut().unwrap().push(json!({"name": "Pakde Karno", "kind": "person", "aliases": ["Karno"]}));
@@ -62,17 +86,17 @@ fn llm(req: &ChatRequest) -> memory_llm::Result<String> {
                 out["entities"].as_array_mut().unwrap().push(json!({"name": "Pakde", "kind": "person"}));
             }
             if text.contains("karyawan") {
-                out["decisions"] = json!([{"situation": "usaha rugi", "action": "gaji karyawan dulu", "quote": "karyawan tetap digaji dulu"}]);
-                out["trait_signals"] = json!([{"label": "peduli tim", "kind": "value", "polarity": 1, "quote": "karyawan tetap digaji dulu"}]);
+                out["decisions"] =
+                    json!([{"situation": "usaha rugi", "action": "gaji karyawan dulu", "quote": "karyawan tetap digaji dulu"}]);
+                out["trait_signals"] =
+                    json!([{"label": "peduli tim", "kind": "value", "polarity": 1, "quote": "karyawan tetap digaji dulu"}]);
             }
             Ok(out.to_string())
         }
         "same_entity" => Ok(json!({"same": false, "confidence": 0.2}).to_string()),
         "compact_episodes" => {
-            let ids: Vec<String> = user
-                .lines()
-                .filter_map(|l| l.strip_prefix('[')?.split_once(']').map(|(id, _)| id.to_string()))
-                .collect();
+            let ids: Vec<String> =
+                user.lines().filter_map(|l| l.strip_prefix('[')?.split_once(']').map(|(id, _)| id.to_string())).collect();
             Ok(json!({
                 "rollups": [{
                     "episode_ids": ids,
@@ -97,10 +121,8 @@ async fn setup() -> (Pipeline, tempfile::TempDir) {
 }
 
 async fn ingest(p: &Pipeline, kind: SourceKind, text: &str) -> Source {
-    let out = p
-        .ingest(IngestDoc { subject: "budi".into(), kind, title: "t".into(), text: text.into(), ..Default::default() })
-        .await
-        .unwrap();
+    let out =
+        p.ingest(IngestDoc { subject: "budi".into(), kind, title: "t".into(), text: text.into(), ..Default::default() }).await.unwrap();
     p.process_source(&out.source.id, out.job_id.as_deref()).await.unwrap();
     p.store.get_source(&out.source.id).await.unwrap().unwrap()
 }
@@ -145,7 +167,15 @@ async fn rerun_is_idempotent() {
     assert_eq!(before.episodes, after.episodes);
     assert_eq!(before.facts, after.facts);
     // Ingest teks yang sama = duplikat, tidak ada job baru.
-    let dup = p.ingest(IngestDoc { subject: "budi".into(), kind: SourceKind::Interview, text: "Waktu umur 20 saya pendukung Partai A dan aktif di organisasi pemuda kampung.".into(), ..Default::default() }).await.unwrap();
+    let dup = p
+        .ingest(IngestDoc {
+            subject: "budi".into(),
+            kind: SourceKind::Interview,
+            text: "Waktu umur 20 saya pendukung Partai A dan aktif di organisasi pemuda kampung.".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert!(dup.duplicate && dup.job_id.is_none());
 }
 
@@ -171,7 +201,12 @@ async fn retold_story_links_to_canonical_and_strengthens_fact() {
 #[tokio::test]
 async fn chat_noise_never_becomes_episode() {
     let (p, _d) = setup().await;
-    let src = ingest(&p, SourceKind::Chat, "[2024-01-01 08:00] Budi: oke sip\n[2024-01-01 08:01] Ani: wkwk oke\n[2024-01-01 08:02] IKLAN promo pulsa murah").await;
+    let src = ingest(
+        &p,
+        SourceKind::Chat,
+        "[2024-01-01 08:00] Budi: oke sip\n[2024-01-01 08:01] Ani: wkwk oke\n[2024-01-01 08:02] IKLAN promo pulsa murah",
+    )
+    .await;
     assert_eq!(src.status, SourceStatus::Skipped);
     assert_eq!(src.stats.episodes, 0);
     assert_eq!(src.stats.not_about_subject, 1);
@@ -206,7 +241,12 @@ async fn fabricated_quotes_are_rejected() {
 #[tokio::test]
 async fn decisions_and_trait_signals_keep_only_supported_quotes() {
     let (p, _d) = setup().await;
-    ingest(&p, SourceKind::Interview, "Waktu usaha rugi besar, saya bilang karyawan tetap digaji dulu, baru saya hitung kerugian saya sendiri.").await;
+    ingest(
+        &p,
+        SourceKind::Interview,
+        "Waktu usaha rugi besar, saya bilang karyawan tetap digaji dulu, baru saya hitung kerugian saya sendiri.",
+    )
+    .await;
     let eps = p.store.list_episodes("budi", &Default::default()).await.unwrap();
     assert_eq!(eps[0].decisions.len(), 1);
     assert_eq!(eps[0].trait_signals.len(), 1);
@@ -322,18 +362,9 @@ async fn compact_rolls_up_episodes_and_compacts_facts_non_destructively() {
         evidence: vec![Evidence { episode_id: all_eps[1].id.clone(), quote: "proyek Tabular".into() }],
         ..f_keep.clone()
     };
-    let f_old = Fact {
-        id: "f_old".into(),
-        predicate: "mengerjakan".into(),
-        object_text: "migrasi awal".into(),
-        ..f_keep.clone()
-    };
-    let f_noise = Fact {
-        id: "f_noise".into(),
-        predicate: "sedang menjalankan".into(),
-        object_text: "kompilasi Gradle".into(),
-        ..f_keep.clone()
-    };
+    let f_old = Fact { id: "f_old".into(), predicate: "mengerjakan".into(), object_text: "migrasi awal".into(), ..f_keep.clone() };
+    let f_noise =
+        Fact { id: "f_noise".into(), predicate: "sedang menjalankan".into(), object_text: "kompilasi Gradle".into(), ..f_keep.clone() };
     for f in [&f_keep, &f_dup, &f_old, &f_noise] {
         p.store.put_fact(f).await.unwrap();
     }
@@ -403,21 +434,9 @@ async fn technical_entities_never_become_person_merge_reviews_and_auto_sanitize(
         created_at: "2026-01-01T00:00:00Z".into(),
         ..Default::default()
     };
-    let e2 = Entity {
-        id: "ent_project".into(),
-        name: "BACKEND/api-trans-project".into(),
-        ..e1.clone()
-    };
-    let e3 = Entity {
-        id: "ent_file".into(),
-        name: "total_value_formulation_test.go pada BACKEND/api-data-warehouse".into(),
-        ..e1.clone()
-    };
-    let e4 = Entity {
-        id: "ent_dw".into(),
-        name: "BACKEND/api-data-warehouse".into(),
-        ..e1.clone()
-    };
+    let e2 = Entity { id: "ent_project".into(), name: "BACKEND/api-trans-project".into(), ..e1.clone() };
+    let e3 = Entity { id: "ent_file".into(), name: "total_value_formulation_test.go pada BACKEND/api-data-warehouse".into(), ..e1.clone() };
+    let e4 = Entity { id: "ent_dw".into(), name: "BACKEND/api-data-warehouse".into(), ..e1.clone() };
     for e in [&e1, &e2, &e3, &e4] {
         p.store.put_entity(e, None).await.unwrap();
     }
@@ -528,7 +547,14 @@ async fn manual_entity_merge_moves_facts_renames_dedups_and_merges_project_meta(
     on_from.object_text = "Go".into();
     p.store.put_fact(&on_from).await.unwrap();
     p.store
-        .put_project_meta(&ProjectMeta::build("budi", "FoxLogger", Some("gitlab.com/FOXLOGGER"), "catatan foxlogger", &["FOX".into()], None))
+        .put_project_meta(&ProjectMeta::build(
+            "budi",
+            "FoxLogger",
+            Some("gitlab.com/FOXLOGGER"),
+            "catatan foxlogger",
+            &["FOX".into()],
+            None,
+        ))
         .await
         .unwrap();
 
@@ -785,7 +811,13 @@ async fn self_entity_always_survives_a_name_merge() {
 async fn create_is_unique_and_duplicate_groups_can_be_merged() {
     use crate::curate::{EditStatus, EntityCreate};
     let (p, _d) = setup().await;
-    let o = p.create_entity("budi", &EntityCreate { name: "FOX".into(), kind: EntityKind::Project, aliases: vec!["FoxLogger".into()], ..Default::default() }).await.unwrap();
+    let o = p
+        .create_entity(
+            "budi",
+            &EntityCreate { name: "FOX".into(), kind: EntityKind::Project, aliases: vec!["FoxLogger".into()], ..Default::default() },
+        )
+        .await
+        .unwrap();
     assert_eq!(o.status, EditStatus::Created);
     let fox = o.entity.unwrap();
     // Nama yang sama (beda huruf) atau alias yang sama -> pemilik yang ada.

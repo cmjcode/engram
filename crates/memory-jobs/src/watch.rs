@@ -229,10 +229,7 @@ pub struct TreeDiff {
 
 impl TreeDiff {
     pub fn has_changes(&self) -> bool {
-        self.initial
-            || !self.added.is_empty()
-            || !self.modified.is_empty()
-            || !self.removed.is_empty()
+        self.initial || !self.added.is_empty() || !self.modified.is_empty() || !self.removed.is_empty()
     }
 }
 
@@ -272,10 +269,7 @@ fn watch_file_path(vault: &Vault) -> PathBuf {
 }
 
 fn load_store(vault: &Vault) -> WatchStore {
-    std::fs::read(watch_file_path(vault))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    std::fs::read(watch_file_path(vault)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 fn save_store(vault: &Vault, st: &WatchStore) -> Result<()> {
@@ -293,10 +287,7 @@ fn save_store(vault: &Vault, st: &WatchStore) -> Result<()> {
 /// Daftar semua folder penting (opsional disaring per subjek).
 pub fn list_folders(vault: &Vault, subject: Option<&str>) -> Vec<WatchedFolder> {
     let st = load_store(vault);
-    st.folders
-        .into_iter()
-        .filter(|f| subject.is_none_or(|s| f.subject == s))
-        .collect()
+    st.folders.into_iter().filter(|f| subject.is_none_or(|s| f.subject == s)).collect()
 }
 
 /// Status folder penting untuk satu subjek (atau semua bila `None`) beserta deteksi `agy` CLI.
@@ -312,63 +303,30 @@ pub fn status(rt: &Runtime, subject: Option<&str>) -> WatchStatus {
 
 /// Tambahkan folder penting baru untuk `subject`. Bila path yang sama sudah terdaftar
 /// untuk subjek tersebut, mengembalikan entri yang sudah ada (dan mengaktifkannya kembali).
-pub fn add_folder(
-    vault: &Vault,
-    subject: &str,
-    path: &Path,
-    label: Option<&str>,
-) -> Result<WatchedFolder> {
+pub fn add_folder(vault: &Vault, subject: &str, path: &Path, label: Option<&str>) -> Result<WatchedFolder> {
     if !is_valid_id(subject) {
-        return Err(JobError::Invalid(format!(
-            "id subjek tidak valid: {subject}"
-        )));
+        return Err(JobError::Invalid(format!("id subjek tidak valid: {subject}")));
     }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::path::absolute(path)?
-    };
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::path::absolute(path)? };
     if !abs.exists() {
-        return Err(JobError::Invalid(format!(
-            "folder tidak ditemukan: {}",
-            abs.display()
-        )));
+        return Err(JobError::Invalid(format!("folder tidak ditemukan: {}", abs.display())));
     }
     if !abs.is_dir() {
-        return Err(JobError::Invalid(format!(
-            "bukan folder: {}",
-            abs.display()
-        )));
+        return Err(JobError::Invalid(format!("bukan folder: {}", abs.display())));
     }
     let canon = abs.canonicalize().unwrap_or(abs);
-    let vault_canon = vault
-        .root()
-        .canonicalize()
-        .unwrap_or_else(|_| vault.root().to_path_buf());
+    let vault_canon = vault.root().canonicalize().unwrap_or_else(|_| vault.root().to_path_buf());
     if canon.starts_with(&vault_canon) || vault_canon.starts_with(&canon) {
-        return Err(JobError::Invalid(
-            "folder penting tidak boleh berada di dalam vault (atau sebaliknya)".into(),
-        ));
+        return Err(JobError::Invalid("folder penting tidak boleh berada di dalam vault (atau sebaliknya)".into()));
     }
 
     let id = det_id(&["watch", subject, &canon.to_string_lossy()]);
-    let default_label = canon
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| canon.display().to_string());
-    let chosen_label = label
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&default_label)
-        .to_string();
+    let default_label =
+        canon.file_name().map(|n| n.to_string_lossy().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| canon.display().to_string());
+    let chosen_label = label.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_label).to_string();
 
     let mut st = load_store(vault);
-    if let Some(existing) = st
-        .folders
-        .iter_mut()
-        .find(|f| f.id == id || (f.subject == subject && f.path == canon))
-    {
+    if let Some(existing) = st.folders.iter_mut().find(|f| f.id == id || (f.subject == subject && f.path == canon)) {
         existing.enabled = true;
         if label.is_some_and(|l| !l.trim().is_empty()) {
             existing.label = chosen_label;
@@ -396,17 +354,9 @@ pub fn add_folder(
 pub fn remove_folder(vault: &Vault, id_or_path: &str) -> Result<bool> {
     let mut st = load_store(vault);
     let probe_path = Path::new(id_or_path);
-    let canon = if probe_path.exists() {
-        probe_path.canonicalize().ok()
-    } else {
-        std::path::absolute(probe_path).ok()
-    };
+    let canon = if probe_path.exists() { probe_path.canonicalize().ok() } else { std::path::absolute(probe_path).ok() };
     let before = st.folders.len();
-    st.folders.retain(|f| {
-        f.id != id_or_path
-            && f.path.to_string_lossy() != id_or_path
-            && canon.as_ref().is_none_or(|c| &f.path != c)
-    });
+    st.folders.retain(|f| f.id != id_or_path && f.path.to_string_lossy() != id_or_path && canon.as_ref().is_none_or(|c| &f.path != c));
     let removed = st.folders.len() < before;
     if removed {
         save_store(vault, &st)?;
@@ -417,16 +367,10 @@ pub fn remove_folder(vault: &Vault, id_or_path: &str) -> Result<bool> {
 pub fn get_folder(vault: &Vault, id_or_path: &str) -> Option<WatchedFolder> {
     let st = load_store(vault);
     let probe_path = Path::new(id_or_path);
-    let canon = if probe_path.exists() {
-        probe_path.canonicalize().ok()
-    } else {
-        std::path::absolute(probe_path).ok()
-    };
-    st.folders.into_iter().find(|f| {
-        f.id == id_or_path
-            || f.path.to_string_lossy() == id_or_path
-            || canon.as_ref().is_some_and(|c| &f.path == c)
-    })
+    let canon = if probe_path.exists() { probe_path.canonicalize().ok() } else { std::path::absolute(probe_path).ok() };
+    st.folders
+        .into_iter()
+        .find(|f| f.id == id_or_path || f.path.to_string_lossy() == id_or_path || canon.as_ref().is_some_and(|c| &f.path == c))
 }
 
 fn update_folder(vault: &Vault, folder: &WatchedFolder) -> Result<()> {
@@ -441,30 +385,21 @@ fn update_folder(vault: &Vault, folder: &WatchedFolder) -> Result<()> {
 // ---------------------------------------------------------------- pemindaian pohon berkas
 
 fn is_ignored_dir(name: &str) -> bool {
-    name.starts_with('.')
-        || name.starts_with('~')
-        || name.ends_with("-vendor")
-        || IGNORED_DIRS.contains(&name)
+    name.starts_with('.') || name.starts_with('~') || name.ends_with("-vendor") || IGNORED_DIRS.contains(&name)
 }
 
 fn is_ignored_file(path: &Path, name: &str) -> bool {
     if name.starts_with('.') || name.starts_with('~') || IGNORED_FILES.contains(&name) {
         return true;
     }
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     IGNORED_EXTS.contains(&ext.as_str())
 }
 
 /// Pindai seluruh berkas teks/kode/dokumen yang relevan di bawah `root`.
 pub fn scan_folder_tree(root: &Path, min_age_secs: u64) -> Result<TreeSnapshot> {
     if !root.is_dir() {
-        return Err(JobError::Invalid(format!(
-            "folder tidak bisa diakses: {}",
-            root.display()
-        )));
+        return Err(JobError::Invalid(format!("folder tidak bisa diakses: {}", root.display())));
     }
     let mut snap = TreeSnapshot::default();
     let now = SystemTime::now();
@@ -527,22 +462,11 @@ fn strip_unit<'a>(rel: &'a str, unit: &str) -> &'a str {
     if unit.is_empty() { rel } else { rel.strip_prefix(unit).map(|r| r.trim_start_matches('/')).unwrap_or(rel) }
 }
 
-fn walk_dir(
-    root: &Path,
-    cur: &Path,
-    min_age_secs: u64,
-    now: SystemTime,
-    snap: &mut TreeSnapshot,
-) -> Result<()> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(cur)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+fn walk_dir(root: &Path, cur: &Path, min_age_secs: u64, now: SystemTime, snap: &mut TreeSnapshot) -> Result<()> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(cur)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
     entries.sort();
     for p in entries {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
@@ -558,11 +482,7 @@ fn walk_dir(
                 continue;
             }
             if min_age_secs > 0
-                && meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| now.duration_since(m).ok())
-                    .is_some_and(|age| age.as_secs() < min_age_secs)
+                && meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age.as_secs() < min_age_secs)
             {
                 snap.settling = true;
             }
@@ -576,37 +496,18 @@ fn walk_dir(
             let Ok(rel_path) = p.strip_prefix(root) else {
                 continue;
             };
-            let rel = rel_path
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
+            let rel = rel_path.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
             let hash = blake3::hash(&bytes).to_hex().to_string();
-            snap.files.insert(
-                rel,
-                WatchedFile {
-                    hash,
-                    size: meta.len(),
-                },
-            );
+            snap.files.insert(rel, WatchedFile { hash, size: meta.len() });
         }
     }
     Ok(())
 }
 
 /// Hitung perbedaan antara berkas yang tersimpan di `prev` dan snapshot `cur`.
-pub fn diff_trees(
-    prev_hash: Option<&str>,
-    prev: &BTreeMap<String, WatchedFile>,
-    cur: &TreeSnapshot,
-) -> TreeDiff {
+pub fn diff_trees(prev_hash: Option<&str>, prev: &BTreeMap<String, WatchedFile>, cur: &TreeSnapshot) -> TreeDiff {
     if prev_hash.is_none() {
-        return TreeDiff {
-            initial: true,
-            added: cur.files.keys().cloned().collect(),
-            modified: vec![],
-            removed: vec![],
-        };
+        return TreeDiff { initial: true, added: cur.files.keys().cloned().collect(), modified: vec![], removed: vec![] };
     }
     if prev_hash == Some(cur.tree_hash.as_str()) {
         return TreeDiff::default();
@@ -626,24 +527,14 @@ pub fn diff_trees(
             removed.push(k.clone());
         }
     }
-    TreeDiff {
-        initial: false,
-        added,
-        modified,
-        removed,
-    }
+    TreeDiff { initial: false, added, modified, removed }
 }
 
 // ---------------------------------------------------------------- agy CLI
 
 fn search_paths() -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    if let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-    {
+    let mut v: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from) {
         v.extend([
             home.join(".local/bin"),
             home.join(".antigravity/bin"),
@@ -653,10 +544,7 @@ fn search_paths() -> Vec<PathBuf> {
             home.join(".cargo/bin"),
         ]);
     }
-    v.extend([
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ]);
+    v.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
     v
 }
 
@@ -669,15 +557,8 @@ pub fn find_agy_cli() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let names: &[&str] = if cfg!(windows) {
-        &["agy.exe", "agy.cmd"]
-    } else {
-        &["agy"]
-    };
-    search_paths()
-        .into_iter()
-        .flat_map(|d| names.iter().map(move |n| d.join(n)))
-        .find(|p| p.is_file())
+    let names: &[&str] = if cfg!(windows) { &["agy.exe", "agy.cmd"] } else { &["agy"] };
+    search_paths().into_iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
 /// Susun cuplikan berkas utama atau berkas yang berubah untuk disertakan di prompt `agy`.
@@ -688,11 +569,7 @@ fn collect_file_excerpts(root: &Path, rel_paths: &[String], max_chars: usize) ->
         let low = p.to_lowercase();
         if low.starts_with("readme") || low.ends_with("/readme.md") {
             0
-        } else if low.ends_with(".md")
-            || low.ends_with(".txt")
-            || low.ends_with(".toml")
-            || low.ends_with("package.json")
-        {
+        } else if low.ends_with(".md") || low.ends_with(".txt") || low.ends_with(".toml") || low.ends_with("package.json") {
             1
         } else {
             2
@@ -719,12 +596,7 @@ fn collect_file_excerpts(root: &Path, rel_paths: &[String], max_chars: usize) ->
     out
 }
 
-fn build_agy_prompt(
-    subject_name: &str,
-    folder: &WatchedFolder,
-    snap: &TreeSnapshot,
-    diff: &TreeDiff,
-) -> String {
+fn build_agy_prompt(subject_name: &str, folder: &WatchedFolder, snap: &TreeSnapshot, diff: &TreeDiff) -> String {
     let file_list: Vec<String> = snap.files.keys().take(200).cloned().collect();
     let tree_preview = file_list.join("\n- ");
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
@@ -757,8 +629,7 @@ fn build_agy_prompt(
         if changed_files.is_empty() {
             changed_files.extend(snap.files.keys().take(20).cloned());
         }
-        let excerpts =
-            collect_file_excerpts(&folder.path, &changed_files, MAX_PROMPT_EXCERPT_CHARS);
+        let excerpts = collect_file_excerpts(&folder.path, &changed_files, MAX_PROMPT_EXCERPT_CHARS);
         let prev_summary = folder.last_summary.as_deref().unwrap_or("-");
         format!(
             "Kamu adalah agen pembaru konteks untuk sistem memori Engram.\n\
@@ -781,54 +652,28 @@ fn build_agy_prompt(
             label = folder.label,
             path = folder.path.display(),
             n_add = diff.added.len(),
-            added = if diff.added.is_empty() {
-                "-".into()
-            } else {
-                diff.added.join(", ")
-            },
+            added = if diff.added.is_empty() { "-".into() } else { diff.added.join(", ") },
             n_mod = diff.modified.len(),
-            modified = if diff.modified.is_empty() {
-                "-".into()
-            } else {
-                diff.modified.join(", ")
-            },
+            modified = if diff.modified.is_empty() { "-".into() } else { diff.modified.join(", ") },
             n_rem = diff.removed.len(),
-            removed = if diff.removed.is_empty() {
-                "-".into()
-            } else {
-                diff.removed.join(", ")
-            },
+            removed = if diff.removed.is_empty() { "-".into() } else { diff.removed.join(", ") },
             total = snap.files.len(),
         )
     }
 }
 
 /// Panggil `agy` CLI untuk membaca folder dan menghasilkan teks konteks memori.
-pub async fn run_agy_context(
-    subject_name: &str,
-    folder: &WatchedFolder,
-    snap: &TreeSnapshot,
-    diff: &TreeDiff,
-) -> Result<String> {
+pub async fn run_agy_context(subject_name: &str, folder: &WatchedFolder, snap: &TreeSnapshot, diff: &TreeDiff) -> Result<String> {
     let bin = find_agy_cli().ok_or_else(|| {
-        JobError::Invalid(
-            "CLI `agy` tidak ditemukan. Pastikan Antigravity CLI (`agy`) terpasang di PATH atau ~/.local/bin/agy".into(),
-        )
+        JobError::Invalid("CLI `agy` tidak ditemukan. Pastikan Antigravity CLI (`agy`) terpasang di PATH atau ~/.local/bin/agy".into())
     })?;
     let prompt = build_agy_prompt(subject_name, folder, snap, diff);
     let print_arg = format!("--print={prompt}");
-    let path_env =
-        std::env::join_paths(search_paths()).map_err(|e| JobError::Invalid(e.to_string()))?;
+    let path_env = std::env::join_paths(search_paths()).map_err(|e| JobError::Invalid(e.to_string()))?;
 
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.current_dir(&folder.path)
-        .args([
-            "--add-dir",
-            &folder.path.to_string_lossy(),
-            "--disable-slash-commands",
-            "--dangerously-skip-permissions",
-            &print_arg,
-        ])
+        .args(["--add-dir", &folder.path.to_string_lossy(), "--disable-slash-commands", "--dangerously-skip-permissions", &print_arg])
         .env("PATH", &path_env)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -841,29 +686,19 @@ pub async fn run_agy_context(
 
     let out = tokio::time::timeout(Duration::from_secs(AGY_TIMEOUT_SECS), cmd.output())
         .await
-        .map_err(|_| {
-            JobError::Invalid(format!(
-                "agy CLI tidak selesai dalam {AGY_TIMEOUT_SECS} detik"
-            ))
-        })?
+        .map_err(|_| JobError::Invalid(format!("agy CLI tidak selesai dalam {AGY_TIMEOUT_SECS} detik")))?
         .map_err(JobError::Io)?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(JobError::Invalid(format!(
-            "agy CLI gagal ({}): {}",
-            out.status,
-            truncate_chars(&detail, 400)
-        )));
+        return Err(JobError::Invalid(format!("agy CLI gagal ({}): {}", out.status, truncate_chars(&detail, 400))));
     }
 
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() {
-        return Err(JobError::Invalid(
-            "agy CLI mengembalikan keluaran kosong".into(),
-        ));
+        return Err(JobError::Invalid("agy CLI mengembalikan keluaran kosong".into()));
     }
     Ok(text)
 }
@@ -872,35 +707,17 @@ pub async fn run_agy_context(
 
 /// Periksa satu folder penting: bila ada perubahan (atau `force == true`), ambil konteksnya
 /// lewat `agy` CLI lalu ingest ke pipeline memori Engram.
-pub async fn scan_one(
-    rt: &Runtime,
-    id_or_path: &str,
-    force: bool,
-    min_age_secs: u64,
-) -> Result<FolderScanOutcome> {
-    let _guard = rt
-        .watch_lock
-        .try_lock()
-        .map_err(|_| JobError::Invalid("pemindaian folder penting sedang berjalan".into()))?;
+pub async fn scan_one(rt: &Runtime, id_or_path: &str, force: bool, min_age_secs: u64) -> Result<FolderScanOutcome> {
+    let _guard = rt.watch_lock.try_lock().map_err(|_| JobError::Invalid("pemindaian folder penting sedang berjalan".into()))?;
     scan_one_locked(rt, id_or_path, force, min_age_secs).await
 }
 
-async fn scan_one_locked(
-    rt: &Runtime,
-    id_or_path: &str,
-    force: bool,
-    min_age_secs: u64,
-) -> Result<FolderScanOutcome> {
-    let mut folder = get_folder(&rt.vault, id_or_path).ok_or_else(|| {
-        JobError::Invalid(format!("folder penting tidak ditemukan: {id_or_path}"))
-    })?;
+async fn scan_one_locked(rt: &Runtime, id_or_path: &str, force: bool, min_age_secs: u64) -> Result<FolderScanOutcome> {
+    let mut folder =
+        get_folder(&rt.vault, id_or_path).ok_or_else(|| JobError::Invalid(format!("folder penting tidak ditemukan: {id_or_path}")))?;
 
-    let mut outcome = FolderScanOutcome {
-        folder_id: folder.id.clone(),
-        label: folder.label.clone(),
-        path: folder.path.clone(),
-        ..Default::default()
-    };
+    let mut outcome =
+        FolderScanOutcome { folder_id: folder.id.clone(), label: folder.label.clone(), path: folder.path.clone(), ..Default::default() };
 
     let folder_path = folder.path.clone();
     let min_age = if force { 0 } else { min_age_secs };
@@ -964,10 +781,8 @@ async fn scan_one_locked(
     if roots.is_empty() || !roots.iter().any(String::is_empty) {
         roots.push(String::new());
     }
-    let root_project = memory_core::project::detect_project(&folder.path)
-        .filter(|p| p.from_git)
-        .map(|p| p.name)
-        .unwrap_or_else(|| folder.label.clone());
+    let root_project =
+        memory_core::project::detect_project(&folder.path).filter(|p| p.from_git).map(|p| p.name).unwrap_or_else(|| folder.label.clone());
     let multi_repo = roots.iter().any(|r| !r.is_empty());
 
     let mut units: BTreeMap<String, (TreeSnapshot, TreeDiff)> = BTreeMap::new();
@@ -1005,11 +820,7 @@ async fn scan_one_locked(
         if !sub_diff.has_changes() || sub_snap.files.is_empty() {
             continue;
         }
-        let project = if u.is_empty() {
-            root_project.clone()
-        } else {
-            u.rsplit('/').next().unwrap_or(u).to_string()
-        };
+        let project = if u.is_empty() { root_project.clone() } else { u.rsplit('/').next().unwrap_or(u).to_string() };
         let unit_folder = WatchedFolder {
             path: folder.path.join(u),
             label: if u.is_empty() { folder.label.clone() } else { project.clone() },
@@ -1124,12 +935,7 @@ async fn tag_project_group(rt: &Runtime, subject: &str, project: &str, group: &s
 }
 
 /// Pindai semua folder penting yang aktif (opsional disaring per subjek).
-pub async fn scan_all(
-    rt: &Runtime,
-    subject: Option<&str>,
-    force: bool,
-    min_age_secs: u64,
-) -> Result<Vec<FolderScanOutcome>> {
+pub async fn scan_all(rt: &Runtime, subject: Option<&str>, force: bool, min_age_secs: u64) -> Result<Vec<FolderScanOutcome>> {
     let _guard = match rt.watch_lock.try_lock() {
         Ok(g) => g,
         Err(_) => return Ok(vec![]),
@@ -1235,9 +1041,7 @@ fn parse_agy_review_json(raw: &str) -> Vec<AgyReviewDecisionRaw> {
 }
 
 async fn run_agy_review(subject_name: &str, items_block: &str, work_dir: &Path) -> Result<Vec<AgyReviewDecisionRaw>> {
-    let bin = find_agy_cli().ok_or_else(|| {
-        JobError::Invalid("CLI `agy` tidak ditemukan di PATH atau ~/.local/bin/agy".into())
-    })?;
+    let bin = find_agy_cli().ok_or_else(|| JobError::Invalid("CLI `agy` tidak ditemukan di PATH atau ~/.local/bin/agy".into()))?;
     let prompt = format!(
         "Kamu adalah kurator memori otomatis untuk sistem Engram milik subjek **{subject_name}**.\n\
         Tugasmu adalah meninjau dan memutuskan daftar item Review berikut secara akurat.\n\n\
@@ -1264,16 +1068,11 @@ async fn run_agy_review(subject_name: &str, items_block: &str, work_dir: &Path) 
         DAFTAR ITEM REVIEW:\n{items_block}"
     );
     let print_arg = format!("--print={prompt}");
-    let path_env =
-        std::env::join_paths(search_paths()).map_err(|e| JobError::Invalid(e.to_string()))?;
+    let path_env = std::env::join_paths(search_paths()).map_err(|e| JobError::Invalid(e.to_string()))?;
 
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.current_dir(work_dir)
-        .args([
-            "--disable-slash-commands",
-            "--dangerously-skip-permissions",
-            &print_arg,
-        ])
+        .args(["--disable-slash-commands", "--dangerously-skip-permissions", &print_arg])
         .env("PATH", &path_env)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -1286,125 +1085,70 @@ async fn run_agy_review(subject_name: &str, items_block: &str, work_dir: &Path) 
 
     let out = tokio::time::timeout(Duration::from_secs(AGY_REVIEW_TIMEOUT_SECS), cmd.output())
         .await
-        .map_err(|_| {
-            JobError::Invalid(format!(
-                "agy CLI review tidak selesai dalam {AGY_REVIEW_TIMEOUT_SECS} detik"
-            ))
-        })?
+        .map_err(|_| JobError::Invalid(format!("agy CLI review tidak selesai dalam {AGY_REVIEW_TIMEOUT_SECS} detik")))?
         .map_err(JobError::Io)?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(JobError::Invalid(format!(
-            "agy CLI review gagal ({}): {}",
-            out.status,
-            truncate_chars(&detail, 300)
-        )));
+        return Err(JobError::Invalid(format!("agy CLI review gagal ({}): {}", out.status, truncate_chars(&detail, 300))));
     }
 
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let parsed = parse_agy_review_json(&text);
     if parsed.is_empty() {
-        return Err(JobError::Invalid(format!(
-            "agy CLI tidak mengembalikan JSON keputusan yang valid: {}",
-            truncate_chars(&text, 240)
-        )));
+        return Err(JobError::Invalid(format!("agy CLI tidak mengembalikan JSON keputusan yang valid: {}", truncate_chars(&text, 240))));
     }
     Ok(parsed)
 }
 
-fn fallback_decision(
-    r: &ReviewItem,
-    old_fact: Option<&Fact>,
-    new_fact: Option<&Fact>,
-    agy_tag: bool,
-) -> (ReviewDecision, String) {
+fn fallback_decision(r: &ReviewItem, old_fact: Option<&Fact>, new_fact: Option<&Fact>, agy_tag: bool) -> (ReviewDecision, String) {
     let prefix = if agy_tag { "[agy]" } else { "[auto]" };
     match r.kind {
         ReviewKind::Conflict => {
             if let (Some(old), Some(new)) = (old_fact, new_fact) {
-                if is_non_exclusive_category(&old.category)
-                    || is_non_exclusive_category(&new.category)
-                    || old.predicate != new.predicate
-                {
+                if is_non_exclusive_category(&old.category) || is_non_exclusive_category(&new.category) || old.predicate != new.predicate {
                     return (
                         ReviewDecision::KeepBoth,
-                        format!(
-                            "{prefix} Kedua fakta '{}' dapat berlaku berdampingan (bukan atribut tunggal eksklusif)",
-                            old.category
-                        ),
+                        format!("{prefix} Kedua fakta '{}' dapat berlaku berdampingan (bukan atribut tunggal eksklusif)", old.category),
                     );
                 }
                 if new.confidence >= old.confidence {
-                    return (
-                        ReviewDecision::Approve,
-                        format!("{prefix} Fakta baru memperbarui fakta lama"),
-                    );
+                    return (ReviewDecision::Approve, format!("{prefix} Fakta baru memperbarui fakta lama"));
                 }
-                return (
-                    ReviewDecision::Reject,
-                    format!("{prefix} Fakta lama dipertahankan karena keyakinan lebih tinggi"),
-                );
+                return (ReviewDecision::Reject, format!("{prefix} Fakta lama dipertahankan karena keyakinan lebih tinggi"));
             }
-            (
-                ReviewDecision::KeepBoth,
-                format!("{prefix} Kedua fakta disimpan berdampingan"),
-            )
+            (ReviewDecision::KeepBoth, format!("{prefix} Kedua fakta disimpan berdampingan"))
         }
-        ReviewKind::EntityMerge => (
-            ReviewDecision::Reject,
-            format!("{prefix} Dikonfirmasi sebagai dua entitas terpisah"),
-        ),
+        ReviewKind::EntityMerge => (ReviewDecision::Reject, format!("{prefix} Dikonfirmasi sebagai dua entitas terpisah")),
         ReviewKind::Quarantine => {
             let quote = r.payload["quote"].as_str().unwrap_or("").trim();
             if !quote.is_empty() {
-                (
-                    ReviewDecision::Approve,
-                    format!("{prefix} Fakta didukung kutipan bukti"),
-                )
+                (ReviewDecision::Approve, format!("{prefix} Fakta didukung kutipan bukti"))
             } else {
-                (
-                    ReviewDecision::Reject,
-                    format!("{prefix} Fakta tanpa kutipan bukti ditolak"),
-                )
+                (ReviewDecision::Reject, format!("{prefix} Fakta tanpa kutipan bukti ditolak"))
             }
         }
         ReviewKind::GrayZone => {
             let imp = r.payload["importance"].as_f64().unwrap_or(0.0);
             if imp >= 0.48 {
-                (
-                    ReviewDecision::Approve,
-                    format!("{prefix} Segmen cukup bermakna untuk diangkat menjadi episode"),
-                )
+                (ReviewDecision::Approve, format!("{prefix} Segmen cukup bermakna untuk diangkat menjadi episode"))
             } else {
-                (
-                    ReviewDecision::Reject,
-                    format!("{prefix} Segmen dibiarkan di working memory"),
-                )
+                (ReviewDecision::Reject, format!("{prefix} Segmen dibiarkan di working memory"))
             }
         }
-        ReviewKind::Reflective => (
-            ReviewDecision::Approve,
-            format!("{prefix} Prinsip/disposisi dikonfirmasi aktif"),
-        ),
+        ReviewKind::Reflective => (ReviewDecision::Approve, format!("{prefix} Prinsip/disposisi dikonfirmasi aktif")),
         // Tidak pernah sampai ke sini (disaring sebelum resolusi otomatis); bila sampai,
         // pilih yang aman: kandidat pelajaran tidak disetujui tanpa manusia.
-        ReviewKind::LessonCandidate => (
-            ReviewDecision::Reject,
-            format!("{prefix} Kandidat pelajaran butuh keputusan manusia"),
-        ),
+        ReviewKind::LessonCandidate => (ReviewDecision::Reject, format!("{prefix} Kandidat pelajaran butuh keputusan manusia")),
     }
 }
 
 /// Jalankan review otomatis terhadap semua item `ReviewStatus::Open` milik `subject`
 /// menggunakan `agy` CLI (serta aturan sanitasi entitas teknis & fallback cerdas).
 pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport> {
-    let _guard = rt
-        .review_lock
-        .try_lock()
-        .map_err(|_| JobError::Invalid("review otomatis sedang berjalan".into()))?;
+    let _guard = rt.review_lock.try_lock().map_err(|_| JobError::Invalid("review otomatis sedang berjalan".into()))?;
 
     let agy_bin = find_agy_cli();
     let mut report = AutoReviewReport {
@@ -1414,34 +1158,23 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
         ..Default::default()
     };
 
-    let (_, dismissed) = rt
-        .pipeline
-        .sanitize_technical_entities(subject)
-        .await
-        .unwrap_or((0, 0));
+    let (_, dismissed) = rt.pipeline.sanitize_technical_entities(subject).await.unwrap_or((0, 0));
     if dismissed > 0 {
         report.total_open += dismissed;
         report.resolved += dismissed;
         report.rejected += dismissed;
     }
 
-    let open = rt
-        .store
-        .list_reviews(subject, ReviewStatus::Open, None, 500)
-        .await?;
+    let open = rt.store.list_reviews(subject, ReviewStatus::Open, None, 500).await?;
     // Kandidat pelajaran adalah gerbang review manusia: resolusi otomatis melewatinya.
-    let open: Vec<ReviewItem> = open
-        .into_iter()
-        .filter(|r| r.kind != ReviewKind::LessonCandidate)
-        .collect();
+    let open: Vec<ReviewItem> = open.into_iter().filter(|r| r.kind != ReviewKind::LessonCandidate).collect();
     report.total_open += open.len() as u32;
     if open.is_empty() {
         return Ok(report);
     }
 
     let subject_obj = rt.pipeline.ensure_subject(subject, None).await?;
-    let mut entity_names: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut entity_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     struct PreparedReview {
         item: ReviewItem,
@@ -1455,26 +1188,10 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
         match r.kind {
             ReviewKind::LessonCandidate => continue,
             ReviewKind::Conflict => {
-                let old_id = r.payload["existing"]
-                    .as_str()
-                    .or_else(|| r.payload["old"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let new_id = r.payload["new"]
-                    .as_str()
-                    .or_else(|| r.payload["incoming"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let old_f = if !old_id.is_empty() {
-                    rt.store.get_fact(&old_id).await?
-                } else {
-                    None
-                };
-                let new_f = if !new_id.is_empty() {
-                    rt.store.get_fact(&new_id).await?
-                } else {
-                    None
-                };
+                let old_id = r.payload["existing"].as_str().or_else(|| r.payload["old"].as_str()).unwrap_or("").to_string();
+                let new_id = r.payload["new"].as_str().or_else(|| r.payload["incoming"].as_str()).unwrap_or("").to_string();
+                let old_f = if !old_id.is_empty() { rt.store.get_fact(&old_id).await? } else { None };
+                let new_f = if !new_id.is_empty() { rt.store.get_fact(&new_id).await? } else { None };
                 let (Some(old), Some(new)) = (old_f, new_f) else {
                     // Fakta sudah tidak ada; tutup item review yatim.
                     r.status = ReviewStatus::Rejected;
@@ -1488,26 +1205,13 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
                 let ent_name = match entity_names.get(&old.entity_id) {
                     Some(n) => n.clone(),
                     None => {
-                        let n = rt
-                            .store
-                            .resolve_entity(&old.entity_id)
-                            .await?
-                            .map(|e| e.name)
-                            .unwrap_or_else(|| subject_obj.name.clone());
+                        let n = rt.store.resolve_entity(&old.entity_id).await?.map(|e| e.name).unwrap_or_else(|| subject_obj.name.clone());
                         entity_names.insert(old.entity_id.clone(), n.clone());
                         n
                     }
                 };
-                let old_quote = old
-                    .evidence
-                    .first()
-                    .map(|e| truncate_chars(&e.quote, 220))
-                    .unwrap_or_default();
-                let new_quote = new
-                    .evidence
-                    .first()
-                    .map(|e| truncate_chars(&e.quote, 220))
-                    .unwrap_or_default();
+                let old_quote = old.evidence.first().map(|e| truncate_chars(&e.quote, 220)).unwrap_or_default();
+                let new_quote = new.evidence.first().map(|e| truncate_chars(&e.quote, 220)).unwrap_or_default();
                 let desc = format!(
                     "- review_id: {}\n  jenis: conflict (entitas: \"{}\", kategori: \"{}\")\n  ringkasan: {}\n  fakta_lama: \"{} {} {}\" (waktu: {}, sejak: {}, bukti: \"{}\")\n  fakta_baru: \"{} {} {}\" (waktu: {}, sejak: {}, bukti: \"{}\")",
                     r.id,
@@ -1527,26 +1231,13 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
                     new.valid_from.as_deref().unwrap_or("?"),
                     new_quote,
                 );
-                prepared.push(PreparedReview {
-                    item: r,
-                    old_fact: Some(old),
-                    new_fact: Some(new),
-                    prompt_desc: desc,
-                });
+                prepared.push(PreparedReview { item: r, old_fact: Some(old), new_fact: Some(new), prompt_desc: desc });
             }
             ReviewKind::EntityMerge => {
                 let new_id = r.payload["new"].as_str().unwrap_or("");
                 let ex_id = r.payload["existing"].as_str().unwrap_or("");
-                let ea = if !new_id.is_empty() {
-                    rt.store.get_entity(new_id).await?
-                } else {
-                    None
-                };
-                let eb = if !ex_id.is_empty() {
-                    rt.store.get_entity(ex_id).await?
-                } else {
-                    None
-                };
+                let ea = if !new_id.is_empty() { rt.store.get_entity(new_id).await? } else { None };
+                let eb = if !ex_id.is_empty() { rt.store.get_entity(ex_id).await? } else { None };
                 let (Some(a), Some(b)) = (ea, eb) else {
                     r.status = ReviewStatus::Rejected;
                     r.note = Some("[auto] Ditutup karena salah satu entitas sudah tidak ada".into());
@@ -1560,12 +1251,7 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
                     "- review_id: {}\n  jenis: entity_merge\n  ringkasan: {}\n  entitas_baru: \"{}\" (jenis: {:?}, alias: {:?}, deskripsi: \"{}\")\n  entitas_lama: \"{}\" (jenis: {:?}, alias: {:?}, deskripsi: \"{}\")",
                     r.id, r.summary, a.name, a.kind, a.aliases, a.description, b.name, b.kind, b.aliases, b.description
                 );
-                prepared.push(PreparedReview {
-                    item: r,
-                    old_fact: None,
-                    new_fact: None,
-                    prompt_desc: desc,
-                });
+                prepared.push(PreparedReview { item: r, old_fact: None, new_fact: None, prompt_desc: desc });
             }
             ReviewKind::Quarantine => {
                 let quote = r.payload["quote"].as_str().unwrap_or("");
@@ -1575,12 +1261,7 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
                     r.summary,
                     truncate_chars(quote, 300)
                 );
-                prepared.push(PreparedReview {
-                    item: r,
-                    old_fact: None,
-                    new_fact: None,
-                    prompt_desc: desc,
-                });
+                prepared.push(PreparedReview { item: r, old_fact: None, new_fact: None, prompt_desc: desc });
             }
             ReviewKind::GrayZone => {
                 let txt = r.payload["text"].as_str().unwrap_or("");
@@ -1590,48 +1271,26 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
                     r.summary,
                     truncate_chars(txt, 400)
                 );
-                prepared.push(PreparedReview {
-                    item: r,
-                    old_fact: None,
-                    new_fact: None,
-                    prompt_desc: desc,
-                });
+                prepared.push(PreparedReview { item: r, old_fact: None, new_fact: None, prompt_desc: desc });
             }
             ReviewKind::Reflective => {
-                let desc = format!(
-                    "- review_id: {}\n  jenis: reflective\n  ringkasan: {}",
-                    r.id, r.summary
-                );
-                prepared.push(PreparedReview {
-                    item: r,
-                    old_fact: None,
-                    new_fact: None,
-                    prompt_desc: desc,
-                });
+                let desc = format!("- review_id: {}\n  jenis: reflective\n  ringkasan: {}", r.id, r.summary);
+                prepared.push(PreparedReview { item: r, old_fact: None, new_fact: None, prompt_desc: desc });
             }
         }
     }
 
     for chunk in prepared.chunks(AGY_REVIEW_BATCH_SIZE) {
-        let block = chunk
-            .iter()
-            .map(|p| p.prompt_desc.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let block = chunk.iter().map(|p| p.prompt_desc.as_str()).collect::<Vec<_>>().join("\n\n");
 
-        let mut agy_map: std::collections::HashMap<String, (ReviewDecision, String)> =
-            std::collections::HashMap::new();
+        let mut agy_map: std::collections::HashMap<String, (ReviewDecision, String)> = std::collections::HashMap::new();
 
         if report.agy_used {
             match run_agy_review(&subject_obj.name, &block, rt.vault.root()).await {
                 Ok(raw_list) => {
                     for d in raw_list {
                         if let Some(parsed_dec) = parse_decision_str(&d.decision) {
-                            let mut note = d
-                                .note
-                                .unwrap_or_else(|| "Direview otomatis oleh agy CLI".into())
-                                .trim()
-                                .to_string();
+                            let mut note = d.note.unwrap_or_else(|| "Direview otomatis oleh agy CLI".into()).trim().to_string();
                             if !note.starts_with("[agy]") {
                                 note = format!("[agy] {note}");
                             }
@@ -1648,18 +1307,9 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
 
         for p in chunk {
             let (dec, note) = agy_map.remove(&p.item.id).unwrap_or_else(|| {
-                fallback_decision(
-                    &p.item,
-                    p.old_fact.as_ref(),
-                    p.new_fact.as_ref(),
-                    report.agy_used && report.error.is_none(),
-                )
+                fallback_decision(&p.item, p.old_fact.as_ref(), p.new_fact.as_ref(), report.agy_used && report.error.is_none())
             });
-            match rt
-                .pipeline
-                .resolve_review(&p.item.id, dec, Some(note.clone()))
-                .await
-            {
+            match rt.pipeline.resolve_review(&p.item.id, dec, Some(note.clone())).await {
                 Ok(_) => {
                     report.resolved += 1;
                     match dec {
@@ -1688,9 +1338,9 @@ pub async fn auto_review(rt: &Runtime, subject: &str) -> Result<AutoReviewReport
 #[cfg(test)]
 mod tests {
     use super::*;
+    use memory_core::MemoryConfig;
     use memory_core::model::{Evidence, Fact, FactKind, FactStatus, ReviewItem, ReviewKind, ReviewStatus};
     use memory_core::time::TimeRef;
-    use memory_core::MemoryConfig;
     use memory_llm::HashEmbedder;
     use memory_llm::mock::ScriptedLlm;
     use memory_store::Store;
@@ -1713,11 +1363,7 @@ mod tests {
         std::fs::write(root.join("gambar.png"), [0x89u8, 0x50, 0x00]).unwrap();
 
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(
-            root.join("README.md"),
-            "# Proyek Penting\nCatatan arsitektur.",
-        )
-        .unwrap();
+        std::fs::write(root.join("README.md"), "# Proyek Penting\nCatatan arsitektur.").unwrap();
         std::fs::write(root.join("src/lib.rs"), "pub fn halo() {}").unwrap();
 
         let snap1 = scan_folder_tree(root, 0).unwrap();
@@ -1734,11 +1380,7 @@ mod tests {
         assert!(!d_same.has_changes());
 
         // Ubah satu berkas, tambah satu berkas, hapus satu berkas.
-        std::fs::write(
-            root.join("README.md"),
-            "# Proyek Penting v2\nFitur baru ditambahkan.",
-        )
-        .unwrap();
+        std::fs::write(root.join("README.md"), "# Proyek Penting v2\nFitur baru ditambahkan.").unwrap();
         std::fs::write(root.join("catatan.txt"), "Keputusan penting hari ini.").unwrap();
         std::fs::remove_file(root.join("src/lib.rs")).unwrap();
 
@@ -1760,11 +1402,7 @@ mod tests {
         let vault_dir = tmp.path().join("vault");
         let important_dir = tmp.path().join("proyek-penting");
         std::fs::create_dir_all(&important_dir).unwrap();
-        std::fs::write(
-            important_dir.join("README.md"),
-            "Proyek ini dikerjakan Budi untuk otomasi memori keluarga.",
-        )
-        .unwrap();
+        std::fs::write(important_dir.join("README.md"), "Proyek ini dikerjakan Budi untuk otomasi memori keluarga.").unwrap();
 
         // Buat script tiruan `agy` CLI untuk memverifikasi alur pemanggilan CLI & ingest.
         let fake_agy = tmp.path().join("fake-agy");
@@ -1842,7 +1480,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let vault_dir = tmp.path().join("vault");
         let group = tmp.path().join("VOLTUNES");
-        for (repo, file) in [("BACKEND/api-trans-panen", "main.go"), ("BACKEND/api-master-kandang", "main.go"), ("FRONTEND/chick-mobile-app", "pubspec.yaml")] {
+        for (repo, file) in [
+            ("BACKEND/api-trans-panen", "main.go"),
+            ("BACKEND/api-master-kandang", "main.go"),
+            ("FRONTEND/chick-mobile-app", "pubspec.yaml"),
+        ] {
             std::fs::create_dir_all(group.join(repo).join(".git")).unwrap();
             std::fs::write(group.join(repo).join(".git/config"), "[core]").unwrap();
             std::fs::write(group.join(repo).join(file), format!("// {repo}")).unwrap();
@@ -1852,7 +1494,11 @@ mod tests {
 
         // agy tiruan menulis folder kerjanya, sehingga tiap unit terbukti dipanggil di repo-nya sendiri.
         let fake_agy = tmp.path().join("fake-agy");
-        std::fs::write(&fake_agy, "#!/bin/sh\necho \"Budi mengerjakan $(basename \"$PWD\") dengan Go dan Flutter sebagai bagian ekosistem.\"\n").unwrap();
+        std::fs::write(
+            &fake_agy,
+            "#!/bin/sh\necho \"Budi mengerjakan $(basename \"$PWD\") dengan Go dan Flutter sebagai bagian ekosistem.\"\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
         // SAFETY: hanya di unit test ini (dijaga ENV_LOCK).
         unsafe {
@@ -1933,10 +1579,7 @@ mod tests {
             time_confidence: 0.9,
             observed_at: "2026-11-06".into(),
             confidence: 0.9,
-            evidence: vec![Evidence {
-                episode_id: "ep_1".into(),
-                quote: "Direktori lokal FOX".into(),
-            }],
+            evidence: vec![Evidence { episode_id: "ep_1".into(), quote: "Direktori lokal FOX".into() }],
             status: FactStatus::Conflict,
             superseded_by: None,
             supersedes: None,
@@ -1959,10 +1602,7 @@ mod tests {
             time_confidence: 0.9,
             observed_at: "2026-11-06".into(),
             confidence: 0.9,
-            evidence: vec![Evidence {
-                episode_id: "ep_2".into(),
-                quote: "Endpoint broker MQTT".into(),
-            }],
+            evidence: vec![Evidence { episode_id: "ep_2".into(), quote: "Endpoint broker MQTT".into() }],
             status: FactStatus::Conflict,
             superseded_by: None,
             supersedes: None,

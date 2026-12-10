@@ -33,12 +33,23 @@ pub struct Gap {
 
 fn template(gap: &Gap) -> String {
     match (gap.gap.as_str(), gap.target.as_deref()) {
-        ("phase", Some("masa kecil")) => "Ceritakan rumah tempat Bapak/Ibu tumbuh waktu kecil: siapa saja yang tinggal di sana, dan kejadian apa yang paling membekas?".into(),
-        ("phase", Some("remaja")) => "Waktu remaja, siapa teman atau guru yang paling berpengaruh, dan apa yang Bapak/Ibu pelajari darinya?".into(),
-        ("phase", Some("dewasa muda")) => "Bagaimana awal Bapak/Ibu mulai bekerja atau merantau? Keputusan apa yang paling berat waktu itu?".into(),
-        ("phase", Some("dewasa")) => "Ceritakan masa membangun keluarga dan pekerjaan: tantangan terbesar apa yang dihadapi, dan bagaimana menyelesaikannya?".into(),
+        ("phase", Some("masa kecil")) => {
+            "Ceritakan rumah tempat Bapak/Ibu tumbuh waktu kecil: siapa saja yang tinggal di sana, dan kejadian apa yang paling membekas?"
+                .into()
+        }
+        ("phase", Some("remaja")) => {
+            "Waktu remaja, siapa teman atau guru yang paling berpengaruh, dan apa yang Bapak/Ibu pelajari darinya?".into()
+        }
+        ("phase", Some("dewasa muda")) => {
+            "Bagaimana awal Bapak/Ibu mulai bekerja atau merantau? Keputusan apa yang paling berat waktu itu?".into()
+        }
+        ("phase", Some("dewasa")) => {
+            "Ceritakan masa membangun keluarga dan pekerjaan: tantangan terbesar apa yang dihadapi, dan bagaimana menyelesaikannya?".into()
+        }
         ("phase", Some("paruh baya")) => "Di usia paruh baya, apa yang berubah dalam cara Bapak/Ibu memandang hidup dan keluarga?".into(),
-        ("phase", Some(p)) => format!("Ceritakan lebih banyak tentang masa {p}: apa yang terjadi, siapa yang terlibat, dan apa yang Bapak/Ibu rasakan?"),
+        ("phase", Some(p)) => {
+            format!("Ceritakan lebih banyak tentang masa {p}: apa yang terjadi, siapa yang terlibat, dan apa yang Bapak/Ibu rasakan?")
+        }
         ("entity", Some(name)) => format!("Tadi sempat disebut {name}. Siapa beliau, dan cerita apa yang paling diingat bersama beliau?"),
         _ => "Nasihat apa yang paling ingin Bapak/Ibu wariskan ke anak-cucu, dan dari pengalaman apa nasihat itu lahir?".into(),
     }
@@ -53,8 +64,7 @@ impl Pipeline {
             .list_episodes(subject, &EpisodeFilter { status: Some(EpisodeStatus::Active), limit: 20_000, ..Default::default() })
             .await?;
         let current_age = subj.anchors.age_at(chrono::Utc::now().date_naive());
-        let has_biographic_phases = subj.anchors.birth.is_some()
-            || eps.iter().any(|e| e.life_phase.is_some());
+        let has_biographic_phases = subj.anchors.birth.is_some() || eps.iter().any(|e| e.life_phase.is_some());
         let mut gaps = Vec::new();
         if has_biographic_phases {
             for (name, from, _) in STANDARD_PHASES {
@@ -77,16 +87,16 @@ impl Pipeline {
                 gaps.push(Gap {
                     gap: "project".into(),
                     target: Some(e.name.clone()),
-                    description: format!("Proyek/layanan '{}' baru tercatat sekilas; belum ada detail arsitektur, tech stack, atau aturan bisnis utamanya.", e.name),
+                    description: format!(
+                        "Proyek/layanan '{}' baru tercatat sekilas; belum ada detail arsitektur, tech stack, atau aturan bisnis utamanya.",
+                        e.name
+                    ),
                     priority: 80,
                 });
             }
         }
         for e in self.store.list_entities(subject, Some(EntityKind::Person), 500, 0).await? {
-            if e.status == EntityStatus::Provisional
-                && e.mention_count <= 1
-                && !e.is_self
-                && EntityKind::infer_from_name(&e.name).is_none()
+            if e.status == EntityStatus::Provisional && e.mention_count <= 1 && !e.is_self && EntityKind::infer_from_name(&e.name).is_none()
             {
                 gaps.push(Gap {
                     gap: "entity".into(),
@@ -113,10 +123,11 @@ impl Pipeline {
         let gaps = self.memory_gaps(subject).await?;
         let gap = gaps.into_iter().next().expect("selalu ada minimal satu celah");
         let user = format!("Nama narasumber: {}\nCelah memori: {}", subj.name, gap.description);
-        let question = match complete_json::<TextOut>(self.llm.as_ref(), ModelRole::Light, "interview", prompts::INTERVIEW_SYSTEM, &user, 1).await {
-            Ok(t) if !t.text.trim().is_empty() => t.text.trim().to_string(),
-            _ => template(&gap),
-        };
+        let question =
+            match complete_json::<TextOut>(self.llm.as_ref(), ModelRole::Light, "interview", prompts::INTERVIEW_SYSTEM, &user, 1).await {
+                Ok(t) if !t.text.trim().is_empty() => t.text.trim().to_string(),
+                _ => template(&gap),
+            };
         Ok(InterviewQuestion { question, gap: gap.gap, target: gap.target, reason: gap.description })
     }
 

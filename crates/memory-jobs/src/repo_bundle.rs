@@ -279,7 +279,11 @@ pub(crate) struct Target {
 /// impor menyatu dengan sesi kerja di komputer ini; `manifest.json` hanya cadangan.
 pub(crate) fn resolve_target(repo: &Path, project: Option<&str>) -> Result<Target> {
     let repo = std::path::absolute(repo).unwrap_or_else(|_| repo.to_path_buf());
-    let base = if repo.file_name().is_some_and(|n| n == BUNDLE_DIR) { repo.parent().map(Path::to_path_buf).unwrap_or_else(|| repo.clone()) } else { repo.clone() };
+    let base = if repo.file_name().is_some_and(|n| n == BUNDLE_DIR) {
+        repo.parent().map(Path::to_path_buf).unwrap_or_else(|| repo.clone())
+    } else {
+        repo.clone()
+    };
     let detected = detect_project(&base).filter(|p| p.from_git);
     let root = detected.as_ref().map(|p| p.root.clone()).unwrap_or(base);
     let dir = root.join(BUNDLE_DIR);
@@ -295,7 +299,8 @@ pub(crate) fn resolve_target(repo: &Path, project: Option<&str>) -> Result<Targe
 }
 
 fn read_manifest(dir: &Path) -> Result<Value> {
-    let v: Value = serde_json::from_slice(&std::fs::read(dir.join(MANIFEST))?).map_err(|e| JobError::Invalid(format!("manifest tidak terbaca: {e}")))?;
+    let v: Value = serde_json::from_slice(&std::fs::read(dir.join(MANIFEST))?)
+        .map_err(|e| JobError::Invalid(format!("manifest tidak terbaca: {e}")))?;
     if v["format"] != FORMAT {
         return Err(JobError::Invalid("bukan bundel engram".into()));
     }
@@ -409,7 +414,15 @@ async fn member_identity(rt: &Runtime, subject: &str, root: &Path, device_id: &s
     let email = git_setting(root, "user", "email");
     let name = match name {
         Some(n) => n,
-        None => rt.store.get_subject(subject).await.ok().flatten().map(|s| s.name).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| subject.to_string()),
+        None => rt
+            .store
+            .get_subject(subject)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.name)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| subject.to_string()),
     };
     let basis = email.map(|e| e.trim().to_lowercase()).unwrap_or_else(|| name.to_lowercase());
     let h = blake3::hash(format!("{basis}\u{0}{device_id}").as_bytes()).to_hex()[..8].to_string();
@@ -570,7 +583,14 @@ pub(crate) fn imported_lessons(st: &ShareState, project: &str) -> BTreeSet<Strin
         .collect()
 }
 
-pub(crate) async fn collect(rt: &Runtime, subject: &str, t: &Target, names: &[String], cfg: &BundleConfig, skip_lessons: &BTreeSet<String>) -> Result<Vec<Record>> {
+pub(crate) async fn collect(
+    rt: &Runtime,
+    subject: &str,
+    t: &Target,
+    names: &[String],
+    cfg: &BundleConfig,
+    skip_lessons: &BTreeSet<String>,
+) -> Result<Vec<Record>> {
     let cl = Cleaner {
         privacy: &rt.cfg.privacy,
         exclude: cfg.exclude.iter().map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()).collect(),
@@ -616,7 +636,16 @@ pub(crate) async fn collect(rt: &Runtime, subject: &str, t: &Target, names: &[St
 
     let eps = if cfg.shares("decisions") || cfg.shares("episodes") {
         rt.store
-            .list_episodes(subject, &EpisodeFilter { status: Some(EpisodeStatus::Active), projects: names.to_vec(), newest_first: true, limit: 5000, ..Default::default() })
+            .list_episodes(
+                subject,
+                &EpisodeFilter {
+                    status: Some(EpisodeStatus::Active),
+                    projects: names.to_vec(),
+                    newest_first: true,
+                    limit: 5000,
+                    ..Default::default()
+                },
+            )
             .await?
             .into_iter()
             // Episode hasil impor memori bersama tidak dipantulkan balik.
@@ -625,7 +654,9 @@ pub(crate) async fn collect(rt: &Runtime, subject: &str, t: &Target, names: &[St
     } else {
         vec![]
     };
-    let date_of = |e: &memory_core::model::Episode| -> String { e.time_start.clone().unwrap_or_else(|| e.created_at.clone()).chars().take(10).collect() };
+    let date_of = |e: &memory_core::model::Episode| -> String {
+        e.time_start.clone().unwrap_or_else(|| e.created_at.clone()).chars().take(10).collect()
+    };
 
     if cfg.shares("decisions") {
         let mut n = 0;
@@ -637,7 +668,9 @@ pub(crate) async fn collect(rt: &Runtime, subject: &str, t: &Target, names: &[St
                 if n >= cap {
                     break 'eps;
                 }
-                let (Some(sit), Some(act), Some(title)) = (cl.clean(&d.situation), cl.clean(&d.action), cl.clean(&e.title)) else { continue };
+                let (Some(sit), Some(act), Some(title)) = (cl.clean(&d.situation), cl.clean(&d.action), cl.clean(&e.title)) else {
+                    continue;
+                };
                 let reason = match d.reason.as_deref() {
                     Some(r) => match cl.clean(r) {
                         Some(r) => r,
@@ -708,11 +741,21 @@ pub(crate) async fn collect(rt: &Runtime, subject: &str, t: &Target, names: &[St
             .facts_for_entity(&ent.id)
             .await?
             .into_iter()
-            .filter(|f| f.is_current() && !memory_retrieve::is_event_fact(&f.category) && f.confidence >= rt.cfg.pipeline.min_fact_confidence)
+            .filter(|f| {
+                f.is_current() && !memory_retrieve::is_event_fact(&f.category) && f.confidence >= rt.cfg.pipeline.min_fact_confidence
+            })
             .collect();
         // Fakta yang seluruh buktinya berasal dari impor bundel milik rekan, bukan milik sendiri.
-        let ev_ids: Vec<String> = facts.iter().flat_map(|f| f.evidence.iter().map(|e| e.episode_id.clone())).collect::<BTreeSet<_>>().into_iter().collect();
-        let shared: BTreeSet<String> = rt.store.episodes_by_ids(&ev_ids).await?.into_iter().filter(|e| e.concepts.iter().any(|c| c == SHARED_CONCEPT)).map(|e| e.id).collect();
+        let ev_ids: Vec<String> =
+            facts.iter().flat_map(|f| f.evidence.iter().map(|e| e.episode_id.clone())).collect::<BTreeSet<_>>().into_iter().collect();
+        let shared: BTreeSet<String> = rt
+            .store
+            .episodes_by_ids(&ev_ids)
+            .await?
+            .into_iter()
+            .filter(|e| e.concepts.iter().any(|c| c == SHARED_CONCEPT))
+            .map(|e| e.id)
+            .collect();
         let mut n = 0;
         for f in &facts {
             if n >= cap {
@@ -780,7 +823,10 @@ fn write_bundle(dir: &Path, project: &str, me: &Me, records: Vec<Record>) -> Res
         if v["status"] == "withdrawn" {
             files.insert(rel.clone(), existing.raw.get(rel).cloned().unwrap_or_else(|| canonical(v)));
         } else {
-            files.insert(rel.clone(), canonical(&json!({"status": "withdrawn", "withdrawn_at": chrono::Utc::now().format("%Y-%m-%d").to_string()})));
+            files.insert(
+                rel.clone(),
+                canonical(&json!({"status": "withdrawn", "withdrawn_at": chrono::Utc::now().format("%Y-%m-%d").to_string()})),
+            );
             out.withdrawn += 1;
         }
     }
@@ -802,7 +848,16 @@ fn write_bundle(dir: &Path, project: &str, me: &Me, records: Vec<Record>) -> Res
             }
         }
     }
-    let info = MemberInfo { format: FORMAT.into(), version: FORMAT_VERSION, id: me.id.clone(), name: me.name.clone(), device: me.device.clone(), content_hash: hash, counts, updated_at: now_rfc3339() };
+    let info = MemberInfo {
+        format: FORMAT.into(),
+        version: FORMAT_VERSION,
+        id: me.id.clone(),
+        name: me.name.clone(),
+        device: me.device.clone(),
+        content_hash: hash,
+        counts,
+        updated_at: now_rfc3339(),
+    };
     write_if_changed(&mdir.join(MEMBER_FILE), &canonical(&serde_json::to_value(&info).unwrap_or_default()))?;
     if !dir.join(MANIFEST).is_file() {
         write_if_changed(&dir.join(MANIFEST), &canonical(&json!({"format": FORMAT, "version": FORMAT_VERSION, "project": project})))?;
@@ -828,7 +883,9 @@ fn render_readme(dir: &Path, project: &str) -> String {
             }
             let s = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
             if rel.starts_with("lessons/") {
-                let e = lessons.entry(s("title_key")).or_insert_with(|| (LessonKind::parse(&s("kind")).label_id().to_string(), s("title"), BTreeSet::new()));
+                let e = lessons
+                    .entry(s("title_key"))
+                    .or_insert_with(|| (LessonKind::parse(&s("kind")).label_id().to_string(), s("title"), BTreeSet::new()));
                 e.2.insert(who.clone());
             } else if rel.starts_with("decisions/") {
                 decisions.push((s("date"), s("situation"), s("action"), who.clone()));
@@ -845,7 +902,14 @@ fn render_readme(dir: &Path, project: &str) -> String {
     );
     for m in &members {
         let c = |k: &str| m.info.counts.get(k).copied().unwrap_or(0);
-        r.push_str(&format!("- {} ({}): {} pelajaran, {} keputusan, {} fakta\n", if m.info.name.is_empty() { &m.id } else { &m.info.name }, if m.info.device.is_empty() { "?" } else { &m.info.device }, c("lessons"), c("decisions"), c("facts")));
+        r.push_str(&format!(
+            "- {} ({}): {} pelajaran, {} keputusan, {} fakta\n",
+            if m.info.name.is_empty() { &m.id } else { &m.info.name },
+            if m.info.device.is_empty() { "?" } else { &m.info.device },
+            c("lessons"),
+            c("decisions"),
+            c("facts")
+        ));
     }
     if !lessons.is_empty() {
         r.push_str("\n## Konvensi & jebakan\n\n");
@@ -890,7 +954,17 @@ async fn export_locked(rt: &Runtime, subject: &str, t: &Target, dry_run: bool) -
     let me = member_identity(rt, subject, &t.root, &device_id).await;
     let records = collect(rt, subject, t, &names, &cfg, &skip).await?;
     let count = |k: &str| records.iter().filter(|r| r.kind == k).count() as u32;
-    let mut rep = BundleReport { dir: t.dir.clone(), project: t.project.clone(), member: me.id.clone(), lessons: count("lessons"), decisions: count("decisions"), facts: count("facts"), episodes: count("episodes"), dry_run, ..Default::default() };
+    let mut rep = BundleReport {
+        dir: t.dir.clone(),
+        project: t.project.clone(),
+        member: me.id.clone(),
+        lessons: count("lessons"),
+        decisions: count("decisions"),
+        facts: count("facts"),
+        episodes: count("episodes"),
+        dry_run,
+        ..Default::default()
+    };
     if dry_run {
         rep.preview = records
             .iter()
@@ -907,7 +981,9 @@ async fn export_locked(rt: &Runtime, subject: &str, t: &Target, dry_run: bool) -
     }
     let dir = t.dir.clone();
     let project = t.project.clone();
-    let out = tokio::task::spawn_blocking(move || write_bundle(&dir, &project, &me, records)).await.map_err(|e| JobError::Invalid(format!("tugas ekspor gagal: {e}")))??;
+    let out = tokio::task::spawn_blocking(move || write_bundle(&dir, &project, &me, records))
+        .await
+        .map_err(|e| JobError::Invalid(format!("tugas ekspor gagal: {e}")))??;
     rep.written = out.written;
     rep.withdrawn = out.withdrawn;
     rep.unchanged = out.unchanged;
@@ -967,7 +1043,8 @@ async fn import_locked(rt: &Runtime, subject: &str, t: &Target, force: bool) -> 
     let own = me.id.clone();
     let (members, fp) = tokio::task::spawn_blocking(move || {
         let fp = fingerprint(&dir);
-        let ms: Vec<MemberDir> = list_member_ids(&dir).into_iter().filter(|i| *i != own).map(|i| read_member(&dir.join(MEMBERS_DIR).join(&i), &i)).collect();
+        let ms: Vec<MemberDir> =
+            list_member_ids(&dir).into_iter().filter(|i| *i != own).map(|i| read_member(&dir.join(MEMBERS_DIR).join(&i), &i)).collect();
         (ms, fp)
     })
     .await
@@ -1003,7 +1080,14 @@ async fn import_locked(rt: &Runtime, subject: &str, t: &Target, force: bool) -> 
     Ok(rep)
 }
 
-async fn import_member(rt: &Runtime, subject: &str, project: &str, m: &MemberDir, rs: &mut RepoState, rep: &mut BundleReport) -> Result<()> {
+async fn import_member(
+    rt: &Runtime,
+    subject: &str,
+    project: &str,
+    m: &MemberDir,
+    rs: &mut RepoState,
+    rep: &mut BundleReport,
+) -> Result<()> {
     let who = Author { key: m.id.clone(), name: m.info.name.clone(), device: m.info.device.clone() };
     for (rel, row) in &m.records {
         let Some((kind, file)) = rel.split_once('/') else { continue };
@@ -1044,7 +1128,17 @@ impl Author {
 /// kunci judul, keputusan/fakta/episode menjadi episode terdistilasi bertanda `repo-share`,
 /// tombstone (`status: withdrawn`) mengarsipkan/mengkarantina/menutup record lokalnya.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn apply_record(rt: &Runtime, subject: &str, project: &str, who: &Author, kind: &str, rid: &str, row: &Value, rs: &mut RepoState, rep: &mut BundleReport) -> Result<()> {
+pub(crate) async fn apply_record(
+    rt: &Runtime,
+    subject: &str,
+    project: &str,
+    who: &Author,
+    kind: &str,
+    rid: &str,
+    row: &Value,
+    rs: &mut RepoState,
+    rep: &mut BundleReport,
+) -> Result<()> {
     let now = now_rfc3339();
     let rkey = format!("{}/{kind}/{rid}", who.key);
     let s = |k: &str| row[k].as_str().map(str::trim).unwrap_or("").to_string();
@@ -1177,7 +1271,18 @@ pub(crate) async fn apply_record(rt: &Runtime, subject: &str, project: &str, who
                     "time": {"kind": "current"}, "quote": statement, "confidence": row["confidence"].as_f64().map(|c| c.clamp(0.0, 1.0)),
                 }],
             });
-            let (ep, dup) = ingest_shared(rt, subject, project, &memory_core::text::truncate_chars(&statement, 100), &statement, &text, who, rid, extraction).await?;
+            let (ep, dup) = ingest_shared(
+                rt,
+                subject,
+                project,
+                &memory_core::text::truncate_chars(&statement, 100),
+                &statement,
+                &text,
+                who,
+                rid,
+                extraction,
+            )
+            .await?;
             rs.imported.insert(rkey, ep);
             if !dup {
                 rep.facts_new += 1;
@@ -1196,7 +1301,17 @@ pub(crate) async fn apply_record(rt: &Runtime, subject: &str, project: &str, who
             let date = Some(s("date")).filter(|d| !d.is_empty()).unwrap_or_else(|| "tanggal tidak diketahui".into());
             let text = format!("Observasi proyek {project} ({date}), dibagikan {} {}.\n{title}\n{summary}", who.display(), who.channel());
             let mut concepts = vec![SHARED_CONCEPT.to_string()];
-            concepts.extend(row["concepts"].as_array().into_iter().flatten().filter_map(|c| c.as_str()).map(str::trim).filter(|c| !c.is_empty() && *c != SHARED_CONCEPT).take(12).map(str::to_string));
+            concepts.extend(
+                row["concepts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.as_str())
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty() && *c != SHARED_CONCEPT)
+                    .take(12)
+                    .map(str::to_string),
+            );
             let obs_type = Some(s("obs_type")).filter(|o| !o.is_empty()).unwrap_or_else(|| "discovery".into());
             let extraction = json!({"obs_type": obs_type, "concepts": concepts});
             let (ep, dup) = ingest_shared(rt, subject, project, &title, &summary, &text, who, rid, extraction).await?;
@@ -1211,7 +1326,17 @@ pub(crate) async fn apply_record(rt: &Runtime, subject: &str, project: &str, who
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn ingest_shared(rt: &Runtime, subject: &str, project: &str, title: &str, summary: &str, text: &str, who: &Author, rid: &str, extraction: Value) -> Result<(String, bool)> {
+async fn ingest_shared(
+    rt: &Runtime,
+    subject: &str,
+    project: &str,
+    title: &str,
+    summary: &str,
+    text: &str,
+    who: &Author,
+    rid: &str,
+    extraction: Value,
+) -> Result<(String, bool)> {
     let out = rt
         .pipeline
         .ingest_distilled(DistilledDoc {
@@ -1311,7 +1436,11 @@ async fn import_v1(rt: &Runtime, subject: &str, dir: &Path, project: &str) -> Re
         }
         rep.decisions += 1;
         let reason = row["reason"].as_str().map(str::trim).filter(|r| !r.is_empty());
-        let text = format!("Keputusan proyek {project} ({}).\nSituasi: {sit}\nKeputusan: {act}{}", row["date"].as_str().unwrap_or("tanggal tidak diketahui"), reason.map(|r| format!("\nAlasan: {r}")).unwrap_or_default());
+        let text = format!(
+            "Keputusan proyek {project} ({}).\nSituasi: {sit}\nKeputusan: {act}{}",
+            row["date"].as_str().unwrap_or("tanggal tidak diketahui"),
+            reason.map(|r| format!("\nAlasan: {r}")).unwrap_or_default()
+        );
         let out = rt
             .pipeline
             .ingest_distilled(DistilledDoc {
@@ -1389,7 +1518,15 @@ async fn on_repo_event_with(rt: &Runtime, subject: &str, cwd: &Path, project: Op
     queue_for(rt, subject, &root, &project, fp.as_deref(), prev.as_deref(), active && export).await
 }
 
-async fn queue_for(rt: &Runtime, subject: &str, root: &Path, project: &str, fp: Option<&str>, prev: Option<&str>, active: bool) -> Result<Value> {
+async fn queue_for(
+    rt: &Runtime,
+    subject: &str,
+    root: &Path,
+    project: &str,
+    fp: Option<&str>,
+    prev: Option<&str>,
+    active: bool,
+) -> Result<Value> {
     let sc = &rt.cfg.repo_share;
     let payload = json!({"subject": subject, "root": root, "project": project});
     let rk = short_hash(&key_of(root));
@@ -1399,7 +1536,10 @@ async fn queue_for(rt: &Runtime, subject: &str, root: &Path, project: &str, fp: 
         && let Some(f) = fp
         && prev != Some(f)
     {
-        let (_, created) = rt.store.enqueue(&Job::new(REPO_IMPORT, payload.clone(), format!("{REPO_IMPORT}:{rk}:{}", &f[..16.min(f.len())]), None)).await?;
+        let (_, created) = rt
+            .store
+            .enqueue(&Job::new(REPO_IMPORT, payload.clone(), format!("{REPO_IMPORT}:{rk}:{}", &f[..16.min(f.len())]), None))
+            .await?;
         import = created;
     }
     if sc.auto_export && active {
@@ -1407,7 +1547,9 @@ async fn queue_for(rt: &Runtime, subject: &str, root: &Path, project: &str, fp: 
         let (_, created) = rt.store.enqueue(&Job::new(REPO_EXPORT, payload, format!("{REPO_EXPORT}:{rk}:{bucket}"), None)).await?;
         export = created;
     }
-    Ok(json!({"repo": root, "project": project, "bundle": fp.is_some(), "active": active, "import_queued": import, "export_queued": export}))
+    Ok(
+        json!({"repo": root, "project": project, "bundle": fp.is_some(), "active": active, "import_queued": import, "export_queued": export}),
+    )
 }
 
 /// Ekspor langsung untuk git hook `pre-commit` (berkas harus sudah ada sebelum commit).
@@ -1469,7 +1611,9 @@ async fn schedule_due_with(rt: &Runtime, export: bool) -> Result<u32> {
             continue;
         }
         let dir = root.join(BUNDLE_DIR);
-        let (fp, active) = tokio::task::spawn_blocking(move || (fingerprint(&dir), dir.join(CONFIG_FILE).is_file())).await.map_err(|e| JobError::Invalid(e.to_string()))?;
+        let (fp, active) = tokio::task::spawn_blocking(move || (fingerprint(&dir), dir.join(CONFIG_FILE).is_file()))
+            .await
+            .map_err(|e| JobError::Invalid(e.to_string()))?;
         let v = queue_for(rt, &rs.subject, &root, &rs.project, fp.as_deref(), rs.fingerprint.as_deref(), active && export).await?;
         n += u32::from(v["import_queued"] == true) + u32::from(v["export_queued"] == true);
     }
@@ -1496,7 +1640,8 @@ pub async fn init_repo(rt: &Runtime, subject: &str, repo: &Path, project: Option
         let ex = export_locked(rt, subject, &t, false).await;
         note_error(rt, &t, &ex);
         let ex = ex?;
-        let im = if list_member_ids(&t.dir).iter().any(|m| *m != ex.member) { Some(import_locked(rt, subject, &t, false).await?) } else { None };
+        let im =
+            if list_member_ids(&t.dir).iter().any(|m| *m != ex.member) { Some(import_locked(rt, subject, &t, false).await?) } else { None };
         (ex, im)
     };
     let hooks = if hooks { Some(git_hooks(&t.root, false)?) } else { None };
@@ -1515,8 +1660,18 @@ pub async fn status(rt: &Runtime, subject: &str, repo: &Path, project: Option<&s
         let ms: Vec<MemberSummary> = list_member_ids(&dir)
             .into_iter()
             .map(|id| {
-                let info: MemberInfo = std::fs::read(dir.join(MEMBERS_DIR).join(&id).join(MEMBER_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-                MemberSummary { own: id == own, name: if info.name.is_empty() { id.clone() } else { info.name }, device: info.device, counts: info.counts, updated_at: info.updated_at, id }
+                let info: MemberInfo = std::fs::read(dir.join(MEMBERS_DIR).join(&id).join(MEMBER_FILE))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+                MemberSummary {
+                    own: id == own,
+                    name: if info.name.is_empty() { id.clone() } else { info.name },
+                    device: info.device,
+                    counts: info.counts,
+                    updated_at: info.updated_at,
+                    id,
+                }
             })
             .collect();
         (ms, fingerprint(&dir), installed_hooks(&root))
@@ -1551,7 +1706,12 @@ pub async fn root_for_project(rt: &Runtime, subject: &str, name: &str) -> Result
     }
     let names = rt.store.project_names(subject, name).await?;
     let sessions = rt.store.list_sessions(subject, &names, 50).await?;
-    Ok(sessions.iter().filter_map(|s| s.cwd.as_deref()).filter_map(|c| detect_project(Path::new(c))).find(|p| p.from_git && same_project(&p.name, name)).map(|p| p.root))
+    Ok(sessions
+        .iter()
+        .filter_map(|s| s.cwd.as_deref())
+        .filter_map(|c| detect_project(Path::new(c)))
+        .find(|p| p.from_git && same_project(&p.name, name))
+        .map(|p| p.root))
 }
 
 /// Akar repo yang sudah dikenal (path, nama proyek) untuk [`quick_share_state`].
@@ -1563,12 +1723,9 @@ pub fn known_roots(rt: &Runtime) -> Result<Vec<(PathBuf, String)>> {
 /// repo yang dikenal atau folder kerja sesi, lalu `active` (config.toml ada), `bundle`
 /// (hanya bundel rekan), atau `none`. `None` bila akar repo git belum diketahui.
 pub fn quick_share_state(known: &[(PathBuf, String)], name: &str, cwds: &[String]) -> Option<(PathBuf, &'static str)> {
-    let root = known
-        .iter()
-        .filter(|(p, n)| same_project(n, name) && p.is_dir())
-        .map(|(p, _)| p.clone())
-        .next()
-        .or_else(|| cwds.iter().filter_map(|c| detect_project(Path::new(c))).find(|p| p.from_git && same_project(&p.name, name)).map(|p| p.root))?;
+    let root = known.iter().filter(|(p, n)| same_project(n, name) && p.is_dir()).map(|(p, _)| p.clone()).next().or_else(|| {
+        cwds.iter().filter_map(|c| detect_project(Path::new(c))).find(|p| p.from_git && same_project(&p.name, name)).map(|p| p.root)
+    })?;
     let dir = root.join(BUNDLE_DIR);
     let state = if dir.join(crate::repo_hub::REPO_TOML).is_file() {
         "hub"
@@ -1600,16 +1757,24 @@ fn engram_bin() -> String {
         dirs.push(h.join(".local").join("bin"));
         dirs.push(h.join(".cargo").join("bin"));
     }
-    dirs.into_iter().map(|d| d.join("engram")).find(|p| p.is_file()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "engram".into())
+    dirs.into_iter()
+        .map(|d| d.join("engram"))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "engram".into())
 }
 
 fn hook_block(name: &str, bin: &str) -> String {
     let bin = bin.replace('\'', "'\\''");
     let find = format!("_engram=\"${{ENGRAM_BIN:-$(command -v engram 2>/dev/null || echo '{bin}')}}\"");
     let run = match name {
-        "pre-commit" => "if [ -x \"$_engram\" ] && \"$_engram\" hook git repo-export </dev/null >/dev/null 2>&1; then git add -- .engram >/dev/null 2>&1; fi",
+        "pre-commit" => {
+            "if [ -x \"$_engram\" ] && \"$_engram\" hook git repo-export </dev/null >/dev/null 2>&1; then git add -- .engram >/dev/null 2>&1; fi"
+        }
         // Hanya saat pindah branch (argumen ketiga = 1), bukan checkout berkas.
-        "post-checkout" => "if [ \"$3\" = \"1\" ] && [ -x \"$_engram\" ]; then \"$_engram\" hook git repo-sync </dev/null >/dev/null 2>&1; fi",
+        "post-checkout" => {
+            "if [ \"$3\" = \"1\" ] && [ -x \"$_engram\" ]; then \"$_engram\" hook git repo-sync </dev/null >/dev/null 2>&1; fi"
+        }
         _ => "if [ -x \"$_engram\" ]; then \"$_engram\" hook git repo-sync </dev/null >/dev/null 2>&1; fi",
     };
     format!("{HOOK_START}\n# Memori proyek bersama engram; cabut dengan `engram repo hooks --remove`.\n{find}\n{run}\ntrue\n{HOOK_END}\n")
@@ -1626,14 +1791,20 @@ fn strip_block(text: &str) -> String {
 
 fn hooks_dir(root: &Path) -> std::result::Result<PathBuf, String> {
     if let Some(p) = git_setting(root, "core", "hookspath") {
-        return Err(format!("core.hooksPath diatur ke {p} (mis. husky); tambahkan `engram hook git repo-sync` ke hook post-merge di sana secara manual"));
+        return Err(format!(
+            "core.hooksPath diatur ke {p} (mis. husky); tambahkan `engram hook git repo-sync` ke hook post-merge di sana secara manual"
+        ));
     }
     git_dir_of(root).map(|g| g.join("hooks")).ok_or_else(|| "folder .git tidak ditemukan".into())
 }
 
 pub(crate) fn installed_hooks(root: &Path) -> Vec<String> {
     let Ok(dir) = hooks_dir(root) else { return vec![] };
-    HOOK_NAMES.iter().filter(|n| std::fs::read_to_string(dir.join(n)).is_ok_and(|t| t.contains(HOOK_START))).map(|n| n.to_string()).collect()
+    HOOK_NAMES
+        .iter()
+        .filter(|n| std::fs::read_to_string(dir.join(n)).is_ok_and(|t| t.contains(HOOK_START)))
+        .map(|n| n.to_string())
+        .collect()
 }
 
 /// Pasang/cabut git hook lokal (`post-merge`, `post-checkout`, `pre-commit`). Hook milik
@@ -1669,8 +1840,11 @@ pub fn git_hooks(root: &Path, remove: bool) -> Result<HooksReport> {
             Some(text) if text.contains(HOOK_START) => insert_after_shebang(&strip_block(&text), &block),
             Some(text) => {
                 let first = text.lines().next().unwrap_or("");
-                if !(first.starts_with("#!") && (first.ends_with("sh") || first.contains("/sh ") || first.contains("bash") || first.contains("zsh"))) {
-                    rep.skipped.push(format!("{name}: hook yang ada bukan skrip shell; tambahkan `engram hook git repo-sync` secara manual"));
+                if !(first.starts_with("#!")
+                    && (first.ends_with("sh") || first.contains("/sh ") || first.contains("bash") || first.contains("zsh")))
+                {
+                    rep.skipped
+                        .push(format!("{name}: hook yang ada bukan skrip shell; tambahkan `engram hook git repo-sync` secara manual"));
                     continue;
                 }
                 insert_after_shebang(&text, &block)
@@ -1725,14 +1899,26 @@ mod tests {
             std::fs::create_dir_all(b).unwrap();
             for e in std::fs::read_dir(a).unwrap().flatten() {
                 let (src, dst) = (e.path(), b.join(e.file_name()));
-                if src.is_dir() { copy(&src, &dst) } else { std::fs::copy(&src, &dst).unwrap(); }
+                if src.is_dir() {
+                    copy(&src, &dst)
+                } else {
+                    std::fs::copy(&src, &dst).unwrap();
+                }
             }
         }
         copy(&from.join(BUNDLE_DIR), &to.join(BUNDLE_DIR));
     }
 
     fn doc(project: &str, title: &str, text: &str, extraction: Value) -> DistilledDoc {
-        DistilledDoc { subject: "budi".into(), title: title.into(), summary: String::new(), text: text.into(), project: Some(project.into()), original_name: None, meta: json!({"extraction": extraction}) }
+        DistilledDoc {
+            subject: "budi".into(),
+            title: title.into(),
+            summary: String::new(),
+            text: text.into(),
+            project: Some(project.into()),
+            original_name: None,
+            meta: json!({"extraction": extraction}),
+        }
     }
 
     #[tokio::test]
@@ -1809,7 +1995,11 @@ mod tests {
         let lessons = b.store.list_lessons("sari", &["api-a".into()], None, 10).await.unwrap();
         assert_eq!(lessons.len(), 1);
         assert_eq!(lessons[0].kind, LessonKind::Pitfall);
-        let eps = b.store.list_episodes("sari", &EpisodeFilter { projects: vec!["api-a".into()], limit: 10, ..Default::default() }).await.unwrap();
+        let eps = b
+            .store
+            .list_episodes("sari", &EpisodeFilter { projects: vec!["api-a".into()], limit: 10, ..Default::default() })
+            .await
+            .unwrap();
         let shared_dec = eps.iter().find(|e| e.obs_type.as_deref() == Some("decision")).expect("keputusan rekan jadi episode keputusan");
         assert!(shared_dec.decisions[0].action == "Pakai Postgres 16" && shared_dec.concepts.iter().any(|c| c == SHARED_CONCEPT));
         assert!(shared_dec.text.contains("dibagikan Budi"));
@@ -1879,8 +2069,16 @@ mod tests {
         r.pipeline.ensure_subject("budi", Some("Budi")).await.unwrap();
         // Keputusan yang sama dari dua episode berbeda -> satu record; ID-nya tidak bergantung ID episode.
         let dec = json!({"obs_type": "decision", "decisions": [{"situation": "Butuh antrean job", "action": "Pakai tabel job SurrealDB", "reason": null}]});
-        let e1 = r.pipeline.ingest_distilled(doc("svc", "Antrean", "Kami memilih tabel job SurrealDB sebagai antrean.", dec.clone())).await.unwrap();
-        let e2 = r.pipeline.ingest_distilled(doc("svc", "Antrean (ulang)", "Diskusi ulang: tetap pakai tabel job SurrealDB untuk antrean.", dec)).await.unwrap();
+        let e1 = r
+            .pipeline
+            .ingest_distilled(doc("svc", "Antrean", "Kami memilih tabel job SurrealDB sebagai antrean.", dec.clone()))
+            .await
+            .unwrap();
+        let e2 = r
+            .pipeline
+            .ingest_distilled(doc("svc", "Antrean (ulang)", "Diskusi ulang: tetap pakai tabel job SurrealDB untuk antrean.", dec))
+            .await
+            .unwrap();
         assert_ne!(e1.episode_id, e2.episode_id);
         let fact_ep = r
             .pipeline
@@ -1925,7 +2123,8 @@ mod tests {
         b.pipeline.ensure_subject("sari", Some("Sari")).await.unwrap();
         let im = import_repo(&b, "sari", &repo_b, Some("svc")).await.unwrap();
         assert_eq!((im.decisions_new, im.facts_new, im.episodes_new), (1, 1, 1), "{im:?}");
-        let eps = b.store.list_episodes("sari", &EpisodeFilter { projects: vec!["svc".into()], limit: 20, ..Default::default() }).await.unwrap();
+        let eps =
+            b.store.list_episodes("sari", &EpisodeFilter { projects: vec!["svc".into()], limit: 20, ..Default::default() }).await.unwrap();
         assert_eq!(eps.iter().filter(|e| e.concepts.iter().any(|c| c == SHARED_CONCEPT)).count(), 3, "{}", eps.len());
         // Dua episode keputusan dalam detik yang sama: judul diambil dari salah satunya
         // (tertua, lalu id), deterministik per vault tetapi tidak bisa diprediksi di tes.

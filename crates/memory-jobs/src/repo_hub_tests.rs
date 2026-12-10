@@ -26,7 +26,12 @@ struct NoProvider;
 
 #[async_trait]
 impl ProviderClient for NoProvider {
-    async fn exchange(&self, _p: Provider, _code: &str, _ctx: &memory_hub::server::auth::providers::ExchangeCtx) -> memory_hub::server::Result<ProviderIdentity> {
+    async fn exchange(
+        &self,
+        _p: Provider,
+        _code: &str,
+        _ctx: &memory_hub::server::auth::providers::ExchangeCtx,
+    ) -> memory_hub::server::Result<ProviderIdentity> {
         Err(memory_hub::server::HubError::OAuth("tidak dipakai".into()))
     }
 }
@@ -43,7 +48,9 @@ impl GithubApi for NoGithub {
 async fn spawn_hub() -> (String, HubState) {
     let store = Store::memory(16, &IndexConfig::default()).await.unwrap();
     let cfg = HubConfig { enabled: true, base_url: "http://127.0.0.1:1".into(), google_client_id: "gid".into(), ..Default::default() };
-    let st = HubState::with_parts(store, cfg, HubSecrets::for_tests(), reqwest::Client::new(), Arc::new(NoProvider), Arc::new(NoGithub)).await.unwrap();
+    let st = HubState::with_parts(store, cfg, HubSecrets::for_tests(), reqwest::Client::new(), Arc::new(NoProvider), Arc::new(NoGithub))
+        .await
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new().nest("/hub", memory_hub::router(st.clone(), "<html></html>"));
@@ -53,7 +60,13 @@ async fn spawn_hub() -> (String, HubState) {
 
 /// Pengguna hub + berkas kredensial `hub.json` miliknya sendiri.
 async fn user(st: &HubState, base: &str, dir: &Path, name: &str) -> HubClient {
-    let ident = ProviderIdentity { provider_id: format!("id-{name}"), email: format!("{}@example.com", name.to_lowercase()), email_verified: true, name: Some(name.into()), avatar_url: None };
+    let ident = ProviderIdentity {
+        provider_id: format!("id-{name}"),
+        email: format!("{}@example.com", name.to_lowercase()),
+        email_verified: true,
+        name: Some(name.into()),
+        avatar_url: None,
+    };
     let u = users::login_identity(st, Provider::Google, &ident).await.unwrap();
     let tok = users::issue_tokens(st, &u, "uji").await.unwrap();
     let path = dir.join(format!("hub-{name}.json"));
@@ -70,12 +83,27 @@ async fn rt(dir: &Path) -> Runtime {
 fn clone_repo(base: &Path, name: &str, user: &str) -> PathBuf {
     let r = base.join(name);
     std::fs::create_dir_all(r.join(".git")).unwrap();
-    std::fs::write(r.join(".git/config"), format!("[user]\n\tname = {user}\n\temail = {}@example.com\n[remote \"origin\"]\n\turl = git@github.com:tim/api-a.git\n", user.to_lowercase())).unwrap();
+    std::fs::write(
+        r.join(".git/config"),
+        format!(
+            "[user]\n\tname = {user}\n\temail = {}@example.com\n[remote \"origin\"]\n\turl = git@github.com:tim/api-a.git\n",
+            user.to_lowercase()
+        ),
+    )
+    .unwrap();
     r
 }
 
 fn doc(subject: &str, title: &str, text: &str, extraction: Value) -> DistilledDoc {
-    DistilledDoc { subject: subject.into(), title: title.into(), summary: format!("ringkasan {title}"), text: text.into(), project: Some("api-a".into()), original_name: None, meta: json!({"extraction": extraction}) }
+    DistilledDoc {
+        subject: subject.into(),
+        title: title.into(),
+        summary: format!("ringkasan {title}"),
+        text: text.into(),
+        project: Some("api-a".into()),
+        original_name: None,
+        meta: json!({"extraction": extraction}),
+    }
 }
 
 fn lesson(subject: &str, title: &str) -> Lesson {
@@ -179,11 +207,21 @@ async fn two_vaults_share_project_memory_through_the_hub() {
     let out = rh::run_job_with(&b, &sari_c, rh::REPO_PULL, &json!({"subject": "sari", "root": repo_b})).await.unwrap();
     assert_eq!(out["role"], "member", "{out}");
     let imp = &out["import"];
-    assert_eq!((imp["lessons_new"].as_u64(), imp["decisions_new"].as_u64(), imp["facts_new"].as_u64()), (Some(1), Some(1), Some(1)), "{out}");
+    assert_eq!(
+        (imp["lessons_new"].as_u64(), imp["decisions_new"].as_u64(), imp["facts_new"].as_u64()),
+        (Some(1), Some(1), Some(1)),
+        "{out}"
+    );
     assert_eq!(imp["episodes_new"].as_u64(), Some(1), "{out}");
-    let eps = b.store.list_episodes("sari", &EpisodeFilter { projects: vec!["api-a".into()], limit: 50, ..Default::default() }).await.unwrap();
-    let shared_dec = eps.iter().find(|e| e.obs_type.as_deref() == Some("decision")).expect("keputusan Budi jadi episode keputusan di vault Sari");
-    assert!(shared_dec.text.contains("dibagikan Budi lewat hub tim") && shared_dec.concepts.iter().any(|c| c == rb::SHARED_CONCEPT), "{}", shared_dec.text);
+    let eps =
+        b.store.list_episodes("sari", &EpisodeFilter { projects: vec!["api-a".into()], limit: 50, ..Default::default() }).await.unwrap();
+    let shared_dec =
+        eps.iter().find(|e| e.obs_type.as_deref() == Some("decision")).expect("keputusan Budi jadi episode keputusan di vault Sari");
+    assert!(
+        shared_dec.text.contains("dibagikan Budi lewat hub tim") && shared_dec.concepts.iter().any(|c| c == rb::SHARED_CONCEPT),
+        "{}",
+        shared_dec.text
+    );
     assert!(b.store.list_lessons("sari", &["api-a".into()], None, 10).await.unwrap().iter().all(|l| !l.detail.contains("kata sandi")));
     let ent = b.retriever.find_entity("sari", "api-a").await.unwrap().unwrap();
     assert!(b.store.facts_for_entity(&ent.id).await.unwrap().iter().any(|f| f.is_current() && f.object_text == "Redis untuk cache sesi"));
@@ -191,7 +229,8 @@ async fn two_vaults_share_project_memory_through_the_hub() {
     // Repo yang sudah bergabung ikut pemeriksaan berkala: pull + push diantre sekali per periode.
     assert_eq!(rh::schedule_due(&b).await.unwrap(), 2);
     assert_eq!(rh::schedule_due(&b).await.unwrap(), 0);
-    let kinds: Vec<String> = b.store.list_jobs(None, 50).await.unwrap().into_iter().map(|j| j.kind).filter(|k| k.starts_with("repo_")).collect();
+    let kinds: Vec<String> =
+        b.store.list_jobs(None, 50).await.unwrap().into_iter().map(|j| j.kind).filter(|k| k.starts_with("repo_")).collect();
     assert!(kinds.contains(&rh::REPO_PULL.to_string()) && kinds.contains(&rh::REPO_PUSH.to_string()), "{kinds:?}");
 
     // Memori impor tidak dipantulkan balik; pull berikutnya tidak menerapkan ulang apa pun.

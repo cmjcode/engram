@@ -89,7 +89,14 @@ pub async fn remap_projects(rt: &Runtime, plan: &RemapPlan, apply: bool) -> Resu
             if apply {
                 match to {
                     Some(t) => rt.store.patch(table, id, json!({"project": t})).await?,
-                    None => rt.store.execute("UPDATE type::record($tb, $id) SET project = NONE RETURN NONE;", memory_store::binds! {"tb" => table, "id" => id.as_str()}).await.map(|_| ())?,
+                    None => rt
+                        .store
+                        .execute(
+                            "UPDATE type::record($tb, $id) SET project = NONE RETURN NONE;",
+                            memory_store::binds! {"tb" => table, "id" => id.as_str()},
+                        )
+                        .await
+                        .map(|_| ())?,
                 }
             }
             rep.changes.push(RemapChange { table: table.to_string(), id: id.clone(), from, to: to.map(str::to_string) });

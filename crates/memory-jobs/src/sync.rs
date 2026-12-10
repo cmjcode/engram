@@ -228,10 +228,15 @@ pub fn prepare_sync_dir(vault_root: &Path, dir: &Path) -> Result<PathBuf> {
     }
     // Induk harus ada: bila Google Drive belum berjalan, jangan buat folder palsu di disk lokal.
     if !dir.parent().is_some_and(Path::is_dir) {
-        return Err(JobError::Invalid(format!("folder {} tidak ditemukan; pastikan Google Drive berjalan", dir.parent().unwrap_or(&dir).display())));
+        return Err(JobError::Invalid(format!(
+            "folder {} tidak ditemukan; pastikan Google Drive berjalan",
+            dir.parent().unwrap_or(&dir).display()
+        )));
     }
     let vault = vault_root.canonicalize().unwrap_or_else(|_| vault_root.to_path_buf());
-    let probe = dir.canonicalize().unwrap_or_else(|_| dir.parent().and_then(|p| p.canonicalize().ok()).map(|p| p.join(dir.file_name().unwrap_or_default())).unwrap_or_else(|| dir.clone()));
+    let probe = dir.canonicalize().unwrap_or_else(|_| {
+        dir.parent().and_then(|p| p.canonicalize().ok()).map(|p| p.join(dir.file_name().unwrap_or_default())).unwrap_or_else(|| dir.clone())
+    });
     if probe.starts_with(&vault) || vault.starts_with(&probe) {
         return Err(JobError::Invalid("folder sinkronisasi tidak boleh berada di dalam vault (atau sebaliknya)".into()));
     }
@@ -305,7 +310,14 @@ pub fn status(rt: &Runtime) -> SyncStatus {
     let devices = match &settings.dir {
         Some(d) if dir_ok => list_devices(d)
             .into_iter()
-            .map(|m| DeviceInfo { this_device: m.device_id == st.device_id, id: m.device_id, name: m.device_name, updated_at: m.created_at, rows: m.rows, encrypted: m.encrypted })
+            .map(|m| DeviceInfo {
+                this_device: m.device_id == st.device_id,
+                id: m.device_id,
+                name: m.device_name,
+                updated_at: m.created_at,
+                rows: m.rows,
+                encrypted: m.encrypted,
+            })
             .collect(),
         _ => vec![],
     };
@@ -373,7 +385,11 @@ pub async fn sync_now(rt: &Runtime) -> Result<SyncReport> {
     let configured = usize::from(settings.dir.is_some()) + usize::from(settings.server.is_some());
     let res = if errors.len() == configured {
         // Semua jalur gagal: galat aslinya dikembalikan bila hanya satu.
-        Err(if errors.len() == 1 { errors.pop().map(|(_, e)| e).unwrap_or_else(|| JobError::Invalid("sinkronisasi gagal".into())) } else { JobError::Invalid(errors.iter().map(|(k, e)| format!("{k}: {e}")).collect::<Vec<_>>().join("; ")) })
+        Err(if errors.len() == 1 {
+            errors.pop().map(|(_, e)| e).unwrap_or_else(|| JobError::Invalid("sinkronisasi gagal".into()))
+        } else {
+            JobError::Invalid(errors.iter().map(|(k, e)| format!("{k}: {e}")).collect::<Vec<_>>().join("; "))
+        })
     } else {
         rep.warnings.extend(errors.iter().map(|(k, e)| format!("{k}: {e}")));
         Ok(rep)
@@ -525,7 +541,8 @@ impl MergedRefs {
 fn open_snapshot(path: &Path, pass: Option<&str>) -> Result<Box<dyn Read + Send>> {
     let file = std::fs::File::open(path)?;
     let raw: Box<dyn Read + Send> = if path.extension().is_some_and(|e| e == "age") {
-        let pass = pass.ok_or_else(|| JobError::Invalid("data terenkripsi: isi kata sandi sinkronisasi yang sama dengan komputer lain".into()))?;
+        let pass =
+            pass.ok_or_else(|| JobError::Invalid("data terenkripsi: isi kata sandi sinkronisasi yang sama dengan komputer lain".into()))?;
         let dec = age::Decryptor::new(BufReader::new(file)).map_err(|e| JobError::Invalid(format!("berkas terenkripsi rusak: {e}")))?;
         let id = age::scrypt::Identity::new(SecretString::from(pass.to_string()));
         Box::new(
@@ -542,11 +559,20 @@ fn open_snapshot(path: &Path, pass: Option<&str>) -> Result<Box<dyn Read + Send>
 pub(crate) fn embed_text(table: &str, row: &Value) -> String {
     match table {
         "episode" => row["text"].as_str().unwrap_or("").to_string(),
-        _ => serde_json::from_value::<memory_core::model::Entity>(row.clone()).map(|e| memory_extract::resolve::entity_embed_text(&e)).unwrap_or_default(),
+        _ => serde_json::from_value::<memory_core::model::Entity>(row.clone())
+            .map(|e| memory_extract::resolve::entity_embed_text(&e))
+            .unwrap_or_default(),
     }
 }
 
-async fn apply_row(rt: &Runtime, table: &str, remote: &Value, merged: &mut MergedRefs, st: &mut SyncState, rep: &mut SyncReport) -> Result<()> {
+async fn apply_row(
+    rt: &Runtime,
+    table: &str,
+    remote: &Value,
+    merged: &mut MergedRefs,
+    st: &mut SyncState,
+    rep: &mut SyncReport,
+) -> Result<()> {
     let Some(id) = remote["id"].as_str() else { return Ok(()) };
     if table == "source" && !matches!(remote["status"].as_str(), Some("done" | "skipped")) {
         rep.deferred += 1;
@@ -658,7 +684,8 @@ pub(crate) fn reconcile_entity(local: &Value, remote: &Value, row: &mut Value) {
         }
     }
     let name = row["name"].as_str().unwrap_or("").to_string();
-    let removed: Vec<String> = row["removed_aliases"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    let removed: Vec<String> =
+        row["removed_aliases"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
     let name_key = memory_core::text::normalize(&name);
     let mut aliases: Vec<String> = Vec::new();
     for a in row["aliases"].as_array().into_iter().flatten().filter_map(Value::as_str) {
@@ -790,7 +817,14 @@ pub(crate) async fn embed_pending(rt: &Runtime, st: &mut SyncState, rep: &mut Sy
     st.pending_embed = left;
 }
 
-async fn push(rt: &Runtime, dir: &Path, settings: &SyncSettings, pass: Option<&str>, st: &mut SyncState, rep: &mut SyncReport) -> Result<()> {
+async fn push(
+    rt: &Runtime,
+    dir: &Path,
+    settings: &SyncSettings,
+    pass: Option<&str>,
+    st: &mut SyncState,
+    rep: &mut SyncReport,
+) -> Result<()> {
     // Teks polos ditulis di vault lokal dulu, jangan sampai terunggah ke Drive.
     std::fs::create_dir_all(rt.vault.exports_dir())?;
     let plain = rt.vault.exports_dir().join(".sync-snapshot.gz");
@@ -798,7 +832,9 @@ async fn push(rt: &Runtime, dir: &Path, settings: &SyncSettings, pass: Option<&s
     let key = key_fingerprint(pass);
     let dev_dir = dir.join("devices").join(&st.device_id);
     let file = if pass.is_some() { format!("{SNAPSHOT}.age") } else { SNAPSHOT.to_string() };
-    let unchanged = st.last_push_hash.as_deref() == Some(hash.as_str()) && st.last_push_key.as_deref() == Some(key.as_str()) && dev_dir.join(&file).exists();
+    let unchanged = st.last_push_hash.as_deref() == Some(hash.as_str())
+        && st.last_push_key.as_deref() == Some(key.as_str())
+        && dev_dir.join(&file).exists();
     if unchanged {
         let _ = std::fs::remove_file(&plain);
         return Ok(());
@@ -984,5 +1020,9 @@ fn machine_raw() -> Option<String> {
         let out = command_output("reg", &["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])?;
         return out.lines().find(|l| l.contains("MachineGuid"))?.split_whitespace().last().map(str::to_string);
     }
-    ["/etc/machine-id", "/var/lib/dbus/machine-id"].iter().find_map(|p| std::fs::read_to_string(p).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }

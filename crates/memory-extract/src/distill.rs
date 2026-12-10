@@ -71,18 +71,11 @@ fn spread_ok(eps: &[&Episode], min_evidence: usize, min_periods: usize) -> bool 
     if periods.len() >= min_periods {
         return true;
     }
-    let projects: HashSet<&str> = eps
-        .iter()
-        .filter_map(|e| e.project.as_deref().filter(|p| !p.trim().is_empty()))
-        .collect();
+    let projects: HashSet<&str> = eps.iter().filter_map(|e| e.project.as_deref().filter(|p| !p.trim().is_empty())).collect();
     if projects.len() >= min_periods {
         return true;
     }
-    let sources: HashSet<&str> = eps
-        .iter()
-        .map(|e| e.source_id.as_str())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let sources: HashSet<&str> = eps.iter().map(|e| e.source_id.as_str()).filter(|s| !s.is_empty()).collect();
     sources.len() >= min_periods
 }
 
@@ -220,10 +213,8 @@ impl Pipeline {
                 continue;
             }
             report.clusters += 1;
-            let listing: Vec<String> = members
-                .iter()
-                .map(|&i| format!("[{}] ({}) {}", items[i].0.id, items[i].0.time.label(), texts[i]))
-                .collect();
+            let listing: Vec<String> =
+                members.iter().map(|&i| format!("[{}] ({}) {}", items[i].0.id, items[i].0.time.label(), texts[i])).collect();
             let proposal: PrincipleProposal = match complete_json(
                 self.llm.as_ref(),
                 ModelRole::Extract,
@@ -254,7 +245,10 @@ impl Pipeline {
                 .iter()
                 .map(|e| {
                     let d = e.decisions.first();
-                    Evidence { episode_id: e.id.clone(), quote: d.and_then(|d| d.quote.clone()).unwrap_or_else(|| d.map(|d| d.action.clone()).unwrap_or_default()) }
+                    Evidence {
+                        episode_id: e.id.clone(),
+                        quote: d.and_then(|d| d.quote.clone()).unwrap_or_else(|| d.map(|d| d.action.clone()).unwrap_or_default()),
+                    }
                 })
                 .collect();
             let confidence = v.confidence.clamp(0.0, 1.0);
@@ -354,7 +348,9 @@ impl Pipeline {
                 .min();
             let quotes: Vec<String> = sigs
                 .iter()
-                .filter_map(|(e, t)| t.quote.as_ref().map(|q| format!("({}{}) {q}", e.time.label(), if t.polarity < 0 { ", berlawanan" } else { "" })))
+                .filter_map(|(e, t)| {
+                    t.quote.as_ref().map(|q| format!("({}{}) {q}", e.time.label(), if t.polarity < 0 { ", berlawanan" } else { "" }))
+                })
                 .collect();
             let description = complete_json::<TextOut>(
                 self.llm.as_ref(),

@@ -150,7 +150,13 @@ async fn export_markdown(rt: &Runtime, subject: &Subject, dir: &Path) -> Result<
     if !disp.is_empty() {
         readme.push_str("## Sifat & nilai\n\n");
         for d in disp.iter().filter(|d| d.status == ReflectiveStatus::Active) {
-            readme.push_str(&format!("- **{}** ({}–{}): {}\n", d.label, d.valid_from.as_deref().unwrap_or("?"), d.valid_to.as_deref().unwrap_or("sekarang"), d.description));
+            readme.push_str(&format!(
+                "- **{}** ({}–{}): {}\n",
+                d.label,
+                d.valid_from.as_deref().unwrap_or("?"),
+                d.valid_to.as_deref().unwrap_or("sekarang"),
+                d.description
+            ));
         }
         readme.push('\n');
     }
@@ -197,7 +203,9 @@ fn add_dir<W: Write>(tar: &mut tar::Builder<W>, src: &Path, name: &str) -> Resul
 pub async fn backup(rt: &Runtime, out: &Path, age_recipient: Option<&str>) -> Result<PathBuf> {
     let export_dir = export(rt, None).await?;
     let recipient = match age_recipient.filter(|r| !r.trim().is_empty()) {
-        Some(r) => Some(age::x25519::Recipient::from_str(r.trim()).map_err(|e| JobError::Invalid(format!("penerima age tidak valid: {e}")))?),
+        Some(r) => {
+            Some(age::x25519::Recipient::from_str(r.trim()).map_err(|e| JobError::Invalid(format!("penerima age tidak valid: {e}")))?)
+        }
         None => None,
     };
     let path = match &recipient {
@@ -219,7 +227,8 @@ pub async fn backup(rt: &Runtime, out: &Path, age_recipient: Option<&str>) -> Re
         tar.into_inner()?.finish()?.sync_all()?;
     }
     if let Some(r) = &recipient {
-        let enc = age::Encryptor::with_recipients(std::iter::once(r as &dyn age::Recipient)).map_err(|e| JobError::Invalid(e.to_string()))?;
+        let enc =
+            age::Encryptor::with_recipients(std::iter::once(r as &dyn age::Recipient)).map_err(|e| JobError::Invalid(e.to_string()))?;
         let mut w = enc.wrap_output(std::fs::File::create(&path)?)?;
         std::io::copy(&mut std::fs::File::open(&plain)?, &mut w)?;
         // finish() menulis potongan terakhir + tag autentikasi.
@@ -234,7 +243,9 @@ pub async fn restore(rt: &Runtime, archive: &Path, identity_file: Option<&Path>)
     let file = std::fs::File::open(archive)?;
     let reader: Box<dyn std::io::Read> = if archive.to_string_lossy().ends_with(".age") {
         let id_path = identity_file.ok_or_else(|| JobError::Invalid("backup terenkripsi: berikan --identity".into()))?;
-        let ids = age::IdentityFile::from_file(id_path.to_string_lossy().to_string())?.into_identities().map_err(|e| JobError::Invalid(e.to_string()))?;
+        let ids = age::IdentityFile::from_file(id_path.to_string_lossy().to_string())?
+            .into_identities()
+            .map_err(|e| JobError::Invalid(e.to_string()))?;
         let dec = age::Decryptor::new(BufReader::new(file)).map_err(|e| JobError::Invalid(e.to_string()))?;
         Box::new(dec.decrypt(ids.iter().map(|i| i.as_ref() as &dyn age::Identity)).map_err(|e| JobError::Invalid(e.to_string()))?)
     } else {

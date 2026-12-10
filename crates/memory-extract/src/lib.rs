@@ -11,6 +11,7 @@ pub mod consolidate;
 pub mod curate;
 pub mod distill;
 pub mod evaluate;
+pub mod feedback;
 pub mod handoff;
 pub mod ingest;
 pub mod interview;
@@ -138,8 +139,8 @@ pub fn today_iso() -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod testkit;
+mod beacon_tests;
 #[cfg(test)]
 mod pipeline_tests;
 #[cfg(test)]
-mod beacon_tests;
+pub(crate) mod testkit;

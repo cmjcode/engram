@@ -44,7 +44,14 @@ pub struct RepoToml {
 
 impl Default for RepoToml {
     fn default() -> Self {
-        Self { format: REPO_TOML_FORMAT, repo_id: String::new(), hub: String::new(), join_key: String::new(), project: String::new(), share: ShareSettings::default() }
+        Self {
+            format: REPO_TOML_FORMAT,
+            repo_id: String::new(),
+            hub: String::new(),
+            join_key: String::new(),
+            project: String::new(),
+            share: ShareSettings::default(),
+        }
     }
 }
 
@@ -194,7 +201,9 @@ fn note_error(rt: &Runtime, root: &Path, toml: &RepoToml, e: &JobError) {
 }
 
 fn require_toml(root: &Path) -> Result<RepoToml> {
-    read_repo_toml(root).ok_or_else(|| JobError::Invalid(format!("{} belum terhubung ke hub (tidak ada .engram/repo.toml); jalankan `engram repo init`", root.display())))
+    read_repo_toml(root).ok_or_else(|| {
+        JobError::Invalid(format!("{} belum terhubung ke hub (tidak ada .engram/repo.toml); jalankan `engram repo init`", root.display()))
+    })
 }
 
 fn hub_state_for(rs: &RepoState, t: &RepoToml) -> HubRepoState {
@@ -228,24 +237,49 @@ async fn push_unlocked(rt: &Runtime, client: &HubClient, subject: &str, repo: &P
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn push_locked(rt: &Runtime, client: &HubClient, subject: &str, root: &Path, toml: &RepoToml, full: bool, dry_run: bool) -> Result<HubSyncReport> {
+async fn push_locked(
+    rt: &Runtime,
+    client: &HubClient,
+    subject: &str,
+    root: &Path,
+    toml: &RepoToml,
+    full: bool,
+    dry_run: bool,
+) -> Result<HubSyncReport> {
     let t = rb::resolve_target(root, Some(&toml.project))?;
     let names = rt.store.project_names(subject, &t.project).await?;
     let (device_id, skip, rs) = {
         let key = rb::key_of(&t.root);
         let project = t.project.clone();
-        rb::with_state(&rt.vault, |st| (st.device_id.clone(), rb::imported_lessons(st, &project), st.repos.get(&key).cloned().unwrap_or_default()))?
+        rb::with_state(&rt.vault, |st| {
+            (st.device_id.clone(), rb::imported_lessons(st, &project), st.repos.get(&key).cloned().unwrap_or_default())
+        })?
     };
     let records = rb::collect(rt, subject, &t, &names, &bundle_cfg(rt, toml), &skip).await?;
     let hs = hub_state_for(&rs, toml);
-    let current: BTreeMap<String, (String, &rb::Record)> = records.iter().map(|r| (format!("{}/{}", r.kind, r.id), (content_hash(&r.body), r))).collect();
-    let mut rep = HubSyncReport { root: t.root.clone(), project: t.project.clone(), repo_id: toml.repo_id.clone(), hub: toml.hub.clone(), dry_run, cursor: hs.cursor, ..Default::default() };
+    let current: BTreeMap<String, (String, &rb::Record)> =
+        records.iter().map(|r| (format!("{}/{}", r.kind, r.id), (content_hash(&r.body), r))).collect();
+    let mut rep = HubSyncReport {
+        root: t.root.clone(),
+        project: t.project.clone(),
+        repo_id: toml.repo_id.clone(),
+        hub: toml.hub.clone(),
+        dry_run,
+        cursor: hs.cursor,
+        ..Default::default()
+    };
     let upserts: Vec<RecordIn> = current
         .iter()
         .filter(|(k, (h, _))| full || hs.pushed.get(*k) != Some(h))
         .map(|(_, (h, r))| RecordIn { kind: r.kind.to_string(), rid: r.id.clone(), content_hash: h.clone(), body: r.body.clone() })
         .collect();
-    let withdraws: Vec<RecordRef> = hs.pushed.keys().filter(|k| !current.contains_key(*k)).filter_map(|k| k.split_once('/')).map(|(kind, rid)| RecordRef { kind: kind.into(), rid: rid.into() }).collect();
+    let withdraws: Vec<RecordRef> = hs
+        .pushed
+        .keys()
+        .filter(|k| !current.contains_key(*k))
+        .filter_map(|k| k.split_once('/'))
+        .map(|(kind, rid)| RecordRef { kind: kind.into(), rid: rid.into() })
+        .collect();
     rep.unchanged = current.len().saturating_sub(upserts.len()) as u32;
     if dry_run {
         rep.preview = upserts
@@ -288,11 +322,22 @@ async fn push_locked(rt: &Runtime, client: &HubClient, subject: &str, root: &Pat
         let last = i + 1 == n_chunks;
         let keep: Vec<RecordRef> = if full && last {
             let in_this: std::collections::BTreeSet<String> = ups.iter().map(|u| format!("{}/{}", u.kind, u.rid)).collect();
-            current.iter().filter(|(k, _)| !in_this.contains(*k)).map(|(_, (_, r))| RecordRef { kind: r.kind.to_string(), rid: r.id.clone() }).collect()
+            current
+                .iter()
+                .filter(|(k, _)| !in_this.contains(*k))
+                .map(|(_, (_, r))| RecordRef { kind: r.kind.to_string(), rid: r.id.clone() })
+                .collect()
         } else {
             vec![]
         };
-        let body = PushIn { device_id: device_id.clone(), device_name: device.clone(), full: full && last, upserts: ups.clone(), withdraws: if i == 0 { withdraws.clone() } else { vec![] }, keep };
+        let body = PushIn {
+            device_id: device_id.clone(),
+            device_name: device.clone(),
+            full: full && last,
+            upserts: ups.clone(),
+            withdraws: if i == 0 { withdraws.clone() } else { vec![] },
+            keep,
+        };
         let out = client.push(&toml.repo_id, &body).await.map_err(hub_err)?;
         rep.pushed += out.accepted;
         rep.withdrawn += out.withdrawn;
@@ -351,7 +396,13 @@ async fn pull_locked(rt: &Runtime, client: &HubClient, subject: &str, root: &Pat
     rt.pipeline.ensure_subject(subject, None).await?;
     let (device_id, mut rs) = state_of(rt, &t.root)?;
     let mut hs = hub_state_for(&rs, toml);
-    let mut rep = HubSyncReport { root: t.root.clone(), project: t.project.clone(), repo_id: toml.repo_id.clone(), hub: toml.hub.clone(), ..Default::default() };
+    let mut rep = HubSyncReport {
+        root: t.root.clone(),
+        project: t.project.clone(),
+        repo_id: toml.repo_id.clone(),
+        hub: toml.hub.clone(),
+        ..Default::default()
+    };
     let mut imp = BundleReport { dir: t.dir.clone(), project: t.project.clone(), ..Default::default() };
     let mut authors: BTreeMap<String, String> = BTreeMap::new();
     loop {
@@ -363,7 +414,11 @@ async fn pull_locked(rt: &Runtime, client: &HubClient, subject: &str, root: &Pat
             if r.device_id == device_id {
                 continue;
             }
-            let who = Author { key: format!("hub:{}:{}", r.user_id, r.device_id), name: r.body["author"].as_str().filter(|a| !a.trim().is_empty()).unwrap_or(&r.author).to_string(), device: r.device.clone() };
+            let who = Author {
+                key: format!("hub:{}:{}", r.user_id, r.device_id),
+                name: r.body["author"].as_str().filter(|a| !a.trim().is_empty()).unwrap_or(&r.author).to_string(),
+                device: r.device.clone(),
+            };
             let mut row = r.body.clone();
             if let Some(o) = row.as_object_mut()
                 && r.status == "withdrawn"
@@ -416,15 +471,33 @@ async fn init_unlocked(rt: &Runtime, client: &HubClient, subject: &str, repo: &P
         None => {
             let legacy = rb::load_bundle_config(&t.dir);
             let share = ShareSettings {
-                kinds: memory_hub::ids::RECORD_KINDS.iter().filter(|k| **k == "episodes" || legacy.shares(k)).map(|k| k.to_string()).collect(),
+                kinds: memory_hub::ids::RECORD_KINDS
+                    .iter()
+                    .filter(|k| **k == "episodes" || legacy.shares(k))
+                    .map(|k| k.to_string())
+                    .collect(),
                 max_records: legacy.max_records,
                 exclude: legacy.exclude.clone(),
             };
             let out = client
-                .create_repo(&RepoCreateIn { name: t.project.clone(), project: t.project.clone(), remote: git_remote(&t.root), github_full_name: None, share: Some(share.clone()), require_github_verify: None })
+                .create_repo(&RepoCreateIn {
+                    name: t.project.clone(),
+                    project: t.project.clone(),
+                    remote: git_remote(&t.root),
+                    github_full_name: None,
+                    share: Some(share.clone()),
+                    require_github_verify: None,
+                })
                 .await
                 .map_err(hub_err)?;
-            let toml = RepoToml { format: REPO_TOML_FORMAT, repo_id: out.repo.id, hub: client.base().to_string(), join_key: out.join_key, project: t.project.clone(), share };
+            let toml = RepoToml {
+                format: REPO_TOML_FORMAT,
+                repo_id: out.repo.id,
+                hub: client.base().to_string(),
+                join_key: out.join_key,
+                project: t.project.clone(),
+                share,
+            };
             write_repo_toml(&t.root, &toml)?;
             save_state(rt, &t.root, |r| {
                 let mut h = hub_state_for(r, &toml);
@@ -449,22 +522,39 @@ async fn init_unlocked(rt: &Runtime, client: &HubClient, subject: &str, repo: &P
     rep.role = state_of(rt, &t.root)?.1.hub.and_then(|h| h.role);
     rep.commit_hint = Some("git add .engram/repo.toml && git commit -m \"engram: hubungkan memori tim ke hub\"".into());
     if t.dir.join(rb::MEMBERS_DIR).is_dir() {
-        rep.warnings.push("folder .engram/members/ format lama masih ada; jalankan `engram repo migrate` untuk memindahkannya ke hub".into());
+        rep.warnings
+            .push("folder .engram/members/ format lama masih ada; jalankan `engram repo migrate` untuk memindahkannya ke hub".into());
     }
     Ok(rep)
 }
 
 /// Bergabung ke memori repo yang sudah punya `repo.toml` (join key dari berkas itu, atau
 /// verifikasi izin GitHub), lalu tarik memori rekan.
-pub async fn join_repo(rt: &Runtime, client: &HubClient, subject: &str, repo: &Path, github_token: Option<String>) -> Result<HubSyncReport> {
+pub async fn join_repo(
+    rt: &Runtime,
+    client: &HubClient,
+    subject: &str,
+    repo: &Path,
+    github_token: Option<String>,
+) -> Result<HubSyncReport> {
     let _g = RUN_LOCK.lock().await;
     join_unlocked(rt, client, subject, repo, github_token).await
 }
 
-async fn join_unlocked(rt: &Runtime, client: &HubClient, subject: &str, repo: &Path, github_token: Option<String>) -> Result<HubSyncReport> {
+async fn join_unlocked(
+    rt: &Runtime,
+    client: &HubClient,
+    subject: &str,
+    repo: &Path,
+    github_token: Option<String>,
+) -> Result<HubSyncReport> {
     let root = git_root(repo)?;
     let toml = require_toml(&root)?;
-    let body = JoinIn { join_key: Some(toml.join_key.clone()).filter(|k| !k.trim().is_empty()), github_token, device_name: Some(rb::device_name()) };
+    let body = JoinIn {
+        join_key: Some(toml.join_key.clone()).filter(|k| !k.trim().is_empty()),
+        github_token,
+        device_name: Some(rb::device_name()),
+    };
     let out = match client.join(&toml.repo_id, &body).await {
         Ok(o) => o,
         Err(e) => {
@@ -496,9 +586,11 @@ pub async fn migrate_repo(rt: &Runtime, client: &HubClient, subject: &str, repo:
     rep.warnings.retain(|w| !w.contains("engram repo migrate"));
     let toml = require_toml(&t.root)?;
     let dir = t.dir.clone();
-    let members: Vec<rb::MemberDir> = tokio::task::spawn_blocking(move || rb::list_member_ids(&dir).into_iter().map(|id| rb::read_member(&dir.join(rb::MEMBERS_DIR).join(&id), &id)).collect())
-        .await
-        .map_err(|e| JobError::Invalid(format!("membaca bundel lama: {e}")))?;
+    let members: Vec<rb::MemberDir> = tokio::task::spawn_blocking(move || {
+        rb::list_member_ids(&dir).into_iter().map(|id| rb::read_member(&dir.join(rb::MEMBERS_DIR).join(&id), &id)).collect()
+    })
+    .await
+    .map_err(|e| JobError::Invalid(format!("membaca bundel lama: {e}")))?;
     let mut migrated = 0u32;
     for m in &members {
         let author = if m.info.name.trim().is_empty() { m.id.clone() } else { m.info.name.trim().to_string() };
@@ -517,7 +609,17 @@ pub async fn migrate_repo(rt: &Runtime, client: &HubClient, subject: &str, repo:
         }
         for chunk in ups.chunks(PUSH_CHUNK) {
             let out = client
-                .push(&toml.repo_id, &PushIn { device_id: format!("legacy:{}", m.id), device_name: format!("{author} (bundel git)"), full: false, upserts: chunk.to_vec(), withdraws: vec![], keep: vec![] })
+                .push(
+                    &toml.repo_id,
+                    &PushIn {
+                        device_id: format!("legacy:{}", m.id),
+                        device_name: format!("{author} (bundel git)"),
+                        full: false,
+                        upserts: chunk.to_vec(),
+                        withdraws: vec![],
+                        keep: vec![],
+                    },
+                )
                 .await
                 .map_err(hub_err)?;
             migrated += out.accepted;
@@ -550,7 +652,10 @@ pub async fn migrate_repo(rt: &Runtime, client: &HubClient, subject: &str, repo:
         r.fingerprint = None;
         r.pulled.clear();
     })?;
-    rep.commit_hint = Some("git rm -r --cached --ignore-unmatch .engram && git add .engram/repo.toml && git commit -m \"engram: pindahkan memori tim ke hub\"".into());
+    rep.commit_hint = Some(
+        "git rm -r --cached --ignore-unmatch .engram && git add .engram/repo.toml && git commit -m \"engram: pindahkan memori tim ke hub\""
+            .into(),
+    );
     Ok(rep)
 }
 
@@ -746,7 +851,10 @@ pub async fn run_job_with(rt: &Runtime, client: &HubClient, kind: &str, payload:
 /// Klien hub untuk repo `root`: hub dari `repo.toml`, selain itu `hub_override`, lalu
 /// `[repo_share] hub_url`, lalu hub tempat pengguna sedang login.
 pub fn client_for_repo(rt: &Runtime, root: &Path, hub_override: Option<&str>) -> Result<HubClient> {
-    let hint = read_repo_toml(root).map(|t| t.hub).or_else(|| hub_override.map(str::trim).filter(|h| !h.is_empty()).map(str::to_string)).or_else(|| rt.cfg.repo_share.hub_url.clone().filter(|h| !h.trim().is_empty()));
+    let hint = read_repo_toml(root)
+        .map(|t| t.hub)
+        .or_else(|| hub_override.map(str::trim).filter(|h| !h.is_empty()).map(str::to_string))
+        .or_else(|| rt.cfg.repo_share.hub_url.clone().filter(|h| !h.trim().is_empty()));
     HubClient::from_env_or_creds(hint.as_deref()).map_err(hub_err)
 }
 

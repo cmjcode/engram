@@ -84,7 +84,10 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
         return Ok(resp);
     }
     let text = resp.text().await.unwrap_or_default();
-    let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| text.chars().take(200).collect());
+    let msg = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+        .unwrap_or_else(|| text.chars().take(200).collect());
     Err(match status.as_u16() {
         401 => need_login(msg),
         403 => JobError::Hub { msg: format!("server menolak akun ini: {msg}"), retry: false },
@@ -141,7 +144,11 @@ pub(crate) async fn run(rt: &Runtime, url: &str, settings: &SyncSettings, st: &m
     }
 
     // 2. berkas sumber dari server
-    let remote: Vec<String> = check(c.get(api("/sources")).bearer_auth(&token).send().await.map_err(net)?).await?.json::<serde_json::Value>().await.map_err(net)?["files"]
+    let remote: Vec<String> = check(c.get(api("/sources")).bearer_auth(&token).send().await.map_err(net)?)
+        .await?
+        .json::<serde_json::Value>()
+        .await
+        .map_err(net)?["files"]
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
@@ -151,7 +158,11 @@ pub(crate) async fn run(rt: &Runtime, url: &str, settings: &SyncSettings, st: &m
         if dst.exists() {
             continue;
         }
-        let bytes = check(c.get(api(&format!("/sources/{rel}"))).bearer_auth(&token).send().await.map_err(net)?).await?.bytes().await.map_err(net)?;
+        let bytes = check(c.get(api(&format!("/sources/{rel}"))).bearer_auth(&token).send().await.map_err(net)?)
+            .await?
+            .bytes()
+            .await
+            .map_err(net)?;
         write_new(&dst, &bytes)?;
         rep.source_files_in += 1;
     }

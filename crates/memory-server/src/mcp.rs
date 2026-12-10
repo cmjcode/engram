@@ -21,8 +21,8 @@
 
 use std::time::Duration;
 
-use axum::extract::{Extension, Query, State};
 use axum::Json;
+use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -55,7 +55,8 @@ pub enum Profile {
 }
 
 /// Tool yang masuk profil `coding`, urut sesuai prioritas pemakaian.
-pub const CODING_TOOLS: &[&str] = &["project_context", "recall", "get_episodes", "remember", "who_is", "timeline", "principles", "curate_lesson"];
+pub const CODING_TOOLS: &[&str] =
+    &["project_context", "recall", "get_episodes", "remember", "feedback", "who_is", "timeline", "principles", "curate_lesson"];
 
 /// Tool yang masuk profil `operon`, urut sesuai prioritas pemakaian agen tenant.
 pub const OPERON_TOOLS: &[&str] = &["recall", "remember", "who_is", "timeline", "principles", "project_context", "get_episodes"];
@@ -159,6 +160,31 @@ impl RecallOut {
     }
 }
 
+/// Bentuk `structuredContent` tool `principles`: pernyataan + ID bukti (ambil isinya lewat
+/// `get_episodes`), bukan `PrincipleView` utuh beserta kutipan tiap episode bukti.
+#[derive(serde::Serialize, JsonSchema)]
+struct PrincipleOut {
+    id: String,
+    statement: String,
+    domain: String,
+    confidence: f32,
+    relevance: f32,
+    evidence: Vec<String>,
+}
+
+impl PrincipleOut {
+    fn from_view(v: &memory_retrieve::PrincipleView) -> Self {
+        PrincipleOut {
+            id: v.principle.id.clone(),
+            statement: v.principle.statement.clone(),
+            domain: v.principle.domain.clone(),
+            confidence: v.principle.confidence,
+            relevance: v.relevance,
+            evidence: v.evidence.iter().map(|e| e.id.clone()).collect(),
+        }
+    }
+}
+
 fn subject_prop() -> Value {
     json!({"type": "string", "description": "Memory subject ID (default: the vault's default subject)"})
 }
@@ -177,6 +203,8 @@ const READ: Hints = Hints { read_only: true, destructive: false, idempotent: tru
 const APPEND: Hints = Hints { read_only: false, destructive: false, idempotent: true };
 /// Mengubah status butir yang ada secara reversibel (arsip/pulihkan), tanpa menghapus.
 const REVERSIBLE: Hints = Hints { read_only: false, destructive: false, idempotent: true };
+/// Menilai butir yang ada: reversibel, tetapi `useful` menaikkan keyakinan tiap kali dipanggil.
+const ASSESS: Hints = Hints { read_only: false, destructive: false, idempotent: false };
 /// Mengubah status fakta/episode yang ada (non-destruktif, tetapi layak dikonfirmasi).
 const MUTATE: Hints = Hints { read_only: false, destructive: true, idempotent: false };
 
@@ -206,13 +234,16 @@ fn all_tools() -> Vec<Value> {
             "project_context",
             "Project context",
             "Get the full cross-tool context of a project, repository, or service before working on it: the project entity, architecture and configuration facts that hold now, technical decisions and bug fixes, the subject's relevant engineering principles, and related past sessions. When the project belongs to a project group (a shared tag such as 'VOLTUNES', or a parent folder named after one), the result also maps every sibling repository in the group, the umbrella project's shared architecture, cross-repo conventions, and recent group sessions. Passing the group name itself (e.g. 'VOLTUNES') gives the whole group. Call this at the start of a coding task.",
-            schema(json!({
-                "project": {"type": "string", "description": "Project, repository, or service name (e.g. 'LLM-MEMORY' or 'BACKEND/api-data-warehouse')"},
-                "task": {"type": "string", "description": "The specific task or topic being worked on (optional; focuses the result)"},
-                "group": {"type": "boolean", "description": "Include the context of the whole project group (sibling repos sharing a tag). Default true"},
-                "subject": subject_prop(),
-                "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result (default from config, ~2500)"}
-            }), &["project"]),
+            schema(
+                json!({
+                    "project": {"type": "string", "description": "Project, repository, or service name (e.g. 'LLM-MEMORY' or 'BACKEND/api-data-warehouse')"},
+                    "task": {"type": "string", "description": "The specific task or topic being worked on (optional; focuses the result)"},
+                    "group": {"type": "boolean", "description": "Include the context of the whole project group (sibling repos sharing a tag). Default true"},
+                    "subject": subject_prop(),
+                    "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result (default from config, ~2500)"}
+                }),
+                &["project"],
+            ),
             out_schema::<ProjectContextOut>(),
             READ,
         ),
@@ -220,42 +251,40 @@ fn all_tools() -> Vec<Value> {
             "recall",
             "Recall memories",
             "Search the subject's memory (technical decisions, project architecture, bug root causes, stories, facts, work/life principles, traits) with hybrid vector + keyword + graph retrieval. Every fact is labelled 'current' or 'past' with its validity range. Set 'project' to prioritise one project/repository, 'from'/'to' for a time window, and 'as_of' to see memory as it stood on that date. Results come back as a compact index by default; call get_episodes with the IDs you need.",
-            schema(json!({
-                "query": {"type": "string", "description": "Question, topic, bug, or feature/project name"},
-                "project": {"type": "string", "description": "Filter/prioritise a project or service name (e.g. 'LLM-MEMORY' or 'BACKEND/api-master-sensor'). Sibling repos in the same project group (shared tag, e.g. 'VOLTUNES') stay in scope at lower priority; a group name covers the whole group"},
-                "group": {"type": "boolean", "description": "With 'project': also search sibling repos in the same project group. Default true"},
-                "subject": subject_prop(),
-                "from": date("Start of time window"),
-                "to": date("End of time window"),
-                "as_of": date("View memory as of this date"),
-                "kinds": {"type": "array", "items": {"type": "string", "enum": ["episode", "fact", "principle", "disposition"]}, "description": "Restrict result kinds"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-                "detail": {"type": "string", "enum": ["index", "full"], "description": "'index' (default): one line per hit with its ID, date, type and token cost, so you can fetch only what matters with get_episodes; 'full': summaries and fact history inline"},
-                "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result"}
-            }), &["query"]),
+            schema(
+                json!({
+                    "query": {"type": "string", "description": "Question, topic, bug, or feature/project name"},
+                    "project": {"type": "string", "description": "Filter/prioritise a project or service name (e.g. 'LLM-MEMORY' or 'BACKEND/api-master-sensor'). Sibling repos in the same project group (shared tag, e.g. 'VOLTUNES') stay in scope at lower priority; a group name covers the whole group"},
+                    "group": {"type": "boolean", "description": "With 'project': also search sibling repos in the same project group. Default true"},
+                    "subject": subject_prop(),
+                    "from": date("Start of time window"),
+                    "to": date("End of time window"),
+                    "as_of": date("View memory as of this date"),
+                    "kinds": {"type": "array", "items": {"type": "string", "enum": ["episode", "fact", "principle", "disposition"]}, "description": "Restrict result kinds"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "detail": {"type": "string", "enum": ["index", "full"], "description": "'index' (default): one line per hit with its ID, date, type and token cost, so you can fetch only what matters with get_episodes; 'full': summaries and fact history inline"},
+                    "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result"}
+                }),
+                &["query"],
+            ),
             out_schema::<RecallOut>(),
             READ,
         ),
         tool(
             "remember",
             "Remember",
-            "Save a new technical decision, project architecture note, bug root cause, work preference, or personal story/fact to cross-tool long-term memory. The ingestion pipeline filters small talk, so it is safe to call proactively. Identical text is detected as a duplicate.",
-            schema(json!({
-                "text": {"type": "string", "description": "What to remember, in the user's own words where possible. Write [[Project]] to link another project (Obsidian-style); links show up as backlinks and in the project graph."},
-                "source": {"type": "string", "description": "Origin as '<client>:<project>', e.g. 'claude-code:LLM-MEMORY' or 'codex:api-master-sensor'"},
-                "project": {"type": "string", "description": "Related project/repository name (optional; derived from 'source' when it has the '<client>:<project>' form)"},
-                "subject": subject_prop()
-            }), &["text"]),
-            json!({
-                "type": "object",
-                "properties": {
-                    "source_id": {"type": "string", "description": "ID of the stored source document"},
-                    "duplicate": {"type": "boolean", "description": "True when identical text was already stored"},
-                    "job_id": {"type": ["string", "null"], "description": "Background extraction job, null when nothing new to process"},
-                    "note": {"type": "string"}
-                },
-                "required": ["source_id", "duplicate"]
-            }),
+            "Save a new technical decision, project architecture note, bug root cause, work preference, or personal story/fact to cross-tool long-term memory. The ingestion pipeline filters small talk, so it is safe to call proactively. Identical text is detected as a duplicate. The result says what the note became: the episode(s) and facts extracted, or that it was filtered out; with 'wait' 0 it returns at once with state 'pending'. To record an approach that was tried and rejected, say so explicitly (what was tried, why it failed, what to do instead) so later sessions do not retry it.",
+            schema(
+                json!({
+                    "text": {"type": "string", "description": "What to remember, in the user's own words where possible. Write [[Project]] to link another project (Obsidian-style); links show up as backlinks and in the project graph."},
+                    "source": {"type": "string", "description": "Origin as '<client>:<project>', e.g. 'claude-code:LLM-MEMORY' or 'codex:api-master-sensor'"},
+                    "project": {"type": "string", "description": "Related project/repository name (optional; derived from 'source' when it has the '<client>:<project>' form)"},
+                    "wait": {"type": "integer", "minimum": 0, "maximum": 60, "description": "Seconds to wait for extraction so the result can report what was stored (default 8; 0 = do not wait)"},
+                    "subject": subject_prop()
+                }),
+                &["text"],
+            ),
+            out_schema::<crate::api::RememberOutcome>(),
             APPEND,
         ),
         tool(
@@ -270,17 +299,20 @@ fn all_tools() -> Vec<Value> {
             "timeline",
             "Timeline",
             "Chronological sequence of episodes and fact changes, optionally filtered by entity/project ('entity'), life or project phase ('phase'), or time window. Pass 'anchor' (an episode ID from recall or the session index) to see what happened before and after that memory in the same project.",
-            schema(json!({
-                "subject": subject_prop(),
-                "entity": {"type": "string", "description": "Person, project, component, or place name"},
-                "phase": {"type": "string", "description": "Life phase or project phase"},
-                "from": date("Start"), "to": date("End"),
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
-                "anchor": {"type": "string", "description": "Episode ID to centre the timeline on (from recall / get_episodes / session index)"},
-                "before": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Episodes before the anchor (default 3)"},
-                "after": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Episodes after the anchor (default 3)"},
-                "project": {"type": "string", "description": "Restrict the anchor neighbourhood to this project (default: the anchor's project)"}
-            }), &[]),
+            schema(
+                json!({
+                    "subject": subject_prop(),
+                    "entity": {"type": "string", "description": "Person, project, component, or place name"},
+                    "phase": {"type": "string", "description": "Life phase or project phase"},
+                    "from": date("Start"), "to": date("End"),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "anchor": {"type": "string", "description": "Episode ID to centre the timeline on (from recall / get_episodes / session index)"},
+                    "before": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Episodes before the anchor (default 3)"},
+                    "after": {"type": "integer", "minimum": 0, "maximum": 50, "description": "Episodes after the anchor (default 3)"},
+                    "project": {"type": "string", "description": "Restrict the anchor neighbourhood to this project (default: the anchor's project)"}
+                }),
+                &[],
+            ),
             out_schema::<memory_retrieve::Timeline>(),
             READ,
         ),
@@ -288,11 +320,14 @@ fn all_tools() -> Vec<Value> {
             "get_episodes",
             "Get episodes",
             "Fetch the full details of specific memories by ID (text, summary, decisions, facts, files touched, concepts, lessons, source). Use after recall, timeline, or the session-start index; always batch several IDs in one call. Roughly 300-1000 tokens per episode.",
-            schema(json!({
-                "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 25, "description": "Episode IDs (with or without the 'ep:' prefix)"},
-                "subject": subject_prop(),
-                "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result"}
-            }), &["ids"]),
+            schema(
+                json!({
+                    "ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 25, "description": "Episode IDs (with or without the 'ep:' prefix)"},
+                    "subject": subject_prop(),
+                    "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result"}
+                }),
+                &["ids"],
+            ),
             out_schema::<memory_retrieve::EpisodesDetail>(),
             READ,
         ),
@@ -300,8 +335,15 @@ fn all_tools() -> Vec<Value> {
             "principles",
             "Principles",
             "The subject's working principles, engineering standards, preferences, and decision patterns, each backed by several real episodes across time and projects, ranked by relevance to the given situation.",
-            schema(json!({"situation": {"type": "string", "description": "The situation or decision at hand"}, "subject": subject_prop()}), &[]),
-            json!({"type": "object", "properties": {"principles": {"type": "array", "items": out_schema::<memory_retrieve::PrincipleView>()}}, "required": ["principles"]}),
+            schema(
+                json!({
+                    "situation": {"type": "string", "description": "The situation or decision at hand. With it, only principles relevant to it are returned; without it, the strongest principles by confidence"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum principles (default 8)"},
+                    "subject": subject_prop()
+                }),
+                &[],
+            ),
+            json!({"type": "object", "properties": {"principles": {"type": "array", "items": out_schema::<PrincipleOut>()}}, "required": ["principles"]}),
             READ,
         ),
         tool(
@@ -362,51 +404,54 @@ fn all_tools() -> Vec<Value> {
             "compact",
             "Compact memory",
             "Summarise and compact memory non-destructively, keeping the original evidence. mode='candidates' lists clusters of similar episodes, overlapping facts per entity, and open reviews; mode='apply' submits a curated plan (episode_rollups mark micro-episodes as retellings of a new canonical episode, fact_merges merge duplicate facts, fact_closures close outdated facts, fact_rejections drop transient states); mode='auto' runs the compaction with the server's own LLM.",
-            schema(json!({
-                "subject": subject_prop(),
-                "mode": {"type": "string", "enum": ["candidates", "apply", "auto"], "description": "Operation mode (default: 'apply' when a plan is given, otherwise 'candidates')"},
-                "plan": {
-                    "type": "object",
-                    "description": "Compaction plan for mode='apply'",
-                    "properties": {
-                        "episode_rollups": {
-                            "type": "array",
-                            "items": schema(json!({
-                                "episode_ids": {"type": "array", "items": {"type": "string"}},
-                                "title": {"type": "string"},
-                                "summary": {"type": "string"},
-                                "text": {"type": "string"}
-                            }), &["episode_ids", "title", "summary", "text"])
-                        },
-                        "fact_merges": {
-                            "type": "array",
-                            "items": schema(json!({
-                                "keep_id": {"type": "string"},
-                                "absorb_ids": {"type": "array", "items": {"type": "string"}},
-                                "predicate": {"type": "string"},
-                                "object_text": {"type": "string"}
-                            }), &["keep_id", "absorb_ids"])
-                        },
-                        "fact_closures": {
-                            "type": "array",
-                            "items": schema(json!({
-                                "fact_id": {"type": "string"},
-                                "valid_to": {"type": "string"},
-                                "superseded_by": {"type": "string"}
-                            }), &["fact_id"])
-                        },
-                        "fact_rejections": {"type": "array", "items": {"type": "string"}},
-                        "review_decisions": {
-                            "type": "array",
-                            "items": schema(json!({
-                                "review_id": {"type": "string"},
-                                "decision": {"type": "string", "enum": ["approve", "reject", "keep_both"]},
-                                "note": {"type": "string"}
-                            }), &["review_id", "decision"])
+            schema(
+                json!({
+                    "subject": subject_prop(),
+                    "mode": {"type": "string", "enum": ["candidates", "apply", "auto"], "description": "Operation mode (default: 'apply' when a plan is given, otherwise 'candidates')"},
+                    "plan": {
+                        "type": "object",
+                        "description": "Compaction plan for mode='apply'",
+                        "properties": {
+                            "episode_rollups": {
+                                "type": "array",
+                                "items": schema(json!({
+                                    "episode_ids": {"type": "array", "items": {"type": "string"}},
+                                    "title": {"type": "string"},
+                                    "summary": {"type": "string"},
+                                    "text": {"type": "string"}
+                                }), &["episode_ids", "title", "summary", "text"])
+                            },
+                            "fact_merges": {
+                                "type": "array",
+                                "items": schema(json!({
+                                    "keep_id": {"type": "string"},
+                                    "absorb_ids": {"type": "array", "items": {"type": "string"}},
+                                    "predicate": {"type": "string"},
+                                    "object_text": {"type": "string"}
+                                }), &["keep_id", "absorb_ids"])
+                            },
+                            "fact_closures": {
+                                "type": "array",
+                                "items": schema(json!({
+                                    "fact_id": {"type": "string"},
+                                    "valid_to": {"type": "string"},
+                                    "superseded_by": {"type": "string"}
+                                }), &["fact_id"])
+                            },
+                            "fact_rejections": {"type": "array", "items": {"type": "string"}},
+                            "review_decisions": {
+                                "type": "array",
+                                "items": schema(json!({
+                                    "review_id": {"type": "string"},
+                                    "decision": {"type": "string", "enum": ["approve", "reject", "keep_both"]},
+                                    "note": {"type": "string"}
+                                }), &["review_id", "decision"])
+                            }
                         }
                     }
-                }
-            }), &[]),
+                }),
+                &[],
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -422,43 +467,65 @@ fn all_tools() -> Vec<Value> {
             "curate_lesson",
             "Curate a project lesson",
             "Review, write, or edit project lessons (recurring conventions, corrections, pitfalls, discoveries, workflows, debugging patterns; shown as 'ls:<id>' in project_context and the session-start context). Only lessons with status 'active' reach agents; extracted or authored lessons start as 'candidate' until reviewed. action='create' writes a new candidate from a session (kind, title, detail, applicability, optional tags, session_id or project, evidence_events); it always needs human review, so never approve your own candidate without the user's consent. action='approve' activates a candidate; action='reject' drops it for good; action='supersede' replaces it with the active lesson 'replacement'. action='archive' hides a lesson from every context (non-destructive; start 'reason' with 'salah:' when it is wrong so extraction and team sync never revive it); action='restore' makes it active again; action='edit' changes title, detail, kind, applicability, or tags. action='skill' returns the SKILL.md draft and target path for an active lesson without writing any file. Never put secrets, internal hostnames, or personal data in a lesson.",
-            schema(json!({
-                "subject": subject_prop(),
-                "id": {"type": "string", "description": "Lesson ID, with or without the 'ls:' prefix (not needed for action='create')"},
-                "action": {"type": "string", "enum": ["create", "approve", "reject", "supersede", "archive", "restore", "edit", "skill"], "description": "What to do with the lesson"},
-                "reason": {"type": "string", "description": "archive/reject/supersede: why. Prefix 'salah:' when the lesson is wrong (it will not come back)"},
-                "title": {"type": "string", "description": "create/edit: short imperative title"},
-                "detail": {"type": "string", "description": "create/edit: what failed, what worked, and how to verify it"},
-                "kind": {"type": "string", "enum": ["convention", "correction", "pitfall", "discovery", "workflow", "debugging_pattern"], "description": "create/edit: lesson kind"},
-                "applicability": {"type": "string", "description": "create/edit: when the lesson applies (trigger: a command, path, or error message)"},
-                "tags": {"type": "array", "items": {"type": "string"}, "description": "create/edit: tags (full replacement on edit)"},
-                "session_id": {"type": "string", "description": "create: the agent session the lesson comes from"},
-                "project": {"type": "string", "description": "create: project name when there is no session_id"},
-                "evidence_events": {"type": "array", "items": {"type": "string"}, "description": "create: session event IDs ('ev:...') from session_activity that support the lesson"},
-                "replacement": {"type": "string", "description": "supersede: ID of the active lesson that replaces this one"}
-            }), &["action"]),
+            schema(
+                json!({
+                    "subject": subject_prop(),
+                    "id": {"type": "string", "description": "Lesson ID, with or without the 'ls:' prefix (not needed for action='create')"},
+                    "action": {"type": "string", "enum": ["create", "approve", "reject", "supersede", "archive", "restore", "edit", "skill"], "description": "What to do with the lesson"},
+                    "reason": {"type": "string", "description": "archive/reject/supersede: why. Prefix 'salah:' when the lesson is wrong (it will not come back)"},
+                    "title": {"type": "string", "description": "create/edit: short imperative title"},
+                    "detail": {"type": "string", "description": "create/edit: what failed, what worked, and how to verify it"},
+                    "kind": {"type": "string", "enum": ["convention", "correction", "pitfall", "discovery", "workflow", "debugging_pattern"], "description": "create/edit: lesson kind"},
+                    "applicability": {"type": "string", "description": "create/edit: when the lesson applies (trigger: a command, path, or error message)"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "create/edit: tags (full replacement on edit)"},
+                    "session_id": {"type": "string", "description": "create: the agent session the lesson comes from"},
+                    "project": {"type": "string", "description": "create: project name when there is no session_id"},
+                    "evidence_events": {"type": "array", "items": {"type": "string"}, "description": "create: session event IDs ('ev:...') from session_activity that support the lesson"},
+                    "replacement": {"type": "string", "description": "supersede: ID of the active lesson that replaces this one"}
+                }),
+                &["action"],
+            ),
             out_schema::<memory_core::model::Lesson>(),
             REVERSIBLE,
+        ),
+        tool(
+            "feedback",
+            "Rate a memory item",
+            "Tell the memory that an item it just gave you is wrong, stale, or useful, right after you checked it against the code or the user. Use the IDs shown in project_context, recall, and the session-start context: 'f:<id>' (fact), 'ls:<id>' (lesson), 'ep:<id>' (episode), or a principle ID. verdict='stale': it was true but no longer holds (a fact is closed as history; a lesson is archived; an episode loses importance). verdict='wrong': it was never true (a fact is rejected; a lesson is archived as wrong and never revived; an episode is quarantined). verdict='useful': it was correct and helped (confidence rises slightly). Nothing is deleted; every change can be undone through curation.",
+            schema(
+                json!({
+                    "subject": subject_prop(),
+                    "id": {"type": "string", "description": "Item ID with its prefix as shown: 'f:...', 'ls:...', 'ep:...', or a principle ID"},
+                    "verdict": {"type": "string", "enum": ["useful", "wrong", "stale"], "description": "Your assessment of the item"},
+                    "note": {"type": "string", "description": "Optional: why (e.g. what the code shows now)"}
+                }),
+                &["id", "verdict"],
+            ),
+            out_schema::<memory_extract::feedback::FeedbackOutcome>(),
+            ASSESS,
         ),
         tool(
             "session_activity",
             "Search agent session activity",
             "Inspect the raw activity of past AI-agent sessions (prompts, shell commands, file edits and reads, MCP calls, errors, token usage), as captured by the engram hooks. Use it to answer 'what was actually run', to find a failed command and whether the retry succeeded, or to gather evidence event IDs before writing a lesson. mode='search' (default) finds events across sessions (filter by query, project, client, session_id, from/to, kinds, failed_only); mode='summary' summarises one session (files changed, failures with retry outcome, MCP usage, tokens); mode='event' returns the full text of the given event IDs; mode='filters' lists the available clients, projects, and date range. This is raw activity, not distilled memory: prefer recall or project_context for decisions and facts.",
-            schema(json!({
-                "subject": subject_prop(),
-                "mode": {"type": "string", "enum": ["search", "summary", "event", "filters"], "description": "What to return (default 'search')"},
-                "query": {"type": "string", "description": "search: words that must all appear in the tool name, summary, or text"},
-                "project": {"type": "string", "description": "search: restrict to a project"},
-                "client": {"type": "string", "description": "search: restrict to a client (e.g. 'claude-code')"},
-                "session_id": {"type": "string", "description": "search: restrict to one session; summary: the session to summarise"},
-                "from": date("search: start of time window"),
-                "to": date("search: end of time window"),
-                "kinds": {"type": "array", "items": {"type": "string", "enum": ["prompt", "assistant", "tool_call", "command", "file_edit", "file_read", "mcp", "usage", "error", "handoff"]}, "description": "search: restrict event kinds"},
-                "failed_only": {"type": "boolean", "description": "search: only failed commands, tool calls, and errors"},
-                "ids": {"type": "array", "items": {"type": "string"}, "description": "event: event IDs ('ev:...') to fetch in full"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "search: max events (default 50)"},
-                "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result"}
-            }), &[]),
+            schema(
+                json!({
+                    "subject": subject_prop(),
+                    "mode": {"type": "string", "enum": ["search", "summary", "event", "filters"], "description": "What to return (default 'search')"},
+                    "query": {"type": "string", "description": "search: words that must all appear in the tool name, summary, or text"},
+                    "project": {"type": "string", "description": "search: restrict to a project"},
+                    "client": {"type": "string", "description": "search: restrict to a client (e.g. 'claude-code')"},
+                    "session_id": {"type": "string", "description": "search: restrict to one session; summary: the session to summarise"},
+                    "from": date("search: start of time window"),
+                    "to": date("search: end of time window"),
+                    "kinds": {"type": "array", "items": {"type": "string", "enum": ["prompt", "assistant", "tool_call", "command", "file_edit", "file_read", "mcp", "usage", "error", "handoff"]}, "description": "search: restrict event kinds"},
+                    "failed_only": {"type": "boolean", "description": "search: only failed commands, tool calls, and errors"},
+                    "ids": {"type": "array", "items": {"type": "string"}, "description": "event: event IDs ('ev:...') to fetch in full"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "search: max events (default 50)"},
+                    "budget": {"type": "integer", "minimum": 200, "maximum": 50000, "description": "Approximate token budget for the text result"}
+                }),
+                &[],
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -475,22 +542,25 @@ fn all_tools() -> Vec<Value> {
             "curate",
             "Curate entities",
             "Manually curate the knowledge graph. Entity names are unique identities: one name (or alias) = one entity. action='find_entities' searches entities by name/alias (query, optional kind). action='rename_entity' renames entity 'id' to 'name' (optionally replacing 'aliases' or changing 'kind'); the old name becomes an alias. If the new name or an alias already belongs to another entity, the result is a merge preview, and calling again with confirm=true merges them into one ID (the existing owner of the name survives; the subject's own entity always survives). action='create_entity' adds an entity (name, kind); an existing name returns its owner instead. action='find_duplicates' lists groups of entities that share a name/alias. action='merge_entities' merges entity 'from' into 'into' when both are the same thing although named differently: aliases, facts, kinship, episodes and project metadata move to 'into', duplicate facts are absorbed, and 'from' is kept as status 'merged' (non-destructive). Run with dry_run=true first to preview; a real merge requires confirm=true.",
-            schema(json!({
-                "subject": subject_prop(),
-                "action": {"type": "string", "enum": ["find_entities", "rename_entity", "create_entity", "find_duplicates", "merge_entities"], "description": "Curation action"},
-                "id": {"type": "string", "description": "rename_entity: ID of the entity to edit"},
-                "name": {"type": "string", "description": "rename_entity/create_entity: the (new) unique name"},
-                "aliases": {"type": "array", "items": {"type": "string"}, "description": "rename_entity: full replacement alias list (omit to keep); create_entity: initial aliases"},
-                "query": {"type": "string", "description": "find_entities: name or alias to search (substring)"},
-                "kind": {"type": "string", "description": "find_entities: optional kind filter; rename_entity/create_entity: entity kind (person, project, org, component, tool, place, event, object, concept)"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "find_entities: max results (default 20)"},
-                "from": {"type": "string", "description": "merge_entities: ID of the entity to absorb"},
-                "into": {"type": "string", "description": "merge_entities: ID of the entity to keep"},
-                "canonical_name": {"type": "string", "description": "merge_entities: optional new canonical name for 'into'; the old name becomes an alias"},
-                "dry_run": {"type": "boolean", "description": "merge_entities: only preview the impact"},
-                "force": {"type": "boolean", "description": "merge_entities: allow merging entities of different kinds"},
-                "confirm": {"type": "boolean", "description": "merge_entities: must be true for a real (non dry-run) merge; rename_entity: true to merge when the name is already taken"}
-            }), &["action"]),
+            schema(
+                json!({
+                    "subject": subject_prop(),
+                    "action": {"type": "string", "enum": ["find_entities", "rename_entity", "create_entity", "find_duplicates", "merge_entities"], "description": "Curation action"},
+                    "id": {"type": "string", "description": "rename_entity: ID of the entity to edit"},
+                    "name": {"type": "string", "description": "rename_entity/create_entity: the (new) unique name"},
+                    "aliases": {"type": "array", "items": {"type": "string"}, "description": "rename_entity: full replacement alias list (omit to keep); create_entity: initial aliases"},
+                    "query": {"type": "string", "description": "find_entities: name or alias to search (substring)"},
+                    "kind": {"type": "string", "description": "find_entities: optional kind filter; rename_entity/create_entity: entity kind (person, project, org, component, tool, place, event, object, concept)"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "find_entities: max results (default 20)"},
+                    "from": {"type": "string", "description": "merge_entities: ID of the entity to absorb"},
+                    "into": {"type": "string", "description": "merge_entities: ID of the entity to keep"},
+                    "canonical_name": {"type": "string", "description": "merge_entities: optional new canonical name for 'into'; the old name becomes an alias"},
+                    "dry_run": {"type": "boolean", "description": "merge_entities: only preview the impact"},
+                    "force": {"type": "boolean", "description": "merge_entities: allow merging entities of different kinds"},
+                    "confirm": {"type": "boolean", "description": "merge_entities: must be true for a real (non dry-run) merge; rename_entity: true to merge when the name is already taken"}
+                }),
+                &["action"],
+            ),
             json!({
                 "type": "object",
                 "properties": {
@@ -539,7 +609,8 @@ async fn curate(st: &AppState, subject: &str, args: &Value) -> Result<Value, Str
                 return Err("merge sungguhan wajib confirm=true (jalankan dry_run=true dulu untuk pratinjau)".into());
             }
             let r = st.rt.pipeline.merge_entities_manual(subject, &req).await.map_err(|e| e.to_string())?;
-            let name = |e: &Option<memory_core::model::Entity>, id: &str| e.as_ref().map(|x| x.name.clone()).unwrap_or_else(|| id.to_string());
+            let name =
+                |e: &Option<memory_core::model::Entity>, id: &str| e.as_ref().map(|x| x.name.clone()).unwrap_or_else(|| id.to_string());
             let mut out = format!(
                 "{} '{}' → '{}': {} fakta, {} kekerabatan, {} episode dipindah; {} fakta kembar diserap",
                 if r.dry_run { "Pratinjau merge" } else { "Merge selesai" },
@@ -576,8 +647,17 @@ async fn curate(st: &AppState, subject: &str, args: &Value) -> Result<Value, Str
                 EditStatus::MergeRequired => {
                     let mut t = String::from("Nama/alias sudah dipakai entitas lain. Penggabungan yang akan terjadi:\n");
                     for r in &o.merges {
-                        let n = |e: &Option<memory_core::model::Entity>| e.as_ref().map(|x| format!("{} [{}]", x.name, x.id)).unwrap_or_default();
-                        t.push_str(&format!("- {} → {}: {} fakta, {} kekerabatan, {} episode\n", n(&r.from), n(&r.into), r.facts_moved, r.kin_moved, r.episodes_moved));
+                        let n = |e: &Option<memory_core::model::Entity>| {
+                            e.as_ref().map(|x| format!("{} [{}]", x.name, x.id)).unwrap_or_default()
+                        };
+                        t.push_str(&format!(
+                            "- {} → {}: {} fakta, {} kekerabatan, {} episode\n",
+                            n(&r.from),
+                            n(&r.into),
+                            r.facts_moved,
+                            r.kin_moved,
+                            r.episodes_moved
+                        ));
                     }
                     t.push_str("Panggil lagi dengan confirm=true untuk menggabungkan.");
                     t
@@ -596,11 +676,15 @@ async fn curate(st: &AppState, subject: &str, args: &Value) -> Result<Value, Str
             let req = memory_extract::curate::EntityCreate {
                 name: s("name").ok_or("name wajib diisi")?,
                 kind: s("kind").map(|k| memory_core::model::EntityKind::parse(&k)).unwrap_or_default(),
-                aliases: args["aliases"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                aliases: args["aliases"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
                 description: String::new(),
             };
             let o = st.rt.pipeline.create_entity(subject, &req).await.map_err(|e| e.to_string())?;
-            let head = if o.status == memory_extract::curate::EditStatus::Exists { "Nama sudah dipakai; entitas yang ada:" } else { "Dibuat:" };
+            let head =
+                if o.status == memory_extract::curate::EditStatus::Exists { "Nama sudah dipakai; entitas yang ada:" } else { "Dibuat:" };
             let line = o.entity.as_ref().map(entity_line).unwrap_or_default();
             Ok(text_result(format!("{head}\n{line}"), Some(json!({"action": "create_entity", "outcome": o}))))
         }
@@ -663,7 +747,12 @@ async fn session_activity(st: &AppState, subject: &str, args: &Value) -> Result<
             let mut last = "";
             for e in &events {
                 if e.session_id != last {
-                    out.push_str(&format!("## sesi {} ({}{})\n", e.session_id, e.client, e.project.as_deref().map(|p| format!(", {p}")).unwrap_or_default()));
+                    out.push_str(&format!(
+                        "## sesi {} ({}{})\n",
+                        e.session_id,
+                        e.client,
+                        e.project.as_deref().map(|p| format!(", {p}")).unwrap_or_default()
+                    ));
                     last = &e.session_id;
                 }
                 out.push_str(&event_line(e));
@@ -688,7 +777,10 @@ async fn session_activity(st: &AppState, subject: &str, args: &Value) -> Result<
                 sum.events
             );
             if sum.usage_reported {
-                out.push_str(&format!("Token: masuk {}, keluar {}, cache baca {}, cache tulis {}.\n", sum.usage.input_tokens, sum.usage.output_tokens, sum.usage.cache_read_tokens, sum.usage.cache_write_tokens));
+                out.push_str(&format!(
+                    "Token: masuk {}, keluar {}, cache baca {}, cache tulis {}.\n",
+                    sum.usage.input_tokens, sum.usage.output_tokens, sum.usage.cache_read_tokens, sum.usage.cache_write_tokens
+                ));
             } else {
                 out.push_str("Token: tidak dilaporkan client ini.\n");
             }
@@ -705,7 +797,11 @@ async fn session_activity(st: &AppState, subject: &str, args: &Value) -> Result<
                 out.push_str("\n## Kegagalan\n");
                 for f in sum.failures.iter().take(30) {
                     let outcome = serde_json::to_value(f.outcome).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-                    out.push_str(&format!("- {} | {} | percobaan ulang: {outcome}\n", f.event_id, f.summary.split_whitespace().collect::<Vec<_>>().join(" ")));
+                    out.push_str(&format!(
+                        "- {} | {} | percobaan ulang: {outcome}\n",
+                        f.event_id,
+                        f.summary.split_whitespace().collect::<Vec<_>>().join(" ")
+                    ));
                 }
             }
             if !sum.mcp.is_empty() {
@@ -800,7 +896,85 @@ async fn call_tool(st: &AppState, name: &str, args: &Value) -> Result<Value, Str
         let cut = memory_retrieve::fit_text(text, max_chars);
         v["structuredContent"]["context"] = json!(cut);
     }
+    // Pagar terakhir untuk SELURUH `structuredContent`: klien seperti Claude Code membacanya
+    // alih-alih teks, jadi tool yang menaruh daftar penuh di sana (timeline, family_tree,
+    // session_activity, compact, curate, ...) bisa membanjiri konteks walau teksnya sudah
+    // dipangkas. Ruang tambahan untuk ID/metadata di luar teks.
+    let structured_max = max_chars + STRUCTURED_SLACK_CHARS;
+    if let Some(sc) = v.get_mut("structuredContent")
+        && shrink_json(sc, structured_max)
+        && let Some(text) = v["content"][0]["text"].as_str()
+    {
+        v["content"][0]["text"] =
+            json!(format!("{text}\n\n[structuredContent dipangkas ke anggaran; persempit query/parameter atau ambil detail per ID]"));
+    }
     Ok(v)
+}
+
+/// Lama tunggu bawaan `remember` agar hasil ekstraksi bisa dilaporkan (detik).
+const REMEMBER_WAIT_SECS: u64 = 8;
+
+/// Ruang tambahan (karakter) `structuredContent` di atas anggaran teks.
+const STRUCTURED_SLACK_CHARS: usize = 2048;
+/// String yang dipendekkan penyusut tidak dibuat lebih pendek dari ini.
+const SHRINK_MIN_STRING: usize = 80;
+
+fn json_len(v: &Value) -> usize {
+    serde_json::to_string(v).map(|s| s.len()).unwrap_or(0)
+}
+
+/// Kecilkan `v` sampai hasil serialisasinya ≤ `max` byte dengan tetap mempertahankan
+/// bentuknya (agar masih sah terhadap `outputSchema`): hanya memotong ekor array (urutan
+/// = peringkat, jadi butir teratas bertahan) dan memendekkan string panjang. Kunci objek
+/// tidak pernah dibuang. Mengembalikan `true` bila ada yang dipangkas.
+fn shrink_json(v: &mut Value, max: usize) -> bool {
+    let mut changed = false;
+    for _ in 0..64 {
+        let size = json_len(v);
+        if size <= max {
+            break;
+        }
+        if !shrink_step(v, size - max) {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Satu langkah: turun ke anak terbesar selama ia mendominasi; di array yang bobotnya
+/// tersebar, buang elemen ekor sampai `excess` byte tertutup; di string, potong.
+fn shrink_step(v: &mut Value, excess: usize) -> bool {
+    match v {
+        Value::Array(a) if !a.is_empty() => {
+            let sizes: Vec<usize> = a.iter().map(json_len).collect();
+            let total: usize = sizes.iter().sum();
+            let (big, &big_size) = sizes.iter().enumerate().max_by_key(|(_, s)| **s).unwrap_or((0, &0));
+            if (a.len() == 1 || big_size * 2 > total) && shrink_step(&mut a[big], excess) {
+                return true;
+            }
+            let mut removed = 0;
+            while removed < excess && a.pop().is_some() {
+                removed += sizes[a.len()] + 1;
+            }
+            true
+        }
+        Value::Object(o) => {
+            let mut keys: Vec<(String, usize)> = o.iter().map(|(k, x)| (k.clone(), json_len(x))).collect();
+            keys.sort_by_key(|k| std::cmp::Reverse(k.1));
+            keys.into_iter().any(|(k, _)| o.get_mut(&k).is_some_and(|x| shrink_step(x, excess)))
+        }
+        Value::String(s) => {
+            let n = s.chars().count();
+            if n <= SHRINK_MIN_STRING {
+                return false;
+            }
+            let keep = n.saturating_sub(excess + 1).max(SHRINK_MIN_STRING);
+            *s = format!("{}…", s.chars().take(keep).collect::<String>());
+            true
+        }
+        _ => false,
+    }
 }
 
 async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Value, String> {
@@ -820,7 +994,10 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                 from: s("from"),
                 to: s("to"),
                 as_of: s("as_of"),
-                kinds: args["kinds"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                kinds: args["kinds"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default(),
                 limit: args["limit"].as_u64().map(|x| x as usize),
                 // Agent: indeks ringkas dulu, detail per ID lewat get_episodes.
                 detail: Some(s("detail").unwrap_or_else(|| "index".into())),
@@ -846,7 +1023,8 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
             Ok(text_result(pc.context.clone(), Some(slim)))
         }
         "get_episodes" => {
-            let ids: Vec<String> = args["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let ids: Vec<String> =
+                args["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             if ids.is_empty() {
                 return Err("ids wajib diisi".into());
             }
@@ -868,7 +1046,12 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                         t.push_str(&format!("\n- {} (berlaku sekarang)", f.statement));
                     }
                     for f in &w.history {
-                        t.push_str(&format!("\n- {} (dulu, {}–{})", f.statement, f.valid_from.as_deref().unwrap_or("?"), f.valid_to.as_deref().unwrap_or("?")));
+                        t.push_str(&format!(
+                            "\n- {} (dulu, {}–{})",
+                            f.statement,
+                            f.valid_from.as_deref().unwrap_or("?"),
+                            f.valid_to.as_deref().unwrap_or("?")
+                        ));
                     }
                     for k in &w.kin {
                         t.push_str(&format!("\n- {}: {}{}", k.relation, k.name, if k.inferred { " (turunan)" } else { "" }));
@@ -889,7 +1072,14 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                     r.timeline_around(&subject, &anchor, before, after, s("project").as_deref()).await.map_err(e)?
                 }
                 None => r
-                    .timeline(&subject, s("entity").as_deref(), s("phase").as_deref(), s("from").as_deref(), s("to").as_deref(), args["limit"].as_u64().unwrap_or(100) as usize)
+                    .timeline(
+                        &subject,
+                        s("entity").as_deref(),
+                        s("phase").as_deref(),
+                        s("from").as_deref(),
+                        s("to").as_deref(),
+                        args["limit"].as_u64().unwrap_or(100) as usize,
+                    )
                     .await
                     .map_err(e)?,
             };
@@ -898,7 +1088,14 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                 .iter()
                 .map(|i| {
                     if i.kind == "episode" {
-                        let line = memory_retrieve::index_line(&i.id, i.date.as_deref().unwrap_or("?"), i.obs_type.as_deref(), i.project.as_deref(), &i.label, i.approx_tokens);
+                        let line = memory_retrieve::index_line(
+                            &i.id,
+                            i.date.as_deref().unwrap_or("?"),
+                            i.obs_type.as_deref(),
+                            i.project.as_deref(),
+                            &i.label,
+                            i.approx_tokens,
+                        );
                         if i.anchor { format!("{line} <- jangkar") } else { line }
                     } else {
                         format!("- {} [{}] {} ({})", i.date.as_deref().unwrap_or("?"), i.kind, i.label, i.id)
@@ -909,14 +1106,33 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
             Ok(text_result(if t.is_empty() { "Tidak ada catatan.".into() } else { t }, Some(json!(tl))))
         }
         "principles" => {
-            let ps = r.principles(&subject, s("situation").as_deref()).await.map_err(e)?;
-            let t = ps
+            let limit = args["limit"].as_u64().map(|x| x as usize).unwrap_or(8).clamp(1, 30);
+            let situation = s("situation");
+            // Dengan situasi: hanya yang relevan (tanpa kembar). Tanpa situasi: urutan keyakinan.
+            // Dulu seluruh prinsip (ratusan, beserta bukti) masuk `structuredContent` (~1,6 MB).
+            let ps = match situation.as_deref() {
+                Some(sit) => r.relevant_principles(&subject, sit, limit).await.map_err(e)?,
+                None => memory_retrieve::dedup_principles(r.principles(&subject, None).await.map_err(e)?, limit),
+            };
+            let out: Vec<PrincipleOut> = ps.iter().map(PrincipleOut::from_view).collect();
+            let t = out
                 .iter()
-                .take(10)
-                .map(|p| format!("- {} (keyakinan {:.2}; bukti: {})", p.principle.statement, p.principle.confidence, p.evidence.iter().map(|e| format!("[ep:{}]", e.id)).collect::<Vec<_>>().join("")))
+                .map(|p| {
+                    format!(
+                        "- {} (keyakinan {:.2}; bukti: {})",
+                        p.statement,
+                        p.confidence,
+                        p.evidence.iter().map(|e| format!("[ep:{e}]")).collect::<Vec<_>>().join("")
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
-            Ok(text_result(if t.is_empty() { "Belum ada prinsip yang cukup bukti.".into() } else { t }, Some(json!({"principles": ps}))))
+            let empty = if situation.is_some() {
+                "Tidak ada prinsip yang cukup relevan dengan situasi ini."
+            } else {
+                "Belum ada prinsip yang cukup bukti."
+            };
+            Ok(text_result(if t.is_empty() { empty.into() } else { t }, Some(json!({"principles": out}))))
         }
         "persona_context" => {
             let pc = r.persona_context(&subject, &s("question").ok_or("question wajib diisi")?, s("as_of").as_deref()).await.map_err(e)?;
@@ -930,14 +1146,26 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                 .edges
                 .iter()
                 .filter(|e| Some(e.to.as_str()) == self_id)
-                .map(|e| format!("- {}: {}{}", e.label, names.get(e.from.as_str()).unwrap_or(&"?"), if e.inferred { " (turunan)" } else { "" }))
+                .map(|e| {
+                    format!("- {}: {}{}", e.label, names.get(e.from.as_str()).unwrap_or(&"?"), if e.inferred { " (turunan)" } else { "" })
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             Ok(text_result(if t.is_empty() { "Belum ada data kekerabatan.".into() } else { t }, Some(json!(tree))))
         }
         "remember" => {
-            let v = crate::api::remember_text_with_project(st, &subject, &s("text").ok_or("text wajib diisi")?, s("source").as_deref(), s("project").as_deref()).await.map_err(|e| e.to_string())?;
-            Ok(text_result("Tersimpan; akan diproses pipeline memori.".into(), Some(v)))
+            let wait = std::time::Duration::from_secs(args["wait"].as_u64().unwrap_or(REMEMBER_WAIT_SECS).min(60));
+            let o = crate::api::remember_and_report(
+                st,
+                &subject,
+                &s("text").ok_or("text wajib diisi")?,
+                s("source").as_deref(),
+                s("project").as_deref(),
+                wait,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(text_result(o.summary(), Some(json!(o))))
         }
         "memory_gaps" => {
             let gaps = st.rt.pipeline.memory_gaps(&subject).await.map_err(|e| e.to_string())?;
@@ -950,6 +1178,13 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
             Ok(text_result(t, Some(json!({"subjects": subs}))))
         }
         "curate" => curate(st, &subject, args).await,
+        "feedback" => {
+            let verdict =
+                s("verdict").as_deref().and_then(memory_extract::feedback::Verdict::parse).ok_or("verdict wajib: useful|wrong|stale")?;
+            let id = s("id").ok_or("id wajib diisi")?;
+            let o = st.rt.pipeline.feedback(&subject, &id, verdict, s("note").as_deref()).await.map_err(|e| e.to_string())?;
+            Ok(text_result(format!("{} {}: {}", o.kind, o.id, o.result), Some(json!(o))))
+        }
         "curate_lesson" => {
             let action = s("action").ok_or("action wajib diisi (create|approve|reject|supersede|archive|restore|edit|skill)")?;
             let strs = |k: &str| args[k].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>());
@@ -965,14 +1200,22 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                     evidence_events: strs("evidence_events").unwrap_or_default(),
                 };
                 let l = st.rt.pipeline.create_lesson(&subject, &c).await.map_err(|e| e.to_string())?;
-                let text = format!("Kandidat pelajaran ls:{} [{}] \"{}\" dibuat dan menunggu review pengguna (belum aktif).", l.id, l.kind.label_id(), l.title);
+                let text = format!(
+                    "Kandidat pelajaran ls:{} [{}] \"{}\" dibuat dan menunggu review pengguna (belum aktif).",
+                    l.id,
+                    l.kind.label_id(),
+                    l.title
+                );
                 return Ok(text_result(text, Some(json!(l))));
             }
             let id = s("id").ok_or("id wajib diisi")?;
             if action == "skill" {
                 let d = st.rt.pipeline.lesson_skill(&subject, id.trim_start_matches("ls:")).await.map_err(|e| e.to_string())?;
                 let l = st.rt.store.get_lesson(&d.lesson_id).await.map_err(|e| e.to_string())?.ok_or("pelajaran tidak ada")?;
-                let text = format!("Draf skill untuk ls:{} (belum ditulis). Tulis ke {} di akar proyek setelah pengguna setuju:\n\n{}", d.lesson_id, d.rel_path, d.content);
+                let text = format!(
+                    "Draf skill untuk ls:{} (belum ditulis). Tulis ke {} di akar proyek setelah pengguna setuju:\n\n{}",
+                    d.lesson_id, d.rel_path, d.content
+                );
                 return Ok(text_result(text, Some(json!(l))));
             }
             let edit = memory_extract::curate::LessonEdit {
@@ -1082,7 +1325,8 @@ const INSTRUCTIONS: &str = "Engram is the user's cross-tool long-term memory: co
 bug root causes, work principles, and personal life. Before answering about a project or the user's past, call \
 project_context (at the start of a coding task) or recall/who_is/timeline. Facts are labelled current vs past: never \
 present a past fact as current. When a tool says there is no record, say so instead of guessing. Save important \
-decisions and context with remember, using source='<client>:<project>'.";
+decisions and context with remember, using source='<client>:<project>'. When an item you were given turns out \
+to be stale or wrong after checking the code or the user, call feedback with its ID (f:, ls:, ep:) so it is not served again.";
 
 /// Tangani satu pesan JSON-RPC. `None` untuk notifikasi.
 pub async fn handle(st: &AppState, profile: Profile, msg: Value) -> Option<Value> {
@@ -1121,7 +1365,9 @@ pub async fn handle_bound(st: &AppState, profile: Profile, bound: Option<&str>, 
             if let Some(b) = bound {
                 if name == "list_subjects" {
                     let e = format!("token ini hanya berlaku untuk subjek {b}; list_subjects tidak tersedia");
-                    return Some(json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": e}], "isError": true}}));
+                    return Some(
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": e}], "isError": true}}),
+                    );
                 }
                 if !args.is_object() {
                     args = json!({});
@@ -1185,7 +1431,8 @@ pub async fn http_handler(
 pub async fn http_get(headers: HeaderMap) -> Response {
     let wants_sse = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("text/event-stream"));
     if !wants_sse {
-        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], "GET /mcp memerlukan Accept: text/event-stream").into_response();
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")], "GET /mcp memerlukan Accept: text/event-stream")
+            .into_response();
     }
     let stream = futures::stream::pending::<Result<Event, std::convert::Infallible>>();
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")).into_response()
@@ -1224,9 +1471,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shrink_json_keeps_shape_and_top_items() {
+        let big = "x".repeat(2_000);
+        let mut v = json!({
+            "mode": "search",
+            "events": (0..300).map(|i| json!({"id": format!("ev{i}"), "text": big, "tags": ["a", "b"]})).collect::<Vec<_>>(),
+            "found": true
+        });
+        assert!(shrink_json(&mut v, 10_000));
+        assert!(json_len(&v) <= 10_000, "{}", json_len(&v));
+        // Kunci tetap ada, tipe tetap, butir teratas (peringkat 1) bertahan.
+        assert_eq!(v["mode"], "search");
+        assert_eq!(v["found"], true);
+        let ev = v["events"].as_array().unwrap();
+        assert!(!ev.is_empty());
+        assert_eq!(ev[0]["id"], "ev0");
+        // Satu string raksasa di dalam array satu elemen dipendekkan, bukan dibuang.
+        let mut one = json!({"items": [{"text": "y".repeat(50_000)}]});
+        assert!(shrink_json(&mut one, 4_000));
+        assert_eq!(one["items"].as_array().unwrap().len(), 1);
+        assert!(json_len(&one) <= 4_000);
+        // Yang sudah kecil tidak disentuh.
+        let mut small = json!({"a": [1, 2, 3]});
+        assert!(!shrink_json(&mut small, 1_000));
+        assert_eq!(small, json!({"a": [1, 2, 3]}));
+    }
+
+    #[test]
     fn every_tool_declares_title_annotations_and_schemas() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         for t in &tools {
             let name = t["name"].as_str().unwrap();
             assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name}: title");
@@ -1256,7 +1530,7 @@ mod tests {
     #[test]
     fn coding_profile_exposes_only_coding_tools_in_priority_order() {
         assert_eq!(names(Profile::Coding), CODING_TOOLS);
-        assert_eq!(tools(Profile::Full).as_array().unwrap().len(), 15);
+        assert_eq!(tools(Profile::Full).as_array().unwrap().len(), 16);
         assert_eq!(Profile::parse("coding"), Some(Profile::Coding));
         assert_eq!(Profile::parse(""), Some(Profile::Full));
         assert_eq!(Profile::parse("nope"), None);
@@ -1271,7 +1545,7 @@ mod tests {
         assert_eq!(Profile::parse("operon"), Some(Profile::Operon));
         assert_eq!(Profile::parse("OPERON"), Some(Profile::Operon));
         assert_eq!(Profile::Operon.id(), "operon");
-        for t in ["family_tree", "compact", "curate", "memory_gaps", "list_subjects", "persona_context"] {
+        for t in ["family_tree", "compact", "curate", "feedback", "memory_gaps", "list_subjects", "persona_context"] {
             assert!(!Profile::Operon.includes(t), "{t} tidak boleh ada di profil operon");
         }
         for t in OPERON_TOOLS {

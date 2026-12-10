@@ -21,7 +21,14 @@ impl Vault {
     }
 
     pub fn init(&self) -> std::io::Result<()> {
-        for d in [self.db_dir(), self.sources_dir(), self.inbox_dir(), self.inbox_dir().join("processed"), self.inbox_dir().join("failed"), self.exports_dir()] {
+        for d in [
+            self.db_dir(),
+            self.sources_dir(),
+            self.inbox_dir(),
+            self.inbox_dir().join("processed"),
+            self.inbox_dir().join("failed"),
+            self.exports_dir(),
+        ] {
             std::fs::create_dir_all(d)?;
         }
         Ok(())

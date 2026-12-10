@@ -14,12 +14,12 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use memory_core::ids::now_rfc3339;
 use memory_core::kin::normalize_kin_term;
 use memory_core::model::*;
 use memory_core::score::{Route, ScoreInput, score};
 use memory_core::text::{normalize, quote_supported, truncate_chars};
 use memory_core::time::{TimeRef, standard_phase_for_age};
-use memory_core::ids::now_rfc3339;
 use memory_llm::{ModelRole, complete_json};
 use memory_store::{VectorIndex, entity_doc, fact_doc};
 
@@ -64,11 +64,7 @@ impl From<&Source> for SourceCtx {
             s.meta["source"]
                 .as_str()
                 .and_then(|raw| parse_source_tag(raw).1)
-                .or_else(|| {
-                    s.title
-                        .strip_prefix("Diingat agent: ")
-                        .and_then(|raw| parse_source_tag(raw).1)
-                })
+                .or_else(|| s.title.strip_prefix("Diingat agent: ").and_then(|raw| parse_source_tag(raw).1))
         });
         Self {
             id: s.id.clone(),
@@ -117,7 +113,8 @@ impl Pipeline {
 
     /// Proses satu sumber dari awal sampai commit. Idempoten.
     pub async fn process_source(&self, source_id: &str, job_id: Option<&str>) -> Result<SourceStats> {
-        let source = self.store.get_source(source_id).await?.ok_or_else(|| ExtractError::Invalid(format!("sumber {source_id} tidak ada")))?;
+        let source =
+            self.store.get_source(source_id).await?.ok_or_else(|| ExtractError::Invalid(format!("sumber {source_id} tidak ada")))?;
         if matches!(source.status, SourceStatus::Done | SourceStatus::Skipped) {
             return Ok(source.stats);
         }
@@ -293,12 +290,16 @@ impl Pipeline {
         let project = source.project.clone().or_else(|| source.meta["project"].as_str().map(str::to_string));
         let client = source.meta["client"].as_str().unwrap_or("agent").to_string();
         let user = prompts::session_user(&subject.name, project.as_deref(), &client, &observed, &known, &text);
-        let ext: SessionExtraction = complete_json(self.llm.as_ref(), ModelRole::Extract, "session", prompts::SESSION_SYSTEM, &user, self.cfg.llm.max_retries).await?;
+        let ext: SessionExtraction =
+            complete_json(self.llm.as_ref(), ModelRole::Extract, "session", prompts::SESSION_SYSTEM, &user, self.cfg.llm.max_retries)
+                .await?;
         if ext.skip {
             tracing::info!(source = %source.id, reason = ext.skip_reason.as_deref().unwrap_or(""), "giliran sesi dilewati");
             return Ok(Staging::default());
         }
-        let meta_files = |k: &str| -> Vec<String> { source.meta[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+        let meta_files = |k: &str| -> Vec<String> {
+            source.meta[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        };
         let mut items = Vec::new();
         for (i, o) in ext.observations.iter().enumerate().take(8) {
             if o.title.trim().is_empty() && o.narrative.trim().is_empty() {
@@ -333,7 +334,8 @@ impl Pipeline {
             let decisions: Vec<Decision> = o.decisions.iter().filter(|d| !d.is_proposal()).cloned().collect();
             let only_proposals = !o.decisions.is_empty() && decisions.is_empty();
             let mut obs_type = match o.obs_type.trim().to_lowercase().as_str() {
-                t @ ("decision" | "bugfix" | "discovery" | "feature" | "refactor" | "change") => t.to_string(),
+                t @ ("decision" | "bugfix" | "dead_end" | "discovery" | "feature" | "refactor" | "change") => t.to_string(),
+                "dead-end" | "deadend" | "rejected_approach" | "failed_attempt" => "dead_end".to_string(),
                 _ => "change".to_string(),
             };
             if obs_type == "decision" && only_proposals {
@@ -341,6 +343,7 @@ impl Pipeline {
             }
             let importance = match obs_type.as_str() {
                 "decision" | "bugfix" => 0.85,
+                "dead_end" => 0.8,
                 "discovery" | "feature" => 0.75,
                 _ => 0.65,
             };
@@ -364,15 +367,32 @@ impl Pipeline {
                     .collect(),
                 ..Default::default()
             };
-            let seg = Segment { start: i, end: i, text: body, topic: o.title.trim().to_string(), about_subject: true, speaker: None, significance: Some(0.9), date: Some(observed.clone()) };
+            let seg = Segment {
+                start: i,
+                end: i,
+                text: body,
+                topic: o.title.trim().to_string(),
+                about_subject: true,
+                speaker: None,
+                significance: Some(0.9),
+                date: Some(observed.clone()),
+            };
             items.push(Staged { seg, route: Route::Episode, importance, back_refs: 0, about: true, extraction: Some(extraction) });
         }
         if let Some(sum) = &ext.summary {
-            let fields = [("Permintaan", &sum.request), ("Diselidiki", &sum.investigated), ("Dipelajari", &sum.learned), ("Selesai", &sum.completed), ("Langkah berikut", &sum.next_steps)];
+            let fields = [
+                ("Permintaan", &sum.request),
+                ("Diselidiki", &sum.investigated),
+                ("Dipelajari", &sum.learned),
+                ("Selesai", &sum.completed),
+                ("Langkah berikut", &sum.next_steps),
+            ];
             let body: String = fields.iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| format!("{k}: {}\n", v.trim())).collect();
             if !body.trim().is_empty() {
-                let title = if sum.request.trim().is_empty() { "Ringkasan sesi".to_string() } else { truncate_chars(sum.request.trim(), 100) };
-                let summary = if sum.completed.trim().is_empty() { truncate_chars(&body, 300) } else { truncate_chars(sum.completed.trim(), 300) };
+                let title =
+                    if sum.request.trim().is_empty() { "Ringkasan sesi".to_string() } else { truncate_chars(sum.request.trim(), 100) };
+                let summary =
+                    if sum.completed.trim().is_empty() { truncate_chars(&body, 300) } else { truncate_chars(sum.completed.trim(), 300) };
                 let extraction = ExtractionOut {
                     title,
                     summary,
@@ -382,7 +402,16 @@ impl Pipeline {
                     ..Default::default()
                 };
                 let n = items.len();
-                let seg = Segment { start: n, end: n, text: body, topic: "ringkasan sesi".into(), about_subject: true, speaker: None, significance: Some(0.7), date: Some(observed.clone()) };
+                let seg = Segment {
+                    start: n,
+                    end: n,
+                    text: body,
+                    topic: "ringkasan sesi".into(),
+                    about_subject: true,
+                    speaker: None,
+                    significance: Some(0.7),
+                    date: Some(observed.clone()),
+                };
                 items.push(Staged { seg, route: Route::Episode, importance: 0.6, back_refs: 0, about: true, extraction: Some(extraction) });
             }
         }
@@ -392,7 +421,8 @@ impl Pipeline {
 
     pub async fn extract(&self, subject_name: &str, observed: &str, birth: Option<&str>, known: &str, text: &str) -> Result<ExtractionOut> {
         let user = prompts::extract_user(subject_name, observed, birth, known, text);
-        Ok(complete_json(self.llm.as_ref(), ModelRole::Extract, "extract", prompts::EXTRACT_SYSTEM, &user, self.cfg.llm.max_retries).await?)
+        Ok(complete_json(self.llm.as_ref(), ModelRole::Extract, "extract", prompts::EXTRACT_SYSTEM, &user, self.cfg.llm.max_retries)
+            .await?)
     }
 
     async fn few_shot_examples(&self, subject: &str) -> String {
@@ -403,7 +433,8 @@ impl Pipeline {
             .iter()
             .map(|r| {
                 let text = r.payload["text"].as_str().unwrap_or(&r.summary);
-                let verdict = if r.status == ReviewStatus::Approved { "PENTING (significance tinggi)" } else { "NOISE (significance rendah)" };
+                let verdict =
+                    if r.status == ReviewStatus::Approved { "PENTING (significance tinggi)" } else { "NOISE (significance rendah)" };
                 format!("- \"{}\" => {verdict}", truncate_chars(text, 160))
             })
             .collect::<Vec<_>>()
@@ -435,7 +466,15 @@ impl Pipeline {
             .join("\n"))
     }
 
-    async fn commit_stream(&self, src: &SourceCtx, subject: &str, seg: &Segment, importance: f32, back_refs: u32, gray: bool) -> Result<()> {
+    async fn commit_stream(
+        &self,
+        src: &SourceCtx,
+        subject: &str,
+        seg: &Segment,
+        importance: f32,
+        back_refs: u32,
+        gray: bool,
+    ) -> Result<()> {
         let id = det_id(&[&src.id, "stream", &seg.start.to_string(), &seg.end.to_string()]);
         if self.store.get::<StreamItem>("stream_item", &id).await?.is_some() {
             return Ok(());
@@ -476,17 +515,21 @@ impl Pipeline {
     }
 
     /// Fase B untuk satu episode: resolve, reconcile, merge, commit (atomik).
-    pub async fn commit_episode(&self, src: &SourceCtx, subject: &Subject, seg: &Segment, importance: f32, ext: &ExtractionOut, ep_id: &str) -> Result<EpisodeCommit> {
+    pub async fn commit_episode(
+        &self,
+        src: &SourceCtx,
+        subject: &Subject,
+        seg: &Segment,
+        importance: f32,
+        ext: &ExtractionOut,
+        ep_id: &str,
+    ) -> Result<EpisodeCommit> {
         let mut out = EpisodeCommit { episode_id: ep_id.to_string(), ..Default::default() };
         if self.store.get_episode(ep_id).await?.is_some() {
             return Ok(out);
         }
         let now = now_rfc3339();
-        let observed = seg
-            .date
-            .clone()
-            .or_else(|| src.occurred_from.clone())
-            .unwrap_or_else(|| src.created_at.chars().take(10).collect());
+        let observed = seg.date.clone().or_else(|| src.occurred_from.clone()).unwrap_or_else(|| src.created_at.chars().take(10).collect());
         let observed_date = parse_date(&observed).unwrap_or_else(|| chrono::Utc::now().date_naive());
         let anchors = &subject.anchors;
 
@@ -525,7 +568,8 @@ impl Pipeline {
             Some(v) => self.store.vector_index().search("episode", &subject.id, v, 1, "status = 'active'").await?,
             None => vec![],
         };
-        let retelling_of = hits.first().filter(|h| h.similarity >= self.cfg.pipeline.merge_similarity && h.id != ep_id).map(|h| h.id.clone());
+        let retelling_of =
+            hits.first().filter(|h| h.similarity >= self.cfg.pipeline.merge_similarity && h.id != ep_id).map(|h| h.id.clone());
         out.retelling = retelling_of.is_some();
         let conf_factor = if out.retelling { self.cfg.pipeline.retelling_confidence_factor } else { 1.0 };
 
@@ -560,10 +604,11 @@ impl Pipeline {
                 continue;
             }
             if let (Some(g), Some(t)) = (term.gender, res.touched.get_mut(&person))
-                && t.entity.gender.is_none() {
-                    t.entity.gender = Some(g);
-                    t.changed = true;
-                }
+                && t.entity.gender.is_none()
+            {
+                t.entity.gender = Some(g);
+                t.changed = true;
+            }
             let rel = serde_json::to_value(term.relation).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
             let kid = det_id(&["kin", &person, &of, &rel]);
             let ev = Evidence { episode_id: ep_id.to_string(), quote: k.quote.clone() };
@@ -679,6 +724,15 @@ impl Pipeline {
             out.facts += acts.iter().filter(|a| matches!(a, Action::Insert(_))).count() as u32;
             actions.extend(acts);
         }
+
+        // Siklus hidup lintas kategori: versi lama & masalah yang sudah diselesaikan ditutup.
+        let resolver = ext
+            .obs_type
+            .as_deref()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| crate::reconcile::RESOLVING_OBS_TYPES.contains(&t.as_str()))
+            .map(|_| format!("{} {}", ext.title, ext.summary));
+        actions.extend(self.lifecycle_actions(&actions, &res, resolver.as_deref(), &iso(observed_date)).await?);
 
         // Keputusan, kutipan, sinyal sifat: hanya kutipan yang ada di teks.
         let decisions: Vec<Decision> = ext
@@ -852,9 +906,26 @@ impl Pipeline {
         let subject = self.ensure_subject(&item.subject, None).await?;
         let ctx = match &source {
             Some(s) => SourceCtx::from(s),
-            None => SourceCtx { id: item.source_id.clone(), kind: SourceKind::Lifelog, occurred_from: None, project: None, created_at: item.created_at.clone(), session_id: None, prompt_number: None },
+            None => SourceCtx {
+                id: item.source_id.clone(),
+                kind: SourceKind::Lifelog,
+                occurred_from: None,
+                project: None,
+                created_at: item.created_at.clone(),
+                session_id: None,
+                prompt_number: None,
+            },
         };
-        let seg = Segment { start: 0, end: 0, text: item.text.clone(), topic: String::new(), about_subject: true, speaker: item.speaker.clone(), significance: None, date: item.occurred_at.clone() };
+        let seg = Segment {
+            start: 0,
+            end: 0,
+            text: item.text.clone(),
+            topic: String::new(),
+            about_subject: true,
+            speaker: item.speaker.clone(),
+            significance: None,
+            date: item.occurred_at.clone(),
+        };
         let observed = seg.date.clone().unwrap_or_else(|| item.created_at.chars().take(10).collect());
         let known = self.known_entities_prompt(&subject.id).await?;
         let ext = match self.extract(&subject.name, &observed, subject.anchors.birth.map(iso).as_deref(), &known, &seg.text).await {
@@ -877,4 +948,50 @@ impl Pipeline {
         self.store.patch("stream_item", &item.id, json!({"promoted_to": ep_id})).await?;
         Ok(Some(ep_id))
     }
+
+    /// Fakta lama milik entitas yang disentuh episode ini yang perlu ditutup: versi yang
+    /// digantikan versi lebih baru, dan masalah yang diselesaikan (fakta perbaikan atau
+    /// episode bugfix/fitur bertopik sama). Lihat [`crate::reconcile::lifecycle_updates`].
+    async fn lifecycle_actions(&self, actions: &[Action], res: &Resolver<'_>, resolver: Option<&str>, day: &str) -> Result<Vec<Action>> {
+        let mut new_facts: Vec<Fact> = Vec::new();
+        let mut latest: HashMap<String, Fact> = HashMap::new();
+        for a in actions {
+            match a {
+                Action::Insert(f) => {
+                    if f.status == FactStatus::Active {
+                        new_facts.push((**f).clone());
+                    }
+                    latest.insert(f.id.clone(), (**f).clone());
+                }
+                Action::Update(f) => {
+                    latest.insert(f.id.clone(), (**f).clone());
+                }
+                Action::Review(_) => {}
+            }
+        }
+        let mut entities: Vec<String> = new_facts.iter().map(|f| f.entity_id.clone()).collect();
+        if resolver.is_some() {
+            entities.extend(res.touched.keys().filter(|k| k.as_str() != res.self_id()).cloned());
+        }
+        entities.sort();
+        entities.dedup();
+        entities.truncate(LIFECYCLE_MAX_ENTITIES);
+        if entities.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut facts = self.store.facts_for_entities(&entities).await?;
+        // Keadaan terbaru dalam transaksi ini (fakta yang baru diperbarui `reconcile`).
+        for f in facts.iter_mut() {
+            if let Some(l) = latest.get(&f.id) {
+                *f = l.clone();
+            }
+        }
+        Ok(crate::reconcile::lifecycle_updates(&facts, &new_facts, resolver, day)
+            .into_iter()
+            .map(|f| Action::Update(Box::new(f)))
+            .collect())
+    }
 }
+
+/// Entitas paling banyak yang diperiksa siklus hidup faktanya per episode.
+const LIFECYCLE_MAX_ENTITIES: usize = 12;

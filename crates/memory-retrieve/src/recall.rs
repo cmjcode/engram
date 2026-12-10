@@ -221,7 +221,9 @@ impl Retriever {
         // 1. Kandidat episode & entitas dari tiga jalur secara paralel.
         let v_fut = async {
             match &qvec {
-                Some(v) => Ok::<_, crate::RetrieveError>(index.search("episode", &q.subject, v, rc.candidate_k, "status = 'active'").await?),
+                Some(v) => {
+                    Ok::<_, crate::RetrieveError>(index.search("episode", &q.subject, v, rc.candidate_k, "status = 'active'").await?)
+                }
                 None => Ok(vec![]),
             }
         };
@@ -239,9 +241,7 @@ impl Retriever {
                     let (ents, names, metas) = tokio::try_join!(
                         self.store.entities_by_alias(&q.subject, proj),
                         self.store.project_names(&q.subject, proj),
-                        async {
-                            if q.skip_group { Ok(vec![]) } else { self.store.list_project_meta(&q.subject).await }
-                        },
+                        async { if q.skip_group { Ok(vec![]) } else { self.store.list_project_meta(&q.subject).await } },
                     )?;
                     let cwds: Vec<String> = if metas.is_empty() {
                         vec![]
@@ -281,7 +281,8 @@ impl Retriever {
             }
         }
         for h in ehits {
-            if h.similarity >= 0.6 && !entities.iter().any(|e| e.id == h.id)
+            if h.similarity >= 0.6
+                && !entities.iter().any(|e| e.id == h.id)
                 && let Some(e) = self.store.get_entity(&h.id).await?
             {
                 entities.push(e);
@@ -292,11 +293,7 @@ impl Retriever {
         let non_self_ids: Vec<String> = entities.iter().filter(|e| !e.is_self).map(|e| e.id.clone()).collect();
         let graph_fut = self.store.episodes_mentioning_any(&non_self_ids, (non_self_ids.len() * 20).clamp(20, 100));
         let kin_fut = async {
-            if rc.graph_hops >= 2 && !non_self_ids.is_empty() {
-                self.store.kin_touching_any(&non_self_ids).await
-            } else {
-                Ok(vec![])
-            }
+            if rc.graph_hops >= 2 && !non_self_ids.is_empty() { self.store.kin_touching_any(&non_self_ids).await } else { Ok(vec![]) }
         };
         let plist_fut = async {
             match want_project {
@@ -357,8 +354,7 @@ impl Retriever {
             let nwp = normalize(wp);
             plist.contains(&e.id)
                 || e.project.as_deref().is_some_and(|ep| {
-                    memory_core::project::same_project(ep, wp)
-                        || project_names.iter().any(|n| memory_core::project::same_project(ep, n))
+                    memory_core::project::same_project(ep, wp) || project_names.iter().any(|n| memory_core::project::same_project(ep, n))
                 })
                 || e.entity_ids.iter().any(|eid| proj_ent_ids.contains(eid))
                 || (e.project.is_none() && !nwp.is_empty() && normalize(&e.text).contains(&nwp))
@@ -457,22 +453,18 @@ impl Retriever {
             }
 
             let fact_belongs_to_project = |f: &Fact, wp: &str| -> bool {
-                if proj_ent_ids.contains(&f.entity_id)
-                    || f.object_entity.as_deref().is_some_and(|o| proj_ent_ids.contains(o))
-                {
+                if proj_ent_ids.contains(&f.entity_id) || f.object_entity.as_deref().is_some_and(|o| proj_ent_ids.contains(o)) {
                     return true;
                 }
                 let nwp = normalize(wp);
-                if !nwp.is_empty()
-                    && (normalize(&f.object_text).contains(&nwp) || normalize(&f.predicate).contains(&nwp))
-                {
+                if !nwp.is_empty() && (normalize(&f.object_text).contains(&nwp) || normalize(&f.predicate).contains(&nwp)) {
                     return true;
                 }
                 f.evidence.iter().any(|ev| {
                     plist.contains(&ev.episode_id)
-                        || ev_eps_map.get(&ev.episode_id).is_some_and(|ep| {
-                            ep_belongs_to_project(ep, wp) || ep.project.as_deref().is_some_and(in_group)
-                        })
+                        || ev_eps_map
+                            .get(&ev.episode_id)
+                            .is_some_and(|ep| ep_belongs_to_project(ep, wp) || ep.project.as_deref().is_some_and(in_group))
                 })
             };
 
@@ -533,7 +525,13 @@ impl Retriever {
             }
         }
         let mut fviews: Vec<FactView> = facts.iter().map(|(f, _)| fact_view(f, &names[&f.entity_id], &reference)).collect();
-        fviews.sort_by(|a, b| (a.entity.as_str(), a.category.as_str(), a.valid_from.as_deref()).cmp(&(b.entity.as_str(), b.category.as_str(), b.valid_from.as_deref())));
+        fviews.sort_by(|a, b| {
+            (a.entity.as_str(), a.category.as_str(), a.valid_from.as_deref()).cmp(&(
+                b.entity.as_str(),
+                b.category.as_str(),
+                b.valid_from.as_deref(),
+            ))
+        });
 
         // 4. Prinsip & disposisi yang relevan dan sudah ada pada titik acuan.
         let mut principles = Vec::new();
@@ -549,15 +547,25 @@ impl Retriever {
                 if let Some(qv) = &qvec
                     && let Ok(vecs) = self.embed_cached(&all.iter().map(|p| p.statement.clone()).collect::<Vec<_>>()).await
                 {
-                    let min = rc.principle_min_relevance;
-                    let mut scored: Vec<(Principle, f32)> = all.into_iter().zip(vecs).map(|(p, v)| (p, cosine(&v, qv))).filter(|(_, s)| *s >= min).collect();
-                    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-                    principles = scored.into_iter().take(MAX_PRINCIPLES).map(|(p, _)| p).collect();
+                    let scored: Vec<(Principle, f32, usize)> = all
+                        .into_iter()
+                        .zip(vecs)
+                        .map(|(p, v)| {
+                            let hits = crate::tools::lexical_hits(&q.query, &format!("{} {}", p.statement, p.domain));
+                            (p, cosine(&v, qv), hits)
+                        })
+                        .collect();
+                    let kept = crate::tools::filter_principle_scores(scored, rc.principle_min_relevance);
+                    principles = kept.into_iter().take(MAX_PRINCIPLES).map(|(p, _)| p).collect();
                 } else {
-                    let mut scored: Vec<(Principle, f32)> = all.into_iter().map(|p| {
-                        let s = overlap(&qtoks, &format!("{} {}", p.statement, p.domain));
-                        (p, s)
-                    }).filter(|(_, s)| *s >= LEXICAL_MIN_OVERLAP).collect();
+                    let mut scored: Vec<(Principle, f32)> = all
+                        .into_iter()
+                        .map(|p| {
+                            let s = overlap(&qtoks, &format!("{} {}", p.statement, p.domain));
+                            (p, s)
+                        })
+                        .filter(|(_, s)| *s >= LEXICAL_MIN_OVERLAP)
+                        .collect();
                     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
                     principles = scored.into_iter().take(MAX_PRINCIPLES).map(|(p, _)| p).collect();
                 }
@@ -585,8 +593,17 @@ impl Retriever {
             hits.clear();
         }
         let any = !hits.is_empty() || !fviews.is_empty() || !principles.is_empty() || !dispositions.is_empty();
-        let weak = best_sim < rc.min_similarity && flist.is_empty() && plist.is_empty() && entities.iter().all(|e| e.is_self) && fviews.is_empty();
-        let mut result = RecallResult { found: any && !weak, note: None, episodes: hits, facts: fviews, principles, dispositions, context: String::new() };
+        let weak =
+            best_sim < rc.min_similarity && flist.is_empty() && plist.is_empty() && entities.iter().all(|e| e.is_self) && fviews.is_empty();
+        let mut result = RecallResult {
+            found: any && !weak,
+            note: None,
+            episodes: hits,
+            facts: fviews,
+            principles,
+            dispositions,
+            context: String::new(),
+        };
         if !result.found {
             result.episodes.clear();
             result.note = Some("Tidak ada catatan memori yang relevan untuk pertanyaan ini.".into());

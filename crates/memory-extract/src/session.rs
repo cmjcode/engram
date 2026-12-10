@@ -21,7 +21,9 @@ use memory_core::ids::now_rfc3339;
 use memory_core::model::{Session, SourceKind};
 use memory_core::privacy;
 use memory_core::text::truncate_chars;
-use memory_core::trace::{EventFilter, EventKind, HandoffRef, SessionEvent, TokenUsage, exit_code_from_text, is_command_tool, mcp_server_of, parse_handoff_marker};
+use memory_core::trace::{
+    EventFilter, EventKind, HandoffRef, SessionEvent, TokenUsage, exit_code_from_text, is_command_tool, mcp_server_of, parse_handoff_marker,
+};
 
 use crate::ingest::{IngestDoc, IngestOutcome};
 use crate::{ExtractError, Pipeline, Result};
@@ -170,7 +172,16 @@ pub fn files_of_tool(tool_name: &str, input: &Value, root: Option<&std::path::Pa
     const FILE_KEYS: &[&str] = &["file_path", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath", "file"];
     match name {
         "Read" | "NotebookRead" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" => (path_of(FILE_KEYS), vec![]),
-        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "create_file" | "apply_patch" => (vec![], path_of(FILE_KEYS)),
+        "Edit"
+        | "MultiEdit"
+        | "Write"
+        | "NotebookEdit"
+        | "edit_file"
+        | "write_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "create_file"
+        | "apply_patch" => (vec![], path_of(FILE_KEYS)),
         "Glob" | "Grep" | "LS" | "grep_search" | "find_by_name" | "list_dir" => (vec![], vec![]),
         _ => (path_of(&["file_path", "Path"]), vec![]),
     }
@@ -196,13 +207,16 @@ fn describe_input(tool_name: &str, input: &Value) -> String {
             let chars = input["content"].as_str().or_else(|| input["Content"].as_str()).map(|c| c.chars().count()).unwrap_or(0);
             format!("{f} ({chars} karakter)")
         }
-        "Grep" | "grep_search" => format!("{} di {}", first_of(&["pattern", "Query", "query"]), first_of(&["path", "SearchPath", "SearchDirectory"])),
+        "Grep" | "grep_search" => {
+            format!("{} di {}", first_of(&["pattern", "Query", "query"]), first_of(&["path", "SearchPath", "SearchDirectory"]))
+        }
         "Glob" | "find_by_name" => first_of(&["pattern", "Pattern"]),
         "WebFetch" | "WebSearch" | "search_web" => first_of(&["url", "query", "Query"]),
         "Agent" | "Task" | "invoke_subagent" => first_of(&["description", "prompt", "Prompt", "Role"]),
         _ => match input {
             Value::Object(m) if !m.is_empty() => {
-                let parts: Vec<String> = m.iter().take(4).map(|(k, v)| format!("{k}={}", truncate_chars(&v.to_string().replace('\n', " "), 120))).collect();
+                let parts: Vec<String> =
+                    m.iter().take(4).map(|(k, v)| format!("{k}={}", truncate_chars(&v.to_string().replace('\n', " "), 120))).collect();
                 parts.join(" ")
             }
             Value::Null => String::new(),
@@ -224,7 +238,12 @@ fn response_text(v: &Value) -> String {
                 {
                     let t = response_text(x);
                     if !t.trim().is_empty() {
-                        let err = m.get("stderr").map(response_text).filter(|e| !e.trim().is_empty()).map(|e| format!("\n[stderr] {e}")).unwrap_or_default();
+                        let err = m
+                            .get("stderr")
+                            .map(response_text)
+                            .filter(|e| !e.trim().is_empty())
+                            .map(|e| format!("\n[stderr] {e}"))
+                            .unwrap_or_default();
                         return format!("{t}{err}");
                     }
                 }
@@ -280,7 +299,9 @@ impl Pipeline {
     pub async fn resolve_project_name(&self, subject: &str, project: Option<&str>, cwd: Option<&str>) -> Option<String> {
         use memory_core::project::{detect_git_remote, detect_project, project_key, qualified_project_name, same_remote};
         let name = project.map(str::trim).filter(|p| !p.is_empty())?.to_string();
-        let Some(pid) = cwd.map(std::path::Path::new).and_then(detect_project).filter(|p| p.from_git && project_key(&p.name) == project_key(&name)) else {
+        let Some(pid) =
+            cwd.map(std::path::Path::new).and_then(detect_project).filter(|p| p.from_git && project_key(&p.name) == project_key(&name))
+        else {
             return Some(name);
         };
         let metas = match self.store.list_project_meta(subject).await {
@@ -332,7 +353,14 @@ impl Pipeline {
     }
 
     /// Ambil sesi, atau buat bila hook `session-init` terlewat.
-    async fn session_or_create(&self, subject: &str, session_id: &str, client: &str, project: Option<&str>, cwd: Option<&str>) -> Result<Session> {
+    async fn session_or_create(
+        &self,
+        subject: &str,
+        session_id: &str,
+        client: &str,
+        project: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<Session> {
         let now = now_rfc3339();
         Ok(match self.store.get_session(session_id).await? {
             Some(mut s) => {
@@ -406,7 +434,15 @@ impl Pipeline {
             if let Some(h) = handoff
                 && s.handoff_from.is_none()
             {
-                self.append_spool(&sid, s.prompt_counter, &SpoolLine::Handoff { from_client: h.client.clone(), from_session: h.session_id.clone(), at: s.last_activity_at.clone() })?;
+                self.append_spool(
+                    &sid,
+                    s.prompt_counter,
+                    &SpoolLine::Handoff {
+                        from_client: h.client.clone(),
+                        from_session: h.session_id.clone(),
+                        at: s.last_activity_at.clone(),
+                    },
+                )?;
                 s.handoff_from = Some(HandoffRef { client: h.client, session_id: clean_session_id(&h.session_id) });
             }
         }
@@ -422,7 +458,8 @@ impl Pipeline {
         if alias.trim().is_empty() || memory_core::project::same_project(project, alias) {
             return Ok(());
         }
-        let found = self.store.entities_by_alias(subject, project).await?.into_iter().find(|e| e.kind == memory_core::model::EntityKind::Project);
+        let found =
+            self.store.entities_by_alias(subject, project).await?.into_iter().find(|e| e.kind == memory_core::model::EntityKind::Project);
         let key = memory_core::text::normalize(alias);
         // Nama unik per subjek: alias yang sudah milik entitas lain, atau yang sengaja
         // dihapus pengguna, tidak ditempelkan lagi.
@@ -476,7 +513,18 @@ impl Pipeline {
         self.append_spool(
             &sid,
             prompt_n,
-            &SpoolLine::Tool { id, name: t.tool_name.clone(), input, response: resp, failed: t.failed, at: now_rfc3339(), files_read, files_modified, exit_code, duration_ms },
+            &SpoolLine::Tool {
+                id,
+                name: t.tool_name.clone(),
+                input,
+                response: resp,
+                failed: t.failed,
+                at: now_rfc3339(),
+                files_read,
+                files_modified,
+                exit_code,
+                duration_ms,
+            },
         )?;
         s.tool_uses += 1;
         s.last_activity_at = now_rfc3339();
@@ -507,7 +555,15 @@ impl Pipeline {
             _ => String::new(),
         };
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-        let mut doc = format!("[{} | proyek: {}{} | sesi: {} | prompt {} | {}]\n", s.client, s.project.as_deref().unwrap_or("-"), git_tag, s.id, prompt_n, now);
+        let mut doc = format!(
+            "[{} | proyek: {}{} | sesi: {} | prompt {} | {}]\n",
+            s.client,
+            s.project.as_deref().unwrap_or("-"),
+            git_tag,
+            s.id,
+            prompt_n,
+            now
+        );
         if !user.trim().is_empty() {
             doc.push_str(&format!("Pengguna: {}\n", truncate_chars(user.trim(), 4000)));
         }
@@ -593,7 +649,8 @@ impl Pipeline {
         }
         let lines = self.read_spool(&sid, prompt_n);
         let has_tools = lines.iter().any(|l| matches!(l, SpoolLine::Tool { .. }));
-        let has_prompt = lines.iter().any(|l| matches!(l, SpoolLine::Prompt { .. })) || end.user_text.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let has_prompt =
+            lines.iter().any(|l| matches!(l, SpoolLine::Prompt { .. })) || end.user_text.as_deref().is_some_and(|t| !t.trim().is_empty());
         let assistant = end.assistant_text.as_deref().map(str::trim).unwrap_or("");
         if !has_tools && (!has_prompt || assistant.chars().count() < 40) && assistant.chars().count() < 40 {
             return Ok(None);
@@ -746,7 +803,12 @@ impl Pipeline {
                     }
                     SpoolLine::Usage { model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, at } => {
                         e.kind = EventKind::Usage;
-                        e.summary = format!("masuk {} / keluar {} token{}", input_tokens + cache_read_tokens + cache_write_tokens, output_tokens, if model.is_empty() { String::new() } else { format!(" ({model})") });
+                        e.summary = format!(
+                            "masuk {} / keluar {} token{}",
+                            input_tokens + cache_read_tokens + cache_write_tokens,
+                            output_tokens,
+                            if model.is_empty() { String::new() } else { format!(" ({model})") }
+                        );
                         e.usage = Some(TokenUsage { model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens });
                         e.at = at;
                     }
@@ -828,7 +890,8 @@ mod tests {
     #[test]
     fn files_and_descriptions() {
         let root = std::path::Path::new("/repo/app");
-        let (r, m) = files_of_tool("Edit", &json!({"file_path": "/repo/app/src/main.rs", "old_string": "a", "new_string": "b"}), Some(root));
+        let (r, m) =
+            files_of_tool("Edit", &json!({"file_path": "/repo/app/src/main.rs", "old_string": "a", "new_string": "b"}), Some(root));
         assert!(r.is_empty());
         assert_eq!(m, vec!["src/main.rs".to_string()]);
         let (r, _) = files_of_tool("mcp__foo__Read", &json!({"file_path": "/other/x.py"}), Some(root));

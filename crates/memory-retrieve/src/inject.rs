@@ -90,9 +90,9 @@ fn render(p: &Parts<'_>, plan: Plan) -> String {
     }
     if plan.lessons > 0 && !p.lessons.is_empty() {
         out.push_str("\n## Konvensi & jebakan proyek\n");
-        for l in p.lessons.iter().take(plan.lessons) {
-            let n = if l.occurrences > 1 { format!(" (x{})", l.occurrences) } else { String::new() };
-            out.push_str(&format!("- [{}] {}{n} ls:{}\n", l.kind.label_id(), l.title, l.id));
+        for l in crate::tools::dedup_lessons(p.lessons.iter()).into_iter().take(plan.lessons) {
+            out.push_str(&crate::tools::lesson_line(l));
+            out.push('\n');
         }
     }
     if plan.facts > 0 && !p.facts.is_empty() {
@@ -212,9 +212,7 @@ impl Retriever {
                 None => Ok(None),
             }
         };
-        let lessons_fut = async {
-            Ok::<_, crate::RetrieveError>(self.store.list_lessons(subject, &names, Some("active"), 10).await?)
-        };
+        let lessons_fut = async { Ok::<_, crate::RetrieveError>(self.store.list_lessons(subject, &names, Some("active"), 10).await?) };
         let since = (chrono::Utc::now() - chrono::Duration::days(i64::from(ic.decisions_window_days))).format("%Y-%m-%d").to_string();
         let rules_fut = async { Ok::<_, crate::RetrieveError>(self.store.rule_episodes(subject, &names, &since, n_obs.max(1)).await?) };
         let freq_fut = async { Ok::<_, crate::RetrieveError>(self.store.frequent_episodes(subject, &names, n_obs.max(1)).await?) };
@@ -223,7 +221,8 @@ impl Retriever {
                 // Relevansi butuh embedding. Konteks awal sesi dibatasi waktu oleh hook (client
                 // ~2,5 detik), jadi bila embedding lambat pakai urutan keyakinan, maks. 2.
                 Some(p) => {
-                    let ranked = tokio::time::timeout(std::time::Duration::from_millis(1200), self.relevant_principles(subject, p, 3)).await;
+                    let ranked =
+                        tokio::time::timeout(std::time::Duration::from_millis(1200), self.relevant_principles(subject, p, 3)).await;
                     let views = match ranked {
                         Ok(r) => r?,
                         Err(_) => {
@@ -236,7 +235,8 @@ impl Retriever {
                 None => Ok(vec![]),
             }
         };
-        let (recent, proj_ent, lessons, principles, rules, frequent) = tokio::try_join!(recent_fut, ent_fut, lessons_fut, princ_fut, rules_fut, freq_fut)?;
+        let (recent, proj_ent, lessons, principles, rules, frequent) =
+            tokio::try_join!(recent_fut, ent_fut, lessons_fut, princ_fut, rules_fut, freq_fut)?;
 
         let not_summary = |e: &&Episode| e.obs_type.as_deref() != Some("session_summary");
         let summaries: Vec<Episode> =
@@ -316,7 +316,14 @@ impl Retriever {
     /// `project` = proyek sesi: berkas dicocokkan lewat akhiran path relatif, sehingga
     /// `src/lib.rs` proyek lain ikut cocok. Bila `project` diisi, episode yang tercatat untuk
     /// proyek lain dibuang (episode tanpa proyek tetap boleh).
-    pub async fn file_context(&self, subject: &str, path: &str, project: Option<&str>, limit: usize, max_chars: usize) -> Result<Option<String>> {
+    pub async fn file_context(
+        &self,
+        subject: &str,
+        path: &str,
+        project: Option<&str>,
+        limit: usize,
+        max_chars: usize,
+    ) -> Result<Option<String>> {
         let limit = limit.clamp(1, 30);
         let names = match project.map(str::trim).filter(|p| !p.is_empty()) {
             Some(p) => self.store.project_names(subject, p).await?,

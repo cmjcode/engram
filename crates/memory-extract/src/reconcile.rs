@@ -63,9 +63,10 @@ fn merge_evidence(into: &mut Fact, from: &Fact) {
     into.confidence = (into.confidence.max(from.confidence) + 0.05).min(0.99);
     // Perluas rentang bila fakta baru memberi batas yang lebih awal/lambat.
     if let (Some(nf), cur) = (date(&from.valid_from), date(&into.valid_from))
-        && cur.is_none_or(|c| nf < c) {
-            into.valid_from = Some(iso(nf));
-        }
+        && cur.is_none_or(|c| nf < c)
+    {
+        into.valid_from = Some(iso(nf));
+    }
     if into.valid_to.is_some() {
         match (date(&from.valid_to), from.ongoing) {
             (_, true) => {
@@ -181,9 +182,10 @@ fn order(e: &Fact, n: &Fact) -> Order {
             let (older_to, newer_from, existing_first) = if ef < nf { (et, nf, true) } else { (nt, ef, false) };
             // Tumpang tindih besar antara rentang tertutup = klaim bertentangan.
             if let Some(ot) = older_to
-                && (ot - newer_from).num_days() > FUZZY_OVERLAP_DAYS {
-                    return Order::Conflict;
-                }
+                && (ot - newer_from).num_days() > FUZZY_OVERLAP_DAYS
+            {
+                return Order::Conflict;
+            }
             if existing_first { Order::ExistingFirst } else { Order::NewFirst }
         }
         // Satu sisi hanya punya batas akhir ("dulu"): urut bila akhirnya sebelum awal sisi lain.
@@ -210,7 +212,9 @@ pub fn reconcile(mut new: Fact, existing: &mut Vec<Fact>, now: &str) -> Vec<Acti
     let related: Vec<usize> = existing
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.entity_id == new.entity_id && e.category == new.category && matches!(e.status, FactStatus::Active | FactStatus::Conflict))
+        .filter(|(_, e)| {
+            e.entity_id == new.entity_id && e.category == new.category && matches!(e.status, FactStatus::Active | FactStatus::Conflict)
+        })
         .map(|(i, _)| i)
         .collect();
 
@@ -260,6 +264,160 @@ pub fn reconcile(mut new: Fact, existing: &mut Vec<Fact>, now: &str) -> Vec<Acti
     actions
 }
 
+// ---------------------------------------------------------------------------
+// Siklus hidup lintas kategori: fakta status yang usang ditutup.
+//
+// `reconcile` hanya menggantikan fakta dalam (entitas, kategori) eksklusif yang sama.
+// Dua jenis fakta proyek lolos dari situ dan menumpuk sebagai "berlaku" padahal sudah
+// tidak benar: (1) versi ("dideploy ke v0.3.0" tetap berlaku di samping "rilis v0.9.1"),
+// (2) masalah ("memiliki bug pada tool recall") setelah diperbaiki. Penutupan tidak
+// menghapus apa pun: fakta lama diberi `valid_to` sehingga tampil sebagai riwayat.
+// ---------------------------------------------------------------------------
+
+/// Kata yang menandai fakta tentang versi/rilis.
+const VERSION_WORDS: &[&str] = &["versi", "version", "rilis", "release", "released", "dideploy", "deploy", "deployed", "dirilis"];
+/// Kata yang menandai fakta masalah/keadaan yang bisa selesai.
+const PROBLEM_WORDS: &[&str] = &[
+    "bug",
+    "keterbatasan",
+    "kelemahan",
+    "masalah",
+    "mengalami",
+    "error",
+    "gagal",
+    "rusak",
+    "macet",
+    "bocor",
+    "membengkak",
+    "lambat",
+    "issue",
+    "limitation",
+    "broken",
+    "kekurangan",
+    "belum",
+    "tanpa",
+    "patch",
+];
+/// Predikat fakta baru yang menandai penyelesaian.
+const RESOLVE_WORDS: &[&str] = &[
+    "memperbaiki",
+    "diperbaiki",
+    "perbaikan",
+    "mengatasi",
+    "diatasi",
+    "menyelesaikan",
+    "diselesaikan",
+    "menambahkan",
+    "ditambahkan",
+    "fixed",
+    "fix",
+    "resolved",
+    "added",
+];
+/// Jenis episode yang dianggap menyelesaikan masalah yang topiknya sama.
+pub const RESOLVING_OBS_TYPES: &[&str] = &["bugfix", "fitur", "feature", "perubahan", "change"];
+/// Token topik yang harus sama antara fakta masalah dan penyelesainya.
+const RESOLVE_MIN_TOPIC_HITS: usize = 2;
+
+/// Versi semver pertama di `s` (`v0.9.1`, `1.2`), sebagai deret angka untuk dibandingkan.
+pub fn version_in(s: &str) -> Option<Vec<u64>> {
+    s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\'' | '`')).find_map(|w| {
+        let w = w.trim_end_matches(['.', ':']);
+        let w = w.strip_prefix(['v', 'V']).unwrap_or(w);
+        let parts: Vec<&str> = w.split('.').collect();
+        if parts.len() < 2 || parts.iter().any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit())) {
+            return None;
+        }
+        parts.iter().map(|p| p.parse().ok()).collect()
+    })
+}
+
+fn words(s: &str) -> Vec<String> {
+    normalize(s).split_whitespace().map(str::to_string).collect()
+}
+
+fn has_word(s: &str, set: &[&str]) -> bool {
+    words(s).iter().any(|w| set.contains(&w.as_str()))
+}
+
+fn fact_text(f: &Fact) -> String {
+    format!("{} {}", f.predicate, f.object_text)
+}
+
+/// Fakta versi: punya nomor versi dan kata versi/rilis/deploy.
+fn version_fact(f: &Fact) -> Option<Vec<u64>> {
+    let t = fact_text(f);
+    if has_word(&t, VERSION_WORDS) { version_in(&t) } else { None }
+}
+
+pub fn is_problem_fact(f: &Fact) -> bool {
+    let t = fact_text(f);
+    has_word(&t, PROBLEM_WORDS) || normalize(&t).contains("tidak ada")
+}
+
+/// Token topik (stem, tanpa stopword & kata penanda masalah) untuk mencocokkan masalah dengan penyelesainya.
+fn topic_stems(s: &str) -> std::collections::HashSet<String> {
+    memory_core::text::content_tokens(s)
+        .into_iter()
+        .filter(|w| !PROBLEM_WORDS.contains(&w.as_str()) && !RESOLVE_WORDS.contains(&w.as_str()) && !VERSION_WORDS.contains(&w.as_str()))
+        .map(|w| memory_core::text::stem_word(&w))
+        .collect()
+}
+
+fn close_on(f: &mut Fact, day: &str, by: Option<&str>) {
+    let close = NaiveDate::parse_from_str(day, "%Y-%m-%d").ok().and_then(|d| d.pred_opt()).map(iso).unwrap_or_else(|| day.to_string());
+    f.valid_to = Some(close);
+    f.ongoing = false;
+    if f.superseded_by.is_none() {
+        f.superseded_by = by.map(str::to_string);
+    }
+}
+
+/// Fakta lama (dari `entity_facts`) yang harus ditutup karena fakta baru `new_facts`
+/// atau episode penyelesai (`resolver` = judul + ringkasan episode bugfix/fitur).
+/// `day` = tanggal episode (ISO). Fungsi murni; hasilnya salinan fakta yang diperbarui.
+pub fn lifecycle_updates(entity_facts: &[Fact], new_facts: &[Fact], resolver: Option<&str>, day: &str) -> Vec<Fact> {
+    let new_ids: std::collections::HashSet<&str> = new_facts.iter().map(|f| f.id.as_str()).collect();
+    let mut out: Vec<Fact> = Vec::new();
+    for old in entity_facts.iter().filter(|f| f.is_current() && !new_ids.contains(f.id.as_str())) {
+        // 1. Slot versi: versi lebih baru untuk entitas yang sama menutup versi lama.
+        if let Some(ov) = version_fact(old)
+            && let Some(newer) = new_facts
+                .iter()
+                .filter(|n| n.entity_id == old.entity_id && n.is_current())
+                .find(|n| version_fact(n).is_some_and(|nv| nv > ov))
+        {
+            let mut c = old.clone();
+            close_on(&mut c, day, Some(&newer.id));
+            out.push(c);
+            continue;
+        }
+        // 2. Masalah yang topiknya disebut oleh penyelesai.
+        if !is_problem_fact(old) {
+            continue;
+        }
+        let topic = topic_stems(&old.object_text);
+        if topic.len() < RESOLVE_MIN_TOPIC_HITS {
+            continue;
+        }
+        let hits = |text: &str| topic.intersection(&topic_stems(text)).count();
+        let by_fact = new_facts
+            .iter()
+            .filter(|n| n.entity_id == old.entity_id && n.is_current() && has_word(&n.predicate, RESOLVE_WORDS))
+            .find(|n| hits(&fact_text(n)) >= RESOLVE_MIN_TOPIC_HITS);
+        if let Some(n) = by_fact {
+            let mut c = old.clone();
+            close_on(&mut c, day, Some(&n.id));
+            out.push(c);
+        } else if resolver.is_some_and(|r| hits(r) >= RESOLVE_MIN_TOPIC_HITS) {
+            let mut c = old.clone();
+            close_on(&mut c, day, None);
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +448,61 @@ mod tests {
             supersedes: None,
             created_at: String::new(),
         }
+    }
+
+    fn pf(id: &str, pred: &str, obj: &str) -> Fact {
+        Fact {
+            entity_id: "engram".into(),
+            predicate: pred.into(),
+            category: "proyek".into(),
+            object_text: obj.into(),
+            exclusive: false,
+            valid_from: Some("2026-12-01".into()),
+            ongoing: false,
+            kind: FactKind::Fact,
+            ..f(id, obj, None, None)
+        }
+    }
+
+    #[test]
+    fn newer_version_closes_older_version_across_categories() {
+        let mut old = pf("v3", "dideploy ke versi", "v0.3.0");
+        old.category = "infrastruktur".into();
+        let unrelated = pf("db", "memegang database", "SurrealKV 2.1");
+        let new = pf("v9", "memiliki rilis", "v0.9.1");
+        let up = lifecycle_updates(&[old, unrelated], std::slice::from_ref(&new), None, "2026-12-09");
+        assert_eq!(up.len(), 1, "{up:?}");
+        assert_eq!(up[0].id, "v3");
+        assert_eq!(up[0].valid_to.as_deref(), Some("2026-12-08"));
+        assert_eq!(up[0].superseded_by.as_deref(), Some("v9"));
+        // Versi lebih lama tidak menutup yang lebih baru.
+        assert!(lifecycle_updates(&[new], &[pf("v1", "dirilis sebagai versi", "v0.1")], None, "2026-12-09").is_empty());
+        assert_eq!(version_in("rilis v0.9.1."), Some(vec![0, 9, 1]));
+        assert_eq!(version_in("berjalan di port 8080"), None);
+    }
+
+    #[test]
+    fn bugfix_episode_or_fix_fact_closes_matching_problem_fact() {
+        let bug = pf("bug", "memiliki bug pada", "tool MCP recall yang mengirim payload besar");
+        let other = pf("lambat", "mengalami", "build SurrealDB yang lambat");
+        let keep = pf("arsi", "menggunakan", "jalur lokal");
+        assert!(is_problem_fact(&bug) && !is_problem_fact(&keep));
+        // Episode bugfix yang topiknya sama menutup; topik lain tidak tersentuh.
+        let up = lifecycle_updates(
+            &[bug.clone(), other.clone(), keep.clone()],
+            &[],
+            Some("Perbaikan recall MCP: stopword dan payload bounded"),
+            "2026-12-09",
+        );
+        assert_eq!(up.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec!["bug"]);
+        assert_eq!(up[0].superseded_by, None);
+        // Fakta baru berpredikat perbaikan juga menutup dan ditautkan.
+        let fix = pf("fix", "memperbaiki bug", "payload besar tool recall");
+        let up = lifecycle_updates(&[bug.clone(), other], std::slice::from_ref(&fix), None, "2026-12-09");
+        assert_eq!(up.len(), 1);
+        assert_eq!(up[0].superseded_by.as_deref(), Some("fix"));
+        // Tanpa penyelesai, tidak ada yang ditutup.
+        assert!(lifecycle_updates(&[bug], &[], None, "2026-12-09").is_empty());
     }
 
     fn find<'a>(v: &'a [Fact], id: &str) -> &'a Fact {

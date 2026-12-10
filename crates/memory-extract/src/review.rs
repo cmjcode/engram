@@ -28,7 +28,8 @@ fn day_before(iso: &str) -> Option<String> {
 
 impl Pipeline {
     pub async fn resolve_review(&self, review_id: &str, decision: Decision, note: Option<String>) -> Result<ReviewItem> {
-        let mut r = self.store.get_review(review_id).await?.ok_or_else(|| ExtractError::Invalid(format!("review {review_id} tidak ada")))?;
+        let mut r =
+            self.store.get_review(review_id).await?.ok_or_else(|| ExtractError::Invalid(format!("review {review_id} tidak ada")))?;
         if r.status != ReviewStatus::Open {
             return Ok(r);
         }
@@ -41,7 +42,9 @@ impl Pipeline {
             }
             (ReviewKind::GrayZone, Decision::Reject) => {}
             (ReviewKind::Conflict, d) => {
-                let (Some(old_id), Some(new_id)) = (s("existing"), s("new")) else { return Err(ExtractError::Invalid("payload konflik rusak".into())) };
+                let (Some(old_id), Some(new_id)) = (s("existing"), s("new")) else {
+                    return Err(ExtractError::Invalid("payload konflik rusak".into()));
+                };
                 let mut old: Fact = self.store.require("fact", &old_id).await?;
                 let mut new: Fact = self.store.require("fact", &new_id).await?;
                 old.status = FactStatus::Active;
@@ -72,7 +75,9 @@ impl Pipeline {
                 self.store.put_fact(&new).await?;
             }
             (ReviewKind::EntityMerge, Decision::Approve) => {
-                let (Some(from), Some(into)) = (s("new"), s("existing")) else { return Err(ExtractError::Invalid("payload merge rusak".into())) };
+                let (Some(from), Some(into)) = (s("new"), s("existing")) else {
+                    return Err(ExtractError::Invalid("payload merge rusak".into()));
+                };
                 self.merge_entities(&from, &into).await?;
             }
             (ReviewKind::EntityMerge, Decision::Reject | Decision::KeepBoth) => {
@@ -123,10 +128,7 @@ impl Pipeline {
     /// yang membandingkan dua identifier teknis/microservice/berkas berbeda.
     pub async fn sanitize_technical_entities(&self, subject: &str) -> Result<(u32, u32)> {
         let mut reclassified = 0u32;
-        let persons = self
-            .store
-            .list_entities(subject, Some(EntityKind::Person), 2000, 0)
-            .await?;
+        let persons = self.store.list_entities(subject, Some(EntityKind::Person), 2000, 0).await?;
         for e in persons {
             if e.is_self {
                 continue;
@@ -134,45 +136,28 @@ impl Pipeline {
             if let Some(new_kind) = EntityKind::infer_from_name(&e.name)
                 && new_kind != EntityKind::Person
             {
-                self.store
-                    .patch("entity", &e.id, json!({"kind": new_kind}))
-                    .await?;
+                self.store.patch("entity", &e.id, json!({"kind": new_kind})).await?;
                 reclassified += 1;
             }
         }
 
         let mut dismissed = 0u32;
-        let open_merges = self
-            .store
-            .list_reviews(subject, ReviewStatus::Open, Some(ReviewKind::EntityMerge), 500)
-            .await?;
+        let open_merges = self.store.list_reviews(subject, ReviewStatus::Open, Some(ReviewKind::EntityMerge), 500).await?;
         for r in open_merges {
-            let new_id = r.payload["new"]
-                .as_str()
-                .or_else(|| r.targets.first().map(String::as_str))
-                .unwrap_or("");
-            let existing_id = r.payload["existing"]
-                .as_str()
-                .or_else(|| r.targets.get(1).map(String::as_str))
-                .unwrap_or("");
+            let new_id = r.payload["new"].as_str().or_else(|| r.targets.first().map(String::as_str)).unwrap_or("");
+            let existing_id = r.payload["existing"].as_str().or_else(|| r.targets.get(1).map(String::as_str)).unwrap_or("");
             if new_id.is_empty() || existing_id.is_empty() {
                 continue;
             }
             let a = self.store.get_entity(new_id).await?;
             let b = self.store.get_entity(existing_id).await?;
             let should_reject = match (a, b) {
-                (Some(ea), Some(eb)) => {
-                    ea.kind != eb.kind || are_distinct_technical_names(&ea.name, &eb.name)
-                }
+                (Some(ea), Some(eb)) => ea.kind != eb.kind || are_distinct_technical_names(&ea.name, &eb.name),
                 _ => false,
             };
             if should_reject {
                 let _ = self
-                    .resolve_review(
-                        &r.id,
-                        Decision::Reject,
-                        Some("Ditolak otomatis: entitas teknis/proyek/berkas berbeda".into()),
-                    )
+                    .resolve_review(&r.id, Decision::Reject, Some("Ditolak otomatis: entitas teknis/proyek/berkas berbeda".into()))
                     .await?;
                 dismissed += 1;
             }

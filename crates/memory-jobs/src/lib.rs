@@ -102,6 +102,9 @@ pub struct Runtime {
     pub watch_lock: Arc<tokio::sync::Mutex<()>>,
     /// Satu eksekusi review otomatis pada satu waktu (pemantau latar & tombol UI).
     pub review_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Jumlah worker latar yang sedang berjalan (`run_workers`). Nol di CLI & uji yang
+    /// memakai `drain`: pemanggil yang menunggu hasil pipeline tidak perlu menunggu sia-sia.
+    pub workers_active: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Runtime {
@@ -112,11 +115,7 @@ impl Runtime {
         Self::open_with(cfg, llm, embedder).await
     }
 
-    pub async fn open_with(
-        cfg: MemoryConfig,
-        llm: Arc<dyn LlmProvider>,
-        embedder: Arc<dyn Embedder>,
-    ) -> Result<Self> {
+    pub async fn open_with(cfg: MemoryConfig, llm: Arc<dyn LlmProvider>, embedder: Arc<dyn Embedder>) -> Result<Self> {
         Self::open_inner(cfg, llm, embedder, false).await
     }
 
@@ -130,20 +129,11 @@ impl Runtime {
     }
 
     /// [`Runtime::open_for_migration`] dengan provider yang diberikan pemanggil.
-    pub async fn open_for_migration_with(
-        cfg: MemoryConfig,
-        llm: Arc<dyn LlmProvider>,
-        embedder: Arc<dyn Embedder>,
-    ) -> Result<Self> {
+    pub async fn open_for_migration_with(cfg: MemoryConfig, llm: Arc<dyn LlmProvider>, embedder: Arc<dyn Embedder>) -> Result<Self> {
         Self::open_inner(cfg, llm, embedder, true).await
     }
 
-    async fn open_inner(
-        cfg: MemoryConfig,
-        llm: Arc<dyn LlmProvider>,
-        embedder: Arc<dyn Embedder>,
-        allow_legacy: bool,
-    ) -> Result<Self> {
+    async fn open_inner(cfg: MemoryConfig, llm: Arc<dyn LlmProvider>, embedder: Arc<dyn Embedder>, allow_legacy: bool) -> Result<Self> {
         let vault = Vault::new(&cfg.vault.path);
         vault.init()?;
         if cfg.vault.engine != "mem"
@@ -168,21 +158,9 @@ impl Runtime {
         Ok(Self::from_parts(cfg, store, llm, embedder, vault))
     }
 
-    pub fn from_parts(
-        cfg: MemoryConfig,
-        store: Store,
-        llm: Arc<dyn LlmProvider>,
-        embedder: Arc<dyn Embedder>,
-        vault: Vault,
-    ) -> Self {
+    pub fn from_parts(cfg: MemoryConfig, store: Store, llm: Arc<dyn LlmProvider>, embedder: Arc<dyn Embedder>, vault: Vault) -> Self {
         let cfg = Arc::new(cfg);
-        let pipeline = Pipeline::new(
-            store.clone(),
-            llm.clone(),
-            embedder.clone(),
-            cfg.clone(),
-            vault.clone(),
-        );
+        let pipeline = Pipeline::new(store.clone(), llm.clone(), embedder.clone(), cfg.clone(), vault.clone());
         let retriever = Retriever::new(store.clone(), embedder, llm, cfg.clone());
         Self {
             cfg,
@@ -193,31 +171,22 @@ impl Runtime {
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             watch_lock: Arc::new(tokio::sync::Mutex::new(())),
             review_lock: Arc::new(tokio::sync::Mutex::new(())),
+            workers_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
     pub async fn enqueue(&self, kind: &str, payload: Value, key: String) -> Result<Job> {
-        let (job, _) = self
-            .store
-            .enqueue(&Job::new(kind, payload, key, None))
-            .await?;
+        let (job, _) = self.store.enqueue(&Job::new(kind, payload, key, None)).await?;
         Ok(job)
     }
 
     /// Jalankan satu job sesuai jenisnya.
     pub async fn run_job(&self, job: &Job) -> Result<Value> {
         let s = |k: &str| {
-            job.payload[k]
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| JobError::Invalid(format!("payload job {} tanpa '{k}'", job.kind)))
+            job.payload[k].as_str().map(str::to_string).ok_or_else(|| JobError::Invalid(format!("payload job {} tanpa '{k}'", job.kind)))
         };
         Ok(match job.kind.as_str() {
-            PROCESS_SOURCE => json!(
-                self.pipeline
-                    .process_source(&s("source_id")?, Some(&job.id))
-                    .await?
-            ),
+            PROCESS_SOURCE => json!(self.pipeline.process_source(&s("source_id")?, Some(&job.id)).await?),
             PROMOTE_STREAM => json!(self.pipeline.promote_stream_item(&s("item_id")?).await?),
             CONSOLIDATE => json!(self.pipeline.consolidate(&s("subject")?).await?),
             DISTILL => json!(self.pipeline.distill(&s("subject")?).await?),
@@ -233,20 +202,10 @@ impl Runtime {
                     Some("keep_both" | "both") => Decision::KeepBoth,
                     _ => Decision::Reject,
                 };
-                json!(
-                    self.pipeline
-                        .resolve_review(
-                            &s("review_id")?,
-                            d,
-                            job.payload["note"].as_str().map(str::to_string)
-                        )
-                        .await?
-                )
+                json!(self.pipeline.resolve_review(&s("review_id")?, d, job.payload["note"].as_str().map(str::to_string)).await?)
             }
             other => {
-                return Err(JobError::Invalid(format!(
-                    "jenis job tidak dikenal: {other}"
-                )));
+                return Err(JobError::Invalid(format!("jenis job tidak dikenal: {other}")));
             }
         })
     }
@@ -276,16 +235,7 @@ impl Runtime {
             match &outcome {
                 Ok(()) => self.store.batch_incr(b, "done", None).await?,
                 Err(e) if job.attempts >= job.max_attempts => {
-                    self.store
-                        .batch_incr(
-                            b,
-                            "failed",
-                            Some(format!(
-                                "{}: {e}",
-                                job.payload["source_id"].as_str().unwrap_or("?")
-                            )),
-                        )
-                        .await?
+                    self.store.batch_incr(b, "failed", Some(format!("{}: {e}", job.payload["source_id"].as_str().unwrap_or("?")))).await?
                 }
                 Err(_) => {}
             }
@@ -313,6 +263,7 @@ impl Runtime {
             let rt = self.clone();
             let mut sd = shutdown.clone();
             handles.push(tokio::spawn(async move {
+                rt.workers_active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 loop {
                     if *sd.borrow() {
                         break;
@@ -327,6 +278,7 @@ impl Runtime {
                         _ = sd.changed() => {}
                     }
                 }
+                rt.workers_active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }));
         }
         let _ = shutdown.changed().await;
@@ -341,32 +293,15 @@ impl Runtime {
         let p = &self.pipeline;
         let llm = &self.cfg.llm;
         // Cek peran ringan bila servernya beda, atau modelnya beda (bisa hilang sendiri).
-        let light_separate = llm.light_base_url.as_deref().is_some_and(|u| {
-            !u.trim().is_empty() && u.trim_end_matches('/') != llm.base_url.trim_end_matches('/')
-        }) || llm.light_model.trim() != llm.extract_model.trim();
-        let emb_fut = async {
-            p.embedder
-                .embed_one("ping")
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("embedding: {e}"))
-        };
-        let llm_main_fut = async {
-            p.llm
-                .health(ModelRole::Extract)
-                .await
-                .map_err(|e| format!("llm (Extract): {e}"))
-        };
-        let llm_light_fut = async {
-            if light_separate {
-                p.llm
-                    .health(ModelRole::Light)
-                    .await
-                    .map_err(|e| format!("llm (Light): {e}"))
-            } else {
-                Ok(())
-            }
-        };
+        let light_separate = llm
+            .light_base_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty() && u.trim_end_matches('/') != llm.base_url.trim_end_matches('/'))
+            || llm.light_model.trim() != llm.extract_model.trim();
+        let emb_fut = async { p.embedder.embed_one("ping").await.map(|_| ()).map_err(|e| format!("embedding: {e}")) };
+        let llm_main_fut = async { p.llm.health(ModelRole::Extract).await.map_err(|e| format!("llm (Extract): {e}")) };
+        let llm_light_fut =
+            async { if light_separate { p.llm.health(ModelRole::Light).await.map_err(|e| format!("llm (Light): {e}")) } else { Ok(()) } };
         tokio::try_join!(emb_fut, llm_main_fut, llm_light_fut)?;
         Ok(())
     }
@@ -376,29 +311,17 @@ impl Runtime {
         if source.status != SourceStatus::Failed {
             return Ok(None);
         }
-        self.store
-            .patch(
-                "source",
-                &source.id,
-                json!({"status": "pending", "error": null, "meta": {AUTO_RETRIES: auto_retries}}),
-            )
-            .await?;
+        self.store.patch("source", &source.id, json!({"status": "pending", "error": null, "meta": {AUTO_RETRIES: auto_retries}})).await?;
         Ok(Some(self.pipeline.enqueue_process(source).await?))
     }
 
     /// Proses ulang satu sumber gagal (manual; menyetel ulang hitungan otomatis).
     pub async fn retry_source(&self, source_id: &str) -> Result<Option<String>> {
-        let source = self
-            .store
-            .get_source(source_id)
-            .await?
-            .ok_or_else(|| JobError::Invalid(format!("sumber {source_id} tidak ada")))?;
+        let source = self.store.get_source(source_id).await?.ok_or_else(|| JobError::Invalid(format!("sumber {source_id} tidak ada")))?;
         if source.status != SourceStatus::Failed {
             return Ok(None);
         }
-        self.check_backends().await.map_err(|e| {
-            JobError::Invalid(format!("server belum bisa dihubungi, coba lagi nanti: {e}"))
-        })?;
+        self.check_backends().await.map_err(|e| JobError::Invalid(format!("server belum bisa dihubungi, coba lagi nanti: {e}")))?;
         self.requeue_source(&source, 0).await
     }
 
@@ -406,10 +329,7 @@ impl Runtime {
     /// `auto`: dipanggil penjadwal — menghormati `retry_failed_max` per sumber.
     pub async fn retry_failed(&self, auto: bool) -> Result<RetryReport> {
         let sources = self.store.failed_sources(500).await?;
-        let mut rep = RetryReport {
-            failed: sources.len() as u32,
-            ..Default::default()
-        };
+        let mut rep = RetryReport { failed: sources.len() as u32, ..Default::default() };
         if sources.is_empty() {
             return Ok(rep);
         }
@@ -419,11 +339,7 @@ impl Runtime {
         }
         let max = u64::from(self.cfg.schedule.retry_failed_max);
         for s in &sources {
-            let done = s
-                .meta
-                .get(AUTO_RETRIES)
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let done = s.meta.get(AUTO_RETRIES).and_then(Value::as_u64).unwrap_or(0);
             if auto && done >= max {
                 rep.exhausted += 1;
                 continue;
@@ -443,32 +359,18 @@ impl Runtime {
         let mut n = 0;
         let bucket = |hours: u64| now / (hours.max(1) * 3600);
         for subject in self.store.list_subjects().await? {
-            for (kind, hours) in [
-                (CONSOLIDATE, sc.consolidate_hours),
-                (DISTILL, sc.distill_hours),
-                (VOICE, sc.voice_hours),
-                (COMPACT, sc.compact_hours),
-            ] {
+            for (kind, hours) in
+                [(CONSOLIDATE, sc.consolidate_hours), (DISTILL, sc.distill_hours), (VOICE, sc.voice_hours), (COMPACT, sc.compact_hours)]
+            {
                 if hours == 0 {
                     continue;
                 }
                 let key = format!("{kind}:{}:{}", subject.id, bucket(hours));
-                let (_, created) = self
-                    .store
-                    .enqueue(&Job::new(kind, json!({"subject": subject.id}), key, None))
-                    .await?;
+                let (_, created) = self.store.enqueue(&Job::new(kind, json!({"subject": subject.id}), key, None)).await?;
                 n += u32::from(created);
             }
         }
-        let (_, created) = self
-            .store
-            .enqueue(&Job::new(
-                EXPORT,
-                json!({}),
-                format!("export:{}", bucket(sc.export_hours)),
-                None,
-            ))
-            .await?;
+        let (_, created) = self.store.enqueue(&Job::new(EXPORT, json!({}), format!("export:{}", bucket(sc.export_hours)), None)).await?;
         n += u32::from(created);
         Ok(n)
     }
@@ -494,11 +396,9 @@ impl Runtime {
                             "sumber gagal menunggu server LLM/embedding"
                         )
                     }
-                    Ok(r) if r.requeued + r.exhausted > 0 => tracing::info!(
-                        requeued = r.requeued,
-                        exhausted = r.exhausted,
-                        "sumber gagal diproses ulang"
-                    ),
+                    Ok(r) if r.requeued + r.exhausted > 0 => {
+                        tracing::info!(requeued = r.requeued, exhausted = r.exhausted, "sumber gagal diproses ulang")
+                    }
                     Ok(_) => {}
                     Err(e) => tracing::error!(error = %e, "proses ulang otomatis gagal"),
                 }
@@ -510,11 +410,7 @@ impl Runtime {
                 self.storage_compact_if_due().await;
             }
             // Tiap menit: pengaturan sync bisa diubah dari UI kapan saja.
-            let tick = if retry_every.is_zero() {
-                Duration::from_secs(60)
-            } else {
-                retry_every.min(Duration::from_secs(60))
-            };
+            let tick = if retry_every.is_zero() { Duration::from_secs(60) } else { retry_every.min(Duration::from_secs(60)) };
             tokio::select! {
                 _ = tokio::time::sleep(tick) => {}
                 _ = shutdown.changed() => break,
@@ -531,9 +427,20 @@ impl Runtime {
         *last = Some(std::time::Instant::now());
         let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from) else { return };
         let readers = memory_import::adapters::agent::readers(&home);
-        let opts = memory_import::adapters::agent::SyncOpts { max_turns: self.cfg.schedule.session_sync_max_turns.max(1), ..Default::default() };
-        match memory_import::adapters::agent::sync_sessions(&self.pipeline, self.vault.root(), &self.cfg.vault.default_subject, &readers, &opts).await {
-            Ok(r) if r.turns > 0 => tracing::info!(sessions = r.sessions, turns = r.turns, more = r.more, "sesi dari session store client diimpor"),
+        let opts =
+            memory_import::adapters::agent::SyncOpts { max_turns: self.cfg.schedule.session_sync_max_turns.max(1), ..Default::default() };
+        match memory_import::adapters::agent::sync_sessions(
+            &self.pipeline,
+            self.vault.root(),
+            &self.cfg.vault.default_subject,
+            &readers,
+            &opts,
+        )
+        .await
+        {
+            Ok(r) if r.turns > 0 => {
+                tracing::info!(sessions = r.sessions, turns = r.turns, more = r.more, "sesi dari session store client diimpor")
+            }
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "impor session store gagal"),
         }
@@ -645,11 +552,7 @@ impl Runtime {
                 && let Ok(subjects) = self.store.list_subjects().await
             {
                 for sub in subjects {
-                    let has_open = self
-                        .store
-                        .list_reviews(&sub.id, ReviewStatus::Open, None, 1)
-                        .await
-                        .is_ok_and(|r| !r.is_empty());
+                    let has_open = self.store.list_reviews(&sub.id, ReviewStatus::Open, None, 1).await.is_ok_and(|r| !r.is_empty());
                     if has_open {
                         match watch::auto_review(self, &sub.id).await {
                             Ok(rep) if rep.resolved > 0 => {

@@ -120,7 +120,14 @@ pub fn normalize_plan(mut segs: Vec<SegmentOut>, lo: usize, hi: usize) -> Vec<Se
             s.start = next;
         }
         if s.start > next {
-            out.push(SegmentOut { start: next, end: s.start - 1, topic: String::new(), about_subject: true, speaker: None, significance: None });
+            out.push(SegmentOut {
+                start: next,
+                end: s.start - 1,
+                topic: String::new(),
+                about_subject: true,
+                speaker: None,
+                significance: None,
+            });
         }
         next = s.end + 1;
         out.push(s);
@@ -159,7 +166,8 @@ impl Pipeline {
             let numbered: Vec<(usize, String)> = (lo..=hi).map(|i| (i, truncate_chars(&units[i], 600))).collect();
             let user = prompts::segment_user(subject_name, &numbered, examples);
             let res: memory_llm::Result<SegmentPlan> =
-                complete_json(self.llm.as_ref(), ModelRole::Light, "segment", prompts::SEGMENT_SYSTEM, &user, self.cfg.llm.max_retries).await;
+                complete_json(self.llm.as_ref(), ModelRole::Light, "segment", prompts::SEGMENT_SYSTEM, &user, self.cfg.llm.max_retries)
+                    .await;
             match res {
                 Ok(p) if !p.segments.is_empty() => plan.extend(normalize_plan(p.segments, lo, hi)),
                 Ok(_) => plan.extend(heuristic_plan(&units, lo, hi)),

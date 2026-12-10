@@ -19,7 +19,9 @@ fn llm(req: &ChatRequest) -> memory_llm::Result<String> {
             let n = user.lines().filter(|l| l.starts_with('[')).count();
             json!({"segments": (0..n).map(|i| json!({"start": i, "end": i, "significance": 0.9})).collect::<Vec<_>>()}).to_string()
         }
-        "extract" => json!({"title": "cerita", "summary": "ringkas", "entities": [{"name": "Budi", "kind": "person", "is_self": true}]}).to_string(),
+        "extract" => {
+            json!({"title": "cerita", "summary": "ringkas", "entities": [{"name": "Budi", "kind": "person", "is_self": true}]}).to_string()
+        }
         _ => json!({"text": "ok"}).to_string(),
     })
 }
@@ -34,7 +36,18 @@ async fn rt(dir: &std::path::Path) -> Runtime {
 async fn batch_progress_scheduler_and_encrypted_backup_roundtrip() {
     let d1 = tempfile::tempdir().unwrap();
     let r = rt(d1.path()).await;
-    let batch = ImportBatch { id: "b1".into(), subject: "budi".into(), label: "uji".into(), total: 0, done: 0, failed: 0, duplicates: 0, failures: vec![], created_at: memory_core::ids::now_rfc3339(), updated_at: String::new() };
+    let batch = ImportBatch {
+        id: "b1".into(),
+        subject: "budi".into(),
+        label: "uji".into(),
+        total: 0,
+        done: 0,
+        failed: 0,
+        duplicates: 0,
+        failures: vec![],
+        created_at: memory_core::ids::now_rfc3339(),
+        updated_at: String::new(),
+    };
     r.store.put_batch(&batch).await.unwrap();
     for i in 0..3 {
         r.pipeline
@@ -125,7 +138,9 @@ async fn failed_sources_are_retried_only_when_backends_are_up() {
         .unwrap();
     let id = out.source.id.clone();
     // Sumber yang gagal di versi lama / karena server mati.
-    let fail = |r: Runtime, id: String| async move { r.store.set_source_status(&id, SourceStatus::Failed, Some("http: server mati".into())).await.unwrap() };
+    let fail = |r: Runtime, id: String| async move {
+        r.store.set_source_status(&id, SourceStatus::Failed, Some("http: server mati".into())).await.unwrap()
+    };
     fail(r.clone(), id.clone()).await;
     let status = |r: Runtime, id: String| async move { r.store.get_source(&id).await.unwrap().unwrap() };
     assert_eq!(status(r.clone(), id.clone()).await.status, SourceStatus::Failed);
@@ -163,12 +178,19 @@ async fn two_computers_sync_through_shared_folder() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (a, b) = (rt(da.path()).await, rt(db.path()).await);
     let setup = |r: &Runtime, name: &str| {
-        let s = sync::save_settings(&r.vault, SyncSettings { dir: Some(drive.path().to_path_buf()), interval_minutes: 0, device_name: Some(name.into()), server: None }).unwrap();
+        let s = sync::save_settings(
+            &r.vault,
+            SyncSettings { dir: Some(drive.path().to_path_buf()), interval_minutes: 0, device_name: Some(name.into()), server: None },
+        )
+        .unwrap();
         sync::set_passphrase(&r.vault, Some("rahasia-keluarga")).unwrap();
         s
     };
     let ingest = |r: Runtime, text: &'static str| async move {
-        r.pipeline.ingest(IngestDoc { subject: "budi".into(), kind: SourceKind::Memoir, text: text.into(), ..Default::default() }).await.unwrap();
+        r.pipeline
+            .ingest(IngestDoc { subject: "budi".into(), kind: SourceKind::Memoir, text: text.into(), ..Default::default() })
+            .await
+            .unwrap();
         r.drain().await.unwrap();
     };
 
@@ -219,7 +241,11 @@ async fn two_computers_sync_through_shared_folder() {
     // Komputer ketiga dengan kata sandi salah: ditolak dengan pesan jelas, data tidak tercampur.
     let dc = tempfile::tempdir().unwrap();
     let c = rt(dc.path()).await;
-    sync::save_settings(&c.vault, SyncSettings { dir: Some(drive.path().to_path_buf()), interval_minutes: 0, device_name: None, server: None }).unwrap();
+    sync::save_settings(
+        &c.vault,
+        SyncSettings { dir: Some(drive.path().to_path_buf()), interval_minutes: 0, device_name: None, server: None },
+    )
+    .unwrap();
     sync::set_passphrase(&c.vault, Some("kata-sandi-lain")).unwrap();
     let rc = sync::sync_now(&c).await.unwrap();
     assert!(rc.pulled_from.is_empty() && rc.warnings.iter().any(|w| w.contains("tidak cocok")), "{rc:?}");
@@ -257,7 +283,15 @@ async fn repo_bundle_roundtrip_distilled_import_and_lesson_promotion() {
     r.store.put_lesson(&mk("api-a", "Pakai cargo test -p", 1)).await.unwrap();
 
     // Impor terdistilasi tanpa LLM: episode langsung jadi, duplikat terdeteksi.
-    let doc = || memory_extract::ingest::DistilledDoc { subject: "budi".into(), title: "Arsitektur api-a".into(), summary: "Pakai Postgres".into(), text: "api-a memakai Postgres 16 dan Redis untuk cache sesi.".into(), project: Some("api-a".into()), original_name: None, meta: json!({}) };
+    let doc = || memory_extract::ingest::DistilledDoc {
+        subject: "budi".into(),
+        title: "Arsitektur api-a".into(),
+        summary: "Pakai Postgres".into(),
+        text: "api-a memakai Postgres 16 dan Redis untuk cache sesi.".into(),
+        project: Some("api-a".into()),
+        original_name: None,
+        meta: json!({}),
+    };
     let o1 = r.pipeline.ingest_distilled(doc()).await.unwrap();
     assert!(!o1.duplicate && o1.episode_id.is_some());
     assert!(r.pipeline.ingest_distilled(doc()).await.unwrap().duplicate);
@@ -413,7 +447,12 @@ async fn v3_rocksdb_vault_is_refused_then_migrated_from_backup() {
     let mut cfg = MemoryConfig::for_tests(DIM);
     cfg.vault.path = dst.path().to_path_buf();
     cfg.vault.engine = "surrealkv".into();
-    let mk = || (Arc::new(ScriptedLlm::new(llm)) as Arc<dyn memory_llm::LlmProvider>, Arc::new(HashEmbedder::new(DIM)) as Arc<dyn memory_llm::Embedder>);
+    let mk = || {
+        (
+            Arc::new(ScriptedLlm::new(llm)) as Arc<dyn memory_llm::LlmProvider>,
+            Arc::new(HashEmbedder::new(DIM)) as Arc<dyn memory_llm::Embedder>,
+        )
+    };
 
     let (l, e) = mk();
     let err = Runtime::open_with(cfg.clone(), l, e).await.err().expect("vault v0.3 harus ditolak").to_string();
@@ -447,7 +486,7 @@ async fn v3_rocksdb_vault_is_refused_then_migrated_from_backup() {
 
 #[test]
 fn entity_rename_survives_sync_against_a_newer_mention_bump() {
-    use crate::sync::{merge, reconcile_entity, local_is_newer};
+    use crate::sync::{local_is_newer, merge, reconcile_entity};
     // Perangkat A: pengguna mengganti nama (curated_at), lalu sync belakangan.
     let a = json!({"id": "e1", "name": "Sukarno", "aliases": ["Pak Karno"], "kind": "person", "status": "confirmed",
                    "mention_count": 2, "curated_at": "2026-11-30T08:00:00Z", "updated_at": "2026-11-30T08:00:00Z",
@@ -469,7 +508,7 @@ fn entity_rename_survives_sync_against_a_newer_mention_bump() {
 
 #[test]
 fn merged_entity_stays_merged_and_removed_alias_stays_removed_after_sync() {
-    use crate::sync::{merge, reconcile_entity, local_is_newer};
+    use crate::sync::{local_is_newer, merge, reconcile_entity};
     let local = json!({"id": "e1", "name": "FOX", "status": "merged", "merged_into": "e0", "aliases": [],
                        "removed_aliases": ["foxlogger"], "curated_at": "2026-11-30T08:00:00Z", "updated_at": "2026-11-30T08:00:00Z"});
     let remote = json!({"id": "e1", "name": "FOX", "status": "confirmed", "aliases": ["FoxLogger", "PROJECT/FOX"],
@@ -505,7 +544,11 @@ async fn curated_rename_and_merge_survive_sync_with_a_stale_computer() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (a, b) = (rt(da.path()).await, rt(db.path()).await);
     for (r, name) in [(&a, "Laptop"), (&b, "PC")] {
-        sync::save_settings(&r.vault, SyncSettings { dir: Some(drive.path().to_path_buf()), interval_minutes: 0, device_name: Some(name.into()), server: None }).unwrap();
+        sync::save_settings(
+            &r.vault,
+            SyncSettings { dir: Some(drive.path().to_path_buf()), interval_minutes: 0, device_name: Some(name.into()), server: None },
+        )
+        .unwrap();
         sync::set_passphrase(&r.vault, Some("rahasia-keluarga")).unwrap();
         r.pipeline.ensure_subject("budi", Some("Budi")).await.unwrap();
     }
@@ -549,7 +592,11 @@ async fn curated_rename_and_merge_survive_sync_with_a_stale_computer() {
     assert!(b.store.get_entity("x").await.unwrap().is_some(), "B punya data awal A");
 
     // A: rename "Pak Karno" ke nama milik "Sukarno" -> satu ID (y), lalu rename y.
-    let o = a.pipeline.update_entity("budi", "x", &EntityEdit { name: Some("Sukarno".into()), merge: true, ..Default::default() }).await.unwrap();
+    let o = a
+        .pipeline
+        .update_entity("budi", "x", &EntityEdit { name: Some("Sukarno".into()), merge: true, ..Default::default() })
+        .await
+        .unwrap();
     assert_eq!(o.status, EditStatus::Merged);
     let o = a.pipeline.update_entity("budi", "y", &EntityEdit { name: Some("Sukarno Hadi".into()), ..Default::default() }).await.unwrap();
     assert_eq!(o.status, EditStatus::Updated);
@@ -578,7 +625,10 @@ async fn curated_rename_and_merge_survive_sync_with_a_stale_computer() {
         assert_eq!(r.store.get_fact("f_b").await.unwrap().unwrap().entity_id, "y", "{dev}: fakta B pindah ke y");
         let names: Vec<String> = r.store.list_entities("budi", None, 100, 0).await.unwrap().into_iter().map(|e| e.name).collect();
         assert!(!names.iter().any(|n| n == "Pak Karno"), "{dev}: entitas tergabung tidak tampil: {names:?}");
-        assert_eq!(r.store.entities_by_alias("budi", "pak karno").await.unwrap().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["y"]);
+        assert_eq!(
+            r.store.entities_by_alias("budi", "pak karno").await.unwrap().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["y"]
+        );
     }
 }
 
@@ -632,12 +682,14 @@ async fn stale_merged_refs_in_pulled_snapshot_do_not_rewrite_episodes() {
 #[test]
 fn prune_exports_keeps_newest_stamped_folders_only() {
     let d = tempfile::tempdir().unwrap();
-    for n in ["20261101T000000Z", "20261102T000000Z", "20261103T000000Z", "restore-20261001T000000Z", "pilihan-pengguna", "2026-bukan-cap"] {
+    for n in ["20261101T000000Z", "20261102T000000Z", "20261103T000000Z", "restore-20261001T000000Z", "pilihan-pengguna", "2026-bukan-cap"]
+    {
         std::fs::create_dir_all(d.path().join(n).join("tables")).unwrap();
     }
     std::fs::write(d.path().join(".sync-snapshot.gz"), b"x").unwrap();
     assert_eq!(crate::archive::prune_exports(d.path(), 2).unwrap(), 2);
-    let mut left: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    let mut left: Vec<String> =
+        std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     left.sort();
     assert_eq!(left, vec![".sync-snapshot.gz", "2026-bukan-cap", "20261102T000000Z", "20261103T000000Z", "pilihan-pengguna"]);
     assert_eq!(crate::archive::prune_exports(d.path(), 0).unwrap(), 0, "0 = simpan semua");
@@ -666,7 +718,10 @@ async fn vault_rebuild_copies_everything_and_swaps_on_next_open() {
         let a = open().await;
         a.pipeline.ensure_subject("budi", Some("Budi")).await.unwrap();
         let emb: Vec<f32> = (0..DIM).map(|i| i as f32 / 100.0).collect();
-        a.store.upsert("episode", "e1", &json!({"id": "e1", "subject": "budi", "text": "cerita", "status": "active"}), Some(&emb)).await.unwrap();
+        a.store
+            .upsert("episode", "e1", &json!({"id": "e1", "subject": "budi", "text": "cerita", "status": "active"}), Some(&emb))
+            .await
+            .unwrap();
         let rep = crate::storage::rebuild_db(&a).await.unwrap();
         assert_eq!(rep.rows["episode"], 1);
         assert_eq!(rep.rows["subject"], 1);
@@ -675,7 +730,12 @@ async fn vault_rebuild_copies_everything_and_swaps_on_next_open() {
     // Dibuka ulang: Runtime memasang database baru sebelum membukanya.
     let b = open().await;
     assert!(!dir.path().join(crate::storage::REBUILD_DIR).exists(), "salinan sudah dipasang");
-    let olds: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("db-skv.pre-rebuild-")).collect();
+    let olds: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("db-skv.pre-rebuild-"))
+        .collect();
     assert_eq!(olds.len(), 1, "database lama disimpan: {olds:?}");
     assert!(!dir.path().join("db-skv").join(crate::storage::REBUILD_MARKER).exists());
     let e: serde_json::Value = b.store.require("episode", "e1").await.unwrap();

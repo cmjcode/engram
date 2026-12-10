@@ -37,7 +37,7 @@ impl Quotas {
 
 /// Episode bertipe keputusan/aturan: layak bertahan lebih lama di indeks.
 pub fn is_rule_episode(e: &Episode) -> bool {
-    matches!(e.obs_type.as_deref(), Some("decision" | "lesson")) || !e.decisions.is_empty()
+    matches!(e.obs_type.as_deref(), Some("decision" | "lesson" | "dead_end")) || !e.decisions.is_empty()
 }
 
 /// Hasil pemilihan, per keranjang dan tanpa duplikat antar keranjang.

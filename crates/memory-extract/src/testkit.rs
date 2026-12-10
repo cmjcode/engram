@@ -11,7 +11,9 @@ use crate::{Pipeline, Vault};
 
 pub const DIM: usize = 256;
 
-pub async fn pipeline_with(handler: impl Fn(&ChatRequest) -> memory_llm::Result<String> + Send + Sync + 'static) -> (Pipeline, tempfile::TempDir) {
+pub async fn pipeline_with(
+    handler: impl Fn(&ChatRequest) -> memory_llm::Result<String> + Send + Sync + 'static,
+) -> (Pipeline, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let cfg = MemoryConfig::for_tests(DIM);
     let store = Store::memory(DIM, &cfg.index).await.unwrap();

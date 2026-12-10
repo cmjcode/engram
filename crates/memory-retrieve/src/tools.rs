@@ -243,6 +243,133 @@ pub fn arrange_project_facts(facts: Vec<FactView>, is_actor: impl Fn(&FactView) 
     (actor, object)
 }
 
+/// Tanpa satu pun token topik yang sama, prinsip baru lolos bila kemiripan embedding-nya
+/// melampaui ambang dengan margin ini (keterkaitan semantik murni yang kuat).
+pub const PRINCIPLE_STRONG_MARGIN: f32 = 0.10;
+/// Prinsip yang skornya tertinggal lebih dari ini dari prinsip teratas dibuang.
+pub const PRINCIPLE_RELATIVE_GAP: f32 = 0.08;
+
+/// Jumlah token topik (tanpa stopword, di-stem) yang sama antara `query` dan `text`.
+pub fn lexical_hits(query: &str, text: &str) -> usize {
+    let stems = |s: &str| memory_core::text::content_tokens(s).iter().map(|w| memory_core::text::stem_word(w)).collect::<HashSet<String>>();
+    stems(query).intersection(&stems(text)).count()
+}
+
+/// Saring prinsip berskor embedding. Semua pernyataan prinsip berpola sama ("Dalam
+/// pengembangan X, ia ..."), sehingga cosine antar-prinsip menumpuk di rentang sempit
+/// (~0,30-0,55) dan ambang absolut saja nyaris tidak menyaring. Aturannya:
+/// - cosine ≥ `min`;
+/// - ada token topik yang sama dengan situasi, atau cosine ≥ `min` + [`PRINCIPLE_STRONG_MARGIN`];
+/// - cosine tidak tertinggal lebih dari [`PRINCIPLE_RELATIVE_GAP`] dari yang teratas.
+///
+/// Masukan `(butir, cosine, token_sama)`; keluaran urut cosine menurun.
+pub fn filter_principle_scores<T>(scored: Vec<(T, f32, usize)>, min: f32) -> Vec<(T, f32)> {
+    let mut pass: Vec<(T, f32)> = scored
+        .into_iter()
+        .filter(|(_, c, hits)| *c >= min && (*hits > 0 || *c >= min + PRINCIPLE_STRONG_MARGIN))
+        .map(|(t, c, _)| (t, c))
+        .collect();
+    pass.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let Some(top) = pass.first().map(|p| p.1) else { return pass };
+    pass.retain(|(_, c)| *c >= top - PRINCIPLE_RELATIVE_GAP);
+    pass
+}
+
+/// Buang judul Markdown yang tidak diikuti isi (anggaran habis tepat setelah judul ditulis,
+/// atau bagian yang semua butirnya tersaring): judul kosong memboroskan token dan terlihat
+/// seperti keluaran rusak bagi agent. Judul dianggap kosong bila baris berikutnya yang tidak
+/// kosong adalah judul setingkat/lebih tinggi, atau akhir teks.
+pub fn strip_empty_headings(text: &str) -> String {
+    let level = |l: &str| {
+        let t = l.trim_start();
+        let n = t.chars().take_while(|c| *c == '#').count();
+        (n > 0 && t[n..].starts_with(' ')).then_some(n)
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut keep = vec![true; lines.len()];
+    // Dari belakang: level judul berikutnya yang dipertahankan (None = ada isi / akhir).
+    let mut next: Option<Option<usize>> = None; // None = akhir teks
+    for i in (0..lines.len()).rev() {
+        let l = lines[i];
+        if l.trim().is_empty() {
+            continue;
+        }
+        match level(l) {
+            Some(h) => {
+                let empty = match next {
+                    None => true,
+                    Some(Some(nh)) => nh <= h,
+                    Some(None) => false,
+                };
+                if empty {
+                    keep[i] = false;
+                } else {
+                    next = Some(Some(h));
+                }
+            }
+            None => next = Some(None),
+        }
+    }
+    let mut out = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if keep[i] {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    // Rapikan baris kosong berlebih yang tertinggal.
+    while out.contains("\n\n\n") {
+        out = out.replace("\n\n\n", "\n\n");
+    }
+    out
+}
+
+/// Panjang maksimum kalimat aturan pelajaran di indeks.
+const LESSON_RULE_CHARS: usize = 170;
+/// Panjang maksimum pemicu (`applicability`) pelajaran di indeks.
+const LESSON_WHEN_CHARS: usize = 70;
+
+fn topic_set(s: &str) -> HashSet<String> {
+    memory_core::text::content_tokens(s).iter().map(|w| memory_core::text::stem_word(w)).collect()
+}
+
+/// Satu baris indeks pelajaran yang bisa langsung dipakai: judul saja sering samar
+/// ("Kompleksitas Repointing Entitas"), jadi kalimat pertama `detail` ditambahkan sebagai
+/// aturan bila menambah informasi, plus pemicunya (`applicability`).
+pub fn lesson_line(l: &Lesson) -> String {
+    let n = if l.occurrences > 1 { format!(" (x{})", l.occurrences) } else { String::new() };
+    let first = l.detail.split_inclusive(['.', '\n']).map(str::trim).find(|s| !s.is_empty()).unwrap_or("").trim_end_matches('.').trim();
+    let title_t = topic_set(&l.title);
+    let first_t = topic_set(first);
+    let adds_info = !first_t.is_empty() && first_t.difference(&title_t).count() * 2 >= first_t.len();
+    let rule = if adds_info { format!(": {}", truncate_chars(first, LESSON_RULE_CHARS)) } else { String::new() };
+    let when = l.applicability.trim();
+    let when = if when.is_empty() { String::new() } else { format!(" (saat: {})", truncate_chars(when, LESSON_WHEN_CHARS)) };
+    format!("- [{}] {}{n}{rule}{when} ls:{}", l.kind.label_id(), l.title.trim(), l.id)
+}
+
+/// Pelajaran yang topik judulnya hampir sama dengan pelajaran sebelumnya (urutan masukan =
+/// peringkat) dibuang dari tampilan: mis. "Pastikan ruang disk cukup sebelum build" dan
+/// "Cek ruang disk sebelum build tes besar". Tidak mengubah data.
+pub fn dedup_lessons<'a>(lessons: impl IntoIterator<Item = &'a Lesson>) -> Vec<&'a Lesson> {
+    let mut out: Vec<(&Lesson, HashSet<String>)> = Vec::new();
+    for l in lessons {
+        let t = topic_set(&l.title);
+        let dup = out.iter().any(|(_, o)| {
+            let shared = o.intersection(&t).count();
+            let small = o.len().min(t.len()).max(1);
+            shared >= LESSON_DUP_MIN_SHARED && shared * 2 >= small
+        });
+        if !dup {
+            out.push((l, t));
+        }
+    }
+    out.into_iter().map(|(l, _)| l).collect()
+}
+
+/// Token topik judul minimum yang sama agar dua pelajaran dianggap kembar.
+const LESSON_DUP_MIN_SHARED: usize = 3;
+
 /// Buang prinsip kembar (urutan masukan dipertahankan), ambil maks. `max`.
 pub fn dedup_principles(views: impl IntoIterator<Item = PrincipleView>, max: usize) -> Vec<PrincipleView> {
     let mut out: Vec<PrincipleView> = Vec::new();
@@ -593,7 +720,16 @@ impl Retriever {
         if !ranked {
             return Ok(vec![]);
         }
-        Ok(dedup_principles(all.into_iter().filter(|p| p.relevance >= self.cfg.retrieval.principle_min_relevance), max))
+        let scored = all
+            .into_iter()
+            .map(|p| {
+                let hits = lexical_hits(situation, &format!("{} {}", p.principle.statement, p.principle.domain));
+                let c = p.relevance;
+                (p, c, hits)
+            })
+            .collect();
+        let kept = filter_principle_scores(scored, self.cfg.retrieval.principle_min_relevance);
+        Ok(dedup_principles(kept.into_iter().map(|(p, _)| p), max))
     }
 
     /// (prinsip urut relevansi, `true` bila relevansi dari embedding; `false` = urutan keyakinan).
@@ -713,12 +849,9 @@ impl Retriever {
         };
         let rules_fut = async { Ok::<_, crate::RetrieveError>(self.store.rule_episodes(subject, &project_names, &rules_since, 20).await?) };
         let freq_fut = async { Ok::<_, crate::RetrieveError>(self.store.frequent_episodes(subject, &project_names, 10).await?) };
-        let lessons_fut = async {
-            Ok::<_, crate::RetrieveError>(self.store.list_lessons(subject, &project_names, Some("active"), 16).await?)
-        };
-        let sessions_fut = async {
-            Ok::<_, crate::RetrieveError>(self.store.list_sessions(subject, &project_names, 5).await?)
-        };
+        let lessons_fut =
+            async { Ok::<_, crate::RetrieveError>(self.store.list_lessons(subject, &project_names, Some("active"), 16).await?) };
+        let sessions_fut = async { Ok::<_, crate::RetrieveError>(self.store.list_sessions(subject, &project_names, 5).await?) };
         let metas_fut = async { Ok::<_, crate::RetrieveError>(self.store.list_project_meta(subject).await?) };
         let rows_fut = async { Ok::<_, crate::RetrieveError>(self.store.episode_link_rows(subject).await?) };
         let (recall, entity, ep_list, rule_eps, freq_eps, principles, mut lessons, sessions, metas, link_rows) = tokio::try_join!(
@@ -749,7 +882,9 @@ impl Retriever {
             match ep.project.as_deref() {
                 Some(ep_proj) => matches_proj_name(ep_proj),
                 None => {
-                    entity.as_ref().is_some_and(|ent| ep.entity_ids.contains(&ent.id)) || text_mentions_proj(&ep.text) || text_mentions_proj(&ep.title)
+                    entity.as_ref().is_some_and(|ent| ep.entity_ids.contains(&ent.id))
+                        || text_mentions_proj(&ep.text)
+                        || text_mentions_proj(&ep.title)
                 }
             }
         };
@@ -814,7 +949,8 @@ impl Retriever {
                 history_facts.push(fv.clone());
             }
         }
-        let is_actor = |f: &FactView| entity.as_ref().is_some_and(|ent| f.entity.eq_ignore_ascii_case(&ent.name)) || matches_proj_name(&f.entity);
+        let is_actor =
+            |f: &FactView| entity.as_ref().is_some_and(|ent| f.entity.eq_ignore_ascii_case(&ent.name)) || matches_proj_name(&f.entity);
         let (actor_facts, object_facts) = arrange_project_facts(raw_current, is_actor, &today);
         let mut current_facts: Vec<FactView> = actor_facts.iter().chain(object_facts.iter()).cloned().collect();
         current_facts.truncate(40);
@@ -890,7 +1026,13 @@ impl Retriever {
                 ids.push(e.id.clone());
             }
             let ents: Vec<Entity> = self.store.entities_by_ids(&ids).await?.into_iter().filter(|e| e.kind == EntityKind::Project).collect();
-            let gopts = crate::GraphOpts { project: Some(canon_name.to_string()), depth: 1, include_tags: false, include_entities: false, ..Default::default() };
+            let gopts = crate::GraphOpts {
+                project: Some(canon_name.to_string()),
+                depth: 1,
+                include_tags: false,
+                include_entities: false,
+                ..Default::default()
+            };
             let g = crate::build_project_graph(&metas, &link_rows, &ents, &gopts);
             for (n, kind) in crate::graph_neighbors(&g, canon_name) {
                 if related.iter().chain(related_auto.iter()).any(|r| memory_core::project::same_project(r, &n)) {
@@ -940,10 +1082,8 @@ impl Retriever {
             .filter(|p| matches_proj_name(&p.name))
             .map(|p| p.root);
         let git_info = repo_root.as_deref().and_then(memory_core::project::detect_git_info);
-        let repo = meta
-            .as_ref()
-            .and_then(|m| m.repo.clone())
-            .or_else(|| repo_root.as_deref().and_then(memory_core::project::detect_git_remote));
+        let repo =
+            meta.as_ref().and_then(|m| m.repo.clone()).or_else(|| repo_root.as_deref().and_then(memory_core::project::detect_git_remote));
         let stale_files = match &repo_root {
             Some(root) => {
                 let mut touched: Vec<String> = Vec::new();
@@ -972,7 +1112,8 @@ impl Retriever {
         push(&format!("# Konteks Proyek & Memori Kerja: {proj}"), &mut ctx);
         if let Some(ent) = &entity {
             let mut l = format!("Entitas: {} ({})", ent.name, ent.kind.label_id());
-            let aliases: Vec<&str> = ent.aliases.iter().map(String::as_str).filter(|a| memory_core::project::is_project_like_alias(a)).collect();
+            let aliases: Vec<&str> =
+                ent.aliases.iter().map(String::as_str).filter(|a| memory_core::project::is_project_like_alias(a)).collect();
             if !aliases.is_empty() {
                 l.push_str(&format!(" | alias: {}", aliases.join(", ")));
             }
@@ -1006,7 +1147,10 @@ impl Retriever {
             push(&format!("Proyek terkait: {}", related.iter().map(|r| format!("[[{r}]]")).collect::<Vec<_>>().join(", ")), &mut ctx);
         }
         if !related_auto.is_empty() {
-            push(&format!("Proyek yang saling menyebut: {}", related_auto.iter().map(|r| format!("[[{r}]]")).collect::<Vec<_>>().join(", ")), &mut ctx);
+            push(
+                &format!("Proyek yang saling menyebut: {}", related_auto.iter().map(|r| format!("[[{r}]]")).collect::<Vec<_>>().join(", ")),
+                &mut ctx,
+            );
         }
         if let Some(m) = meta.as_ref().filter(|m| !m.notes.trim().is_empty()) {
             push(&format!("Catatan proyek dari pengguna: {}", truncate_chars(m.notes.trim(), 600)), &mut ctx);
@@ -1017,9 +1161,8 @@ impl Retriever {
         }
         if !lessons.is_empty() {
             push("\n## Konvensi & jebakan proyek (berulang; koreksi: curate_lesson(id))", &mut ctx);
-            for l in &lessons {
-                let n = if l.occurrences > 1 { format!(" (x{})", l.occurrences) } else { String::new() };
-                if !push(&format!("- [{}] {}{n} ls:{}", l.kind.label_id(), l.title, l.id), &mut ctx) {
+            for l in dedup_lessons(lessons.iter()) {
+                if !push(&lesson_line(l), &mut ctx) {
                     break;
                 }
                 refs.lessons.push(l.id.clone());
@@ -1107,7 +1250,11 @@ impl Retriever {
         }
         if !own_found {
             push(
-                if group.is_some() { "\n(Belum ada catatan memori khusus proyek ini; lihat konteks grupnya di bawah.)" } else { "\n(Belum ada catatan memori untuk proyek ini.)" },
+                if group.is_some() {
+                    "\n(Belum ada catatan memori khusus proyek ini; lihat konteks grupnya di bawah.)"
+                } else {
+                    "\n(Belum ada catatan memori untuk proyek ini.)"
+                },
                 &mut ctx,
             );
         }
@@ -1131,7 +1278,7 @@ impl Retriever {
             related,
             related_auto,
             group,
-            context: ctx,
+            context: strip_empty_headings(&ctx),
             refs,
         })
     }
@@ -1180,5 +1327,65 @@ impl Retriever {
             .collect();
         let cites = citations(&answer).into_iter().filter(|c| known.contains(c.as_str())).collect();
         Ok(Answer { answer, found: true, citations: cites, context: truncate_chars(&recall.context, 20_000) })
+    }
+}
+
+#[cfg(test)]
+mod principle_filter_tests {
+    use super::*;
+
+    fn lesson(id: &str, title: &str, detail: &str, when: &str) -> Lesson {
+        serde_json::from_value(
+            serde_json::json!({"id": id, "subject": "s", "kind": "pitfall", "title": title, "detail": detail, "applicability": when}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lesson_line_adds_rule_and_trigger_and_dedups_near_twins() {
+        let l = lesson(
+            "a",
+            "Kompleksitas Repointing Entitas",
+            "Saat merge entitas, alihkan semua fakta dan episode ke target akhir sebelum membandingkan. Detail lain.",
+            "merge_entities",
+        );
+        let line = lesson_line(&l);
+        assert!(line.contains(": Saat merge entitas, alihkan semua fakta"), "{line}");
+        assert!(line.contains("(saat: merge_entities)") && line.ends_with("ls:a") && !line.contains("Detail lain"), "{line}");
+        // Detail yang hanya mengulang judul tidak ditambahkan.
+        let same = lesson("b", "Pakai rustfmt per berkas", "Pakai rustfmt per berkas.", "");
+        assert_eq!(lesson_line(&same), "- [jebakan] Pakai rustfmt per berkas ls:b");
+        let disk1 = lesson("d1", "Pastikan ruang disk cukup sebelum build ENGRAM", "", "");
+        let disk2 = lesson("d2", "Cek ruang disk sebelum build tes besar (kompilasi SurrealDB)", "", "");
+        let fmt = lesson("f", "Pakai rustfmt --config-path rustfmt.toml per berkas", "", "");
+        let kept: Vec<&str> = dedup_lessons([&disk1, &fmt, &disk2]).iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(kept, vec!["d1", "f"]);
+    }
+
+    #[test]
+    fn empty_headings_are_stripped() {
+        let t = "# Judul\nEntitas: X\n\n## Fakta\n- a\n\n## Prinsip kerja\n\n## Indeks\n### Terbaru\n";
+        assert_eq!(strip_empty_headings(t), "# Judul\nEntitas: X\n\n## Fakta\n- a\n\n");
+        let t = "## Indeks\n### Terbaru\n- ep:1\n### Sering\n";
+        assert_eq!(strip_empty_headings(t), "## Indeks\n### Terbaru\n- ep:1\n");
+    }
+
+    #[test]
+    fn principle_filter_needs_topic_or_strong_similarity_and_stays_near_top() {
+        let q = "kenapa output recall MCP membengkak";
+        // Kasus nyata: prinsip "visualisasi medis" berskor 0,478 untuk query ENGRAM tanpa satu token pun yang sama.
+        let medis = "Dalam pengembangan visualisasi medis, ia memisahkan logika pemrosesan gambar";
+        let mcp = "Dalam pengembangan server MCP, ia membatasi ukuran output tool";
+        assert_eq!(lexical_hits(q, medis), 0);
+        assert!(lexical_hits(q, mcp) >= 2);
+        let kept = filter_principle_scores(
+            vec![("medis", 0.478, lexical_hits(q, medis)), ("mcp", 0.47, lexical_hits(q, mcp)), ("jauh", 0.46, 1)],
+            0.45,
+        );
+        assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec!["mcp", "jauh"]);
+        // Tanpa token sama tapi semantik sangat kuat tetap lolos; yang tertinggal jauh dari puncak dibuang.
+        let kept = filter_principle_scores(vec![("kuat", 0.60, 0), ("tertinggal", 0.50, 3)], 0.45);
+        assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec!["kuat"]);
+        assert!(filter_principle_scores::<&str>(vec![("lemah", 0.30, 5)], 0.45).is_empty());
     }
 }

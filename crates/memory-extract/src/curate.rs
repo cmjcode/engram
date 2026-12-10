@@ -153,12 +153,7 @@ struct MergePlan {
 }
 
 fn fact_key(f: &Fact) -> (String, String, String, String) {
-    (
-        f.entity_id.clone(),
-        normalize(&f.predicate),
-        f.object_entity.clone().unwrap_or_default(),
-        normalize(&f.object_text),
-    )
+    (f.entity_id.clone(), normalize(&f.predicate), f.object_entity.clone().unwrap_or_default(), normalize(&f.object_text))
 }
 
 fn push_unique(list: &mut Vec<String>, v: &str) {
@@ -195,11 +190,7 @@ fn clean_aliases(name: &str, aliases: &[String]) -> Vec<String> {
 /// diri subjek, lalu paling sering disebut, lalu paling lama, lalu ID terkecil.
 fn pick_survivor<'a>(group: impl IntoIterator<Item = &'a Entity>) -> Option<&'a Entity> {
     group.into_iter().min_by(|a, b| {
-        b.is_self
-            .cmp(&a.is_self)
-            .then(b.mention_count.cmp(&a.mention_count))
-            .then(a.created_at.cmp(&b.created_at))
-            .then(a.id.cmp(&b.id))
+        b.is_self.cmp(&a.is_self).then(b.mention_count.cmp(&a.mention_count)).then(a.created_at.cmp(&b.created_at)).then(a.id.cmp(&b.id))
     })
 }
 
@@ -292,7 +283,10 @@ impl Pipeline {
             return Err(ExtractError::Invalid("kedua entitas harus milik subjek yang sama".into()));
         }
         if from.status == EntityStatus::Merged {
-            return Err(ExtractError::Invalid(format!("entitas {from_id} sudah digabung ke {}", from.merged_into.as_deref().unwrap_or("?"))));
+            return Err(ExtractError::Invalid(format!(
+                "entitas {from_id} sudah digabung ke {}",
+                from.merged_into.as_deref().unwrap_or("?")
+            )));
         }
         if into.status == EntityStatus::Merged {
             return Err(ExtractError::Invalid(format!(
@@ -480,10 +474,8 @@ impl Pipeline {
         let episodes_moved = self.store.episodes_mentioning(from_id, 10_000).await?.len();
 
         // --- Metadata proyek milik nama-nama `from` digabung ke proyek tujuan.
-        let into_names: Vec<String> = std::iter::once(into.name.clone())
-            .chain(into.aliases.iter().cloned())
-            .chain(canonical.map(str::to_string))
-            .collect();
+        let into_names: Vec<String> =
+            std::iter::once(into.name.clone()).chain(into.aliases.iter().cloned()).chain(canonical.map(str::to_string)).collect();
         let absorbed_metas: Vec<ProjectMeta> = self
             .store
             .list_project_meta(subject)
@@ -700,7 +692,8 @@ impl Pipeline {
             merges.push(self.apply_merge(plan).await?);
         }
         // Terapkan suntingan pada entitas yang bertahan.
-        let mut s = self.store.get_entity(&survivor.id).await?.ok_or_else(|| ExtractError::Invalid(format!("entitas {} hilang", survivor.id)))?;
+        let mut s =
+            self.store.get_entity(&survivor.id).await?.ok_or_else(|| ExtractError::Invalid(format!("entitas {} hilang", survivor.id)))?;
         if s.name != new_name {
             let old = std::mem::replace(&mut s.name, new_name.clone());
             push_unique(&mut s.aliases, &old);
@@ -798,7 +791,8 @@ impl Pipeline {
             .filter(|g| g.len() > 1)
             .map(|g| {
                 let members: Vec<Entity> = g.iter().map(|&i| ents[i].clone()).collect();
-                let mut keys: Vec<String> = members.iter().flat_map(|e| alias_keys(&e.name, &e.aliases)).filter(|k| shared.contains(k)).collect();
+                let mut keys: Vec<String> =
+                    members.iter().flat_map(|e| alias_keys(&e.name, &e.aliases)).filter(|k| shared.contains(k)).collect();
                 keys.sort();
                 keys.dedup();
                 let survivor = pick_survivor(&members).map(|e| e.id.clone()).unwrap_or_default();
@@ -811,7 +805,13 @@ impl Pipeline {
 
     /// Gabungkan satu kelompok entitas ke `survivor` (atau usulan otomatis bila `None`).
     /// `dry_run=true` hanya pratinjau.
-    pub async fn merge_duplicate_group(&self, subject: &str, ids: &[String], survivor: Option<&str>, dry_run: bool) -> Result<Vec<MergeReport>> {
+    pub async fn merge_duplicate_group(
+        &self,
+        subject: &str,
+        ids: &[String],
+        survivor: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Vec<MergeReport>> {
         let lock = self.subject_lock(subject).await;
         let _g = lock.lock().await;
         let mut members = Vec::new();
@@ -826,7 +826,9 @@ impl Pipeline {
             return Ok(vec![]);
         }
         let keep = match survivor {
-            Some(s) => members.iter().find(|e| e.id == s).cloned().ok_or_else(|| ExtractError::Invalid(format!("{s} bukan anggota kelompok")))?,
+            Some(s) => {
+                members.iter().find(|e| e.id == s).cloned().ok_or_else(|| ExtractError::Invalid(format!("{s} bukan anggota kelompok")))?
+            }
             None => pick_survivor(&members).cloned().expect("anggota tidak kosong"),
         };
         if members.iter().any(|e| e.is_self && e.id != keep.id) {
@@ -961,8 +963,14 @@ impl Pipeline {
             (Some("reject"), _) | (None, Some("rejected")) => Some("rejected"),
             (Some("supersede"), _) => Some("superseded"),
             (Some("edit" | "set_skill") | None, None) => None,
-            (Some("edit" | "set_skill"), Some(s)) | (None, Some(s)) => return Err(ExtractError::Invalid(format!("status tidak dikenal: {s} (active|archived|rejected)"))),
-            (Some(a), _) => return Err(ExtractError::Invalid(format!("aksi tidak dikenal: {a} (archive|restore|edit|approve|reject|supersede|set_skill)"))),
+            (Some("edit" | "set_skill"), Some(s)) | (None, Some(s)) => {
+                return Err(ExtractError::Invalid(format!("status tidak dikenal: {s} (active|archived|rejected)")));
+            }
+            (Some(a), _) => {
+                return Err(ExtractError::Invalid(format!(
+                    "aksi tidak dikenal: {a} (archive|restore|edit|approve|reject|supersede|set_skill)"
+                )));
+            }
         };
         let reason = e.reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
         let now = now_rfc3339();
@@ -997,13 +1005,25 @@ impl Pipeline {
                 close_review = Some(ReviewStatus::Rejected);
             }
             Some("superseded") => {
-                let rid = e.replacement.as_deref().map(|r| r.trim().trim_start_matches("ls:")).filter(|r| !r.is_empty()).ok_or_else(|| ExtractError::Invalid("supersede butuh `replacement` (ID pelajaran pengganti)".into()))?;
+                let rid = e
+                    .replacement
+                    .as_deref()
+                    .map(|r| r.trim().trim_start_matches("ls:"))
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(|| ExtractError::Invalid("supersede butuh `replacement` (ID pelajaran pengganti)".into()))?;
                 if rid == l.id {
                     return Err(ExtractError::Invalid("pelajaran tidak bisa menggantikan dirinya sendiri".into()));
                 }
-                let rep = self.store.get_lesson(rid).await?.ok_or_else(|| ExtractError::Invalid(format!("pelajaran pengganti {rid} tidak ada")))?;
+                let rep = self
+                    .store
+                    .get_lesson(rid)
+                    .await?
+                    .ok_or_else(|| ExtractError::Invalid(format!("pelajaran pengganti {rid} tidak ada")))?;
                 if rep.subject != subject || rep.status != "active" {
-                    return Err(ExtractError::Invalid(format!("pelajaran pengganti {rid} harus milik subjek yang sama dan berstatus active (sekarang: {})", rep.status)));
+                    return Err(ExtractError::Invalid(format!(
+                        "pelajaran pengganti {rid} harus milik subjek yang sama dan berstatus active (sekarang: {})",
+                        rep.status
+                    )));
                 }
                 l.status = "superseded".into();
                 l.superseded_by = Some(rep.id);
@@ -1060,7 +1080,12 @@ impl Pipeline {
     /// Tulis kandidat pelajaran dari sebuah sesi (atau untuk sebuah proyek). Selalu lahir
     /// sebagai `candidate` dengan item review terbuka: yang menulis bukan yang menyetujui.
     pub async fn create_lesson(&self, subject: &str, c: &LessonCreate) -> Result<Lesson> {
-        let kind = LessonKind::parse_strict(&c.kind).ok_or_else(|| ExtractError::Invalid(format!("jenis pelajaran tidak dikenal: {} (convention|correction|pitfall|discovery|workflow|debugging_pattern)", c.kind)))?;
+        let kind = LessonKind::parse_strict(&c.kind).ok_or_else(|| {
+            ExtractError::Invalid(format!(
+                "jenis pelajaran tidak dikenal: {} (convention|correction|pitfall|discovery|workflow|debugging_pattern)",
+                c.kind
+            ))
+        })?;
         let title = c.title.trim();
         let detail = c.detail.trim();
         let key = Lesson::title_key_of(title);
@@ -1069,9 +1094,12 @@ impl Pipeline {
         }
         let applicability = c.applicability.as_deref().map(str::trim).unwrap_or_default();
         // Memori dibagikan ke semua agent proyek ini: rahasia tidak boleh masuk.
-        let (_, hits) = memory_core::privacy::redact(&format!("{title}\n{detail}\n{applicability}\n{}", c.tags.join(" ")), &self.cfg.privacy);
+        let (_, hits) =
+            memory_core::privacy::redact(&format!("{title}\n{detail}\n{applicability}\n{}", c.tags.join(" ")), &self.cfg.privacy);
         if hits > 0 {
-            return Err(ExtractError::Invalid("pelajaran memuat rahasia (token/kredensial); deskripsikan saja, jangan sertakan nilainya".into()));
+            return Err(ExtractError::Invalid(
+                "pelajaran memuat rahasia (token/kredensial); deskripsikan saja, jangan sertakan nilainya".into(),
+            ));
         }
         let lock = self.subject_lock(subject).await;
         let _g = lock.lock().await;
@@ -1079,7 +1107,12 @@ impl Pipeline {
         let mut source_session = None;
         if let Some(sid) = c.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let sid = crate::session::clean_session_id(sid);
-            let s = self.store.get_session(&sid).await?.filter(|s| s.subject == subject).ok_or_else(|| ExtractError::Invalid(format!("sesi {sid} tidak ada")))?;
+            let s = self
+                .store
+                .get_session(&sid)
+                .await?
+                .filter(|s| s.subject == subject)
+                .ok_or_else(|| ExtractError::Invalid(format!("sesi {sid} tidak ada")))?;
             if project.is_none() {
                 project = s.project.clone();
             }
@@ -1090,7 +1123,8 @@ impl Pipeline {
         }
         let mut evidence_events: Vec<String> = Vec::new();
         for id in &c.evidence_events {
-            let (sess, _, _) = memory_core::trace::parse_event_id(id).ok_or_else(|| ExtractError::Invalid(format!("ID event tidak valid: {id}")))?;
+            let (sess, _, _) =
+                memory_core::trace::parse_event_id(id).ok_or_else(|| ExtractError::Invalid(format!("ID event tidak valid: {id}")))?;
             if source_session.as_deref().is_some_and(|s| s != sess) {
                 return Err(ExtractError::Invalid(format!("event {id} bukan dari sesi sumber")));
             }
@@ -1099,7 +1133,10 @@ impl Pipeline {
             }
         }
         if let Some(other) = self.store.lesson_by_key(subject, project.as_deref(), &key).await? {
-            return Err(ExtractError::Invalid(format!("pelajaran berjudul sama sudah ada: {} ({}, status {})", other.title, other.id, other.status)));
+            return Err(ExtractError::Invalid(format!(
+                "pelajaran berjudul sama sudah ada: {} ({}, status {})",
+                other.title, other.id, other.status
+            )));
         }
         let now = now_rfc3339();
         let l = Lesson {
@@ -1152,7 +1189,8 @@ impl Pipeline {
             let (kind, name) = match kinds.get(&f.entity_id) {
                 Some(k) => k.clone(),
                 None => {
-                    let k = self.store.get_entity(&f.entity_id).await?.map(|e| (e.kind, e.name)).unwrap_or((EntityKind::Person, String::new()));
+                    let k =
+                        self.store.get_entity(&f.entity_id).await?.map(|e| (e.kind, e.name)).unwrap_or((EntityKind::Person, String::new()));
                     kinds.insert(f.entity_id.clone(), k.clone());
                     k
                 }
@@ -1163,7 +1201,8 @@ impl Pipeline {
                 continue;
             }
             rep.changed += 1;
-            *rep.by_change.entry(format!("{} -> {new_cat}", if f.category.is_empty() { "(kosong)" } else { &f.category })).or_default() += 1;
+            *rep.by_change.entry(format!("{} -> {new_cat}", if f.category.is_empty() { "(kosong)" } else { &f.category })).or_default() +=
+                1;
             if rep.samples.len() < 30 {
                 rep.samples.push([f.id.clone(), name, f.predicate.clone(), f.category.clone(), new_cat.to_string()]);
             }

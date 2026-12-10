@@ -93,7 +93,9 @@ impl<'a> Resolver<'a> {
             return false;
         }
         let Ok(metas) = self.p.store.list_project_meta(&self.subject.id).await else { return false };
-        let roots = |k: &str| metas.iter().find(|m| m.project_key == k || project_key(&m.project) == k).map(|m| m.root_keys.clone()).unwrap_or_default();
+        let roots = |k: &str| {
+            metas.iter().find(|m| m.project_key == k || project_key(&m.project) == k).map(|m| m.root_keys.clone()).unwrap_or_default()
+        };
         let (ra, rb) = (roots(&ka), roots(&kb));
         !ra.is_empty() && !rb.is_empty() && !ra.iter().any(|r| rb.contains(r))
     }
@@ -115,7 +117,12 @@ impl<'a> Resolver<'a> {
         for n in names {
             let n = n.trim();
             let k = normalize(n);
-            if k.is_empty() || k == own || e.removed_aliases.contains(&k) || e.aliases.iter().any(|a| normalize(a) == k) || fresh.iter().any(|f| normalize(f) == k) {
+            if k.is_empty()
+                || k == own
+                || e.removed_aliases.contains(&k)
+                || e.aliases.iter().any(|a| normalize(a) == k)
+                || fresh.iter().any(|f| normalize(f) == k)
+            {
                 continue;
             }
             fresh.push(n.to_string());
@@ -167,7 +174,15 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolusi satu sebutan. `episode_id` dicatat sebagai bukti sebutan.
-    pub async fn resolve(&mut self, name: &str, kind: EntityKind, aliases: &[String], description: &str, is_self: bool, episode_id: &str) -> Result<String> {
+    pub async fn resolve(
+        &mut self,
+        name: &str,
+        kind: EntityKind,
+        aliases: &[String],
+        description: &str,
+        is_self: bool,
+        episode_id: &str,
+    ) -> Result<String> {
         let key = normalize(name);
         if key.is_empty() {
             return Ok(self.self_id.clone());
@@ -183,7 +198,15 @@ impl<'a> Resolver<'a> {
         Ok(id)
     }
 
-    async fn resolve_uncached(&mut self, name: &str, kind: EntityKind, aliases: &[String], description: &str, is_self: bool, episode_id: &str) -> Result<String> {
+    async fn resolve_uncached(
+        &mut self,
+        name: &str,
+        kind: EntityKind,
+        aliases: &[String],
+        description: &str,
+        is_self: bool,
+        episode_id: &str,
+    ) -> Result<String> {
         let key = normalize(name);
         let mut names: Vec<&str> = vec![name];
         names.extend(aliases.iter().map(String::as_str));
@@ -201,9 +224,10 @@ impl<'a> Resolver<'a> {
         // 2. Istilah kekerabatan.
         if kind == EntityKind::Person
             && let Some(id) = self.by_kin_term(name)
-                && let Some(e) = self.load(&id).await? {
-                    return Ok(self.touch(e, false, false));
-                }
+            && let Some(e) = self.load(&id).await?
+        {
+            return Ok(self.touch(e, false, false));
+        }
 
         // 3. Nama/alias persis (termasuk entitas yang baru dibuat di episode ini). Nama adalah
         // identitas: entitas bernama sama dipakai ulang walau jenis tebakan LLM berbeda
@@ -270,7 +294,9 @@ impl<'a> Resolver<'a> {
             ..Default::default()
         };
         let hits = match self.p.embedder.embed_one(&entity_embed_text(&probe)).await {
-            Ok(emb) => self.p.store.vector_index().search("entity", &self.subject.id, &emb, 3, "status != 'merged' AND is_self != true").await?,
+            Ok(emb) => {
+                self.p.store.vector_index().search("entity", &self.subject.id, &emb, 3, "status != 'merged' AND is_self != true").await?
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "embedding entitas probe gagal; dilewati");
                 vec![]
@@ -298,14 +324,8 @@ impl<'a> Resolver<'a> {
             if kind == EntityKind::Project && self.distinct_project_roots(&probe.name, &cand.name).await {
                 continue;
             }
-            let auto = hit.similarity >= pc.entity_auto_merge
-                && cand.status == EntityStatus::Confirmed
-                && !kind.is_technical();
-            let verdict = if auto {
-                Adjudication::Same
-            } else {
-                self.adjudicate(&probe, &cand).await
-            };
+            let auto = hit.similarity >= pc.entity_auto_merge && cand.status == EntityStatus::Confirmed && !kind.is_technical();
+            let verdict = if auto { Adjudication::Same } else { self.adjudicate(&probe, &cand).await };
             match verdict {
                 Adjudication::Same => {
                     let mut e = cand;
@@ -319,10 +339,7 @@ impl<'a> Resolver<'a> {
                 Adjudication::Uncertain => {
                     // Ragu: buat entitas baru, minta manusia memutuskan.
                     let summary = if kind == EntityKind::Person {
-                        format!(
-                            "Apakah \"{}\" sama dengan \"{}\"? (kemiripan {:.2})",
-                            probe.name, cand.name, hit.similarity
-                        )
+                        format!("Apakah \"{}\" sama dengan \"{}\"? (kemiripan {:.2})", probe.name, cand.name, hit.similarity)
                     } else {
                         format!(
                             "Apakah {} \"{}\" sama dengan \"{}\"? (kemiripan {:.2})",
@@ -362,12 +379,7 @@ impl<'a> Resolver<'a> {
     }
 
     async fn adjudicate(&self, a: &Entity, b: &Entity) -> Adjudication {
-        let user = format!(
-            "Subjek: {}\nSebutan A: {}\nSebutan B: {}",
-            self.subject.name,
-            entity_embed_text(a),
-            entity_embed_text(b)
-        );
+        let user = format!("Subjek: {}\nSebutan A: {}\nSebutan B: {}", self.subject.name, entity_embed_text(a), entity_embed_text(b));
         match complete_json::<SameEntityVerdict>(
             self.p.llm.as_ref(),
             ModelRole::Light,

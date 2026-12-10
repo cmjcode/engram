@@ -342,13 +342,15 @@ pub struct Episode {
 }
 
 /// Jenis observasi yang dikenal (urutan = prioritas tampil di indeks konteks).
-pub const OBS_TYPES: &[&str] = &["decision", "bugfix", "discovery", "feature", "refactor", "change", "session_summary"];
+pub const OBS_TYPES: &[&str] = &["decision", "bugfix", "dead_end", "discovery", "feature", "refactor", "change", "session_summary"];
 
 /// Label pendek ASCII untuk indeks konteks (tanpa emoji agar aman di semua terminal/font).
 pub fn obs_type_label(t: Option<&str>) -> &'static str {
     match t.unwrap_or("") {
         "decision" => "keputusan",
         "bugfix" => "bugfix",
+        // Pendekatan yang dicoba lalu ditolak/gagal: jangan diulang sesi berikutnya.
+        "dead_end" => "dicoba-gagal",
         "discovery" => "temuan",
         "feature" => "fitur",
         "refactor" => "refactor",
@@ -418,13 +420,20 @@ impl EntityKind {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_lowercase().as_str() {
             "place" | "location" | "tempat" | "lokasi" | "kota" | "negara" | "city" | "country" => EntityKind::Place,
-            "org" | "organization" | "organisasi" | "company" | "perusahaan" | "instansi" | "party" | "partai" | "team" | "tim" => EntityKind::Org,
-            "project" | "proyek" | "repo" | "repository" | "repositori" | "service" | "layanan" | "microservice" | "app" | "application" | "aplikasi" | "system" | "sistem" | "product" | "produk" | "workspace" => EntityKind::Project,
-            "component" | "komponen" | "file" | "berkas" | "module" | "modul" | "crate" | "package" | "paket" | "endpoint" | "api" | "route" | "table" | "tabel" | "function" | "fungsi" | "struct" | "class" | "folder" | "direktori" => EntityKind::Component,
-            "tool" | "alat" | "tech" | "technology" | "teknologi" | "language" | "bahasa" | "framework" | "library" | "pustaka" | "database" | "db" | "cli" | "ide" | "platform" | "infra" | "infrastruktur" => EntityKind::Tool,
+            "org" | "organization" | "organisasi" | "company" | "perusahaan" | "instansi" | "party" | "partai" | "team" | "tim" => {
+                EntityKind::Org
+            }
+            "project" | "proyek" | "repo" | "repository" | "repositori" | "service" | "layanan" | "microservice" | "app"
+            | "application" | "aplikasi" | "system" | "sistem" | "product" | "produk" | "workspace" => EntityKind::Project,
+            "component" | "komponen" | "file" | "berkas" | "module" | "modul" | "crate" | "package" | "paket" | "endpoint" | "api"
+            | "route" | "table" | "tabel" | "function" | "fungsi" | "struct" | "class" | "folder" | "direktori" => EntityKind::Component,
+            "tool" | "alat" | "tech" | "technology" | "teknologi" | "language" | "bahasa" | "framework" | "library" | "pustaka"
+            | "database" | "db" | "cli" | "ide" | "platform" | "infra" | "infrastruktur" => EntityKind::Tool,
             "event" | "peristiwa" | "kejadian" | "insiden" | "incident" | "rilis" | "release" => EntityKind::Event,
             "object" | "thing" | "benda" | "artefak" | "artifact" => EntityKind::Object,
-            "concept" | "idea" | "konsep" | "pola" | "pattern" | "arsitektur" | "architecture" | "konvensi" | "convention" | "domain" => EntityKind::Concept,
+            "concept" | "idea" | "konsep" | "pola" | "pattern" | "arsitektur" | "architecture" | "konvensi" | "convention" | "domain" => {
+                EntityKind::Concept
+            }
             _ => EntityKind::Person,
         }
     }
@@ -440,17 +449,43 @@ impl EntityKind {
 
         // Pola komponen eksplisit: "berkas X pada Y", "file X", "tabel X", "endpoint X", dll.
         const COMP_PREFIXES: &[&str] = &[
-            "berkas ", "file ", "modul ", "module ", "endpoint ", "route ", "tabel ", "table ",
-            "fungsi ", "function ", "method ", "struct ", "class ", "trait ", "enum ", "komponen ",
-            "crate ", "package ", "folder ", "direktori ", "script ",
+            "berkas ",
+            "file ",
+            "modul ",
+            "module ",
+            "endpoint ",
+            "route ",
+            "tabel ",
+            "table ",
+            "fungsi ",
+            "function ",
+            "method ",
+            "struct ",
+            "class ",
+            "trait ",
+            "enum ",
+            "komponen ",
+            "crate ",
+            "package ",
+            "folder ",
+            "direktori ",
+            "script ",
         ];
         if COMP_PREFIXES.iter().any(|p| low.starts_with(p)) {
             return Some(EntityKind::Component);
         }
 
         const PROJ_PREFIXES: &[&str] = &[
-            "proyek ", "project ", "repo ", "repositori ", "repository ", "microservice ",
-            "service ", "layanan ", "aplikasi ", "sistem ",
+            "proyek ",
+            "project ",
+            "repo ",
+            "repositori ",
+            "repository ",
+            "microservice ",
+            "service ",
+            "layanan ",
+            "aplikasi ",
+            "sistem ",
         ];
         if PROJ_PREFIXES.iter().any(|p| low.starts_with(p)) {
             return Some(EntityKind::Project);
@@ -466,10 +501,42 @@ impl EntityKind {
         // Token pertama atau nama tanpa spasi yang memiliki ekstensi kode/konfigurasi
         let first_tok = low.split_whitespace().next().unwrap_or("");
         const CODE_EXTS: &[&str] = &[
-            ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".toml", ".yaml", ".yml",
-            ".sql", ".sh", ".bash", ".zsh", ".md", ".html", ".css", ".scss", ".vue", ".svelte",
-            ".java", ".kt", ".swift", ".c", ".cpp", ".h", ".hpp", ".proto", ".lock", ".env",
-            ".dockerfile", ".tf", ".hcl", ".graphql", ".prisma",
+            ".rs",
+            ".go",
+            ".py",
+            ".ts",
+            ".tsx",
+            ".js",
+            ".jsx",
+            ".json",
+            ".toml",
+            ".yaml",
+            ".yml",
+            ".sql",
+            ".sh",
+            ".bash",
+            ".zsh",
+            ".md",
+            ".html",
+            ".css",
+            ".scss",
+            ".vue",
+            ".svelte",
+            ".java",
+            ".kt",
+            ".swift",
+            ".c",
+            ".cpp",
+            ".h",
+            ".hpp",
+            ".proto",
+            ".lock",
+            ".env",
+            ".dockerfile",
+            ".tf",
+            ".hcl",
+            ".graphql",
+            ".prisma",
         ];
         if CODE_EXTS.iter().any(|ext| low.ends_with(ext) || first_tok.ends_with(ext)) {
             return Some(EntityKind::Component);
@@ -477,7 +544,15 @@ impl EntityKind {
 
         // Identifier tanpa spasi (atau path "A/B")
         if !trimmed.contains(' ') {
-            if low.starts_with("/api/") || low.starts_with("src/") || low.starts_with("crates/") || low.starts_with("apps/") || low.starts_with("scripts/") || low.starts_with("internal/") || low.starts_with("pkg/") || low.starts_with("cmd/") {
+            if low.starts_with("/api/")
+                || low.starts_with("src/")
+                || low.starts_with("crates/")
+                || low.starts_with("apps/")
+                || low.starts_with("scripts/")
+                || low.starts_with("internal/")
+                || low.starts_with("pkg/")
+                || low.starts_with("cmd/")
+            {
                 return Some(EntityKind::Component);
             }
             if trimmed.contains('/') {
@@ -564,10 +639,7 @@ pub fn parse_source_tag(raw: &str) -> (Option<String>, Option<String>) {
     if let Some((client, proj)) = s.split_once(':') {
         let c = client.trim();
         let p = proj.trim();
-        (
-            (!c.is_empty()).then(|| c.to_string()),
-            (!p.is_empty()).then(|| p.to_string()),
-        )
+        ((!c.is_empty()).then(|| c.to_string()), (!p.is_empty()).then(|| p.to_string()))
     } else {
         (Some(s.to_string()), None)
     }
@@ -743,11 +815,15 @@ impl FactCategory {
         }
         Some(match k.as_str() {
             "architecture" | "pola_arsitektur" | "desain" | "design" => FactCategory::Arsitektur,
-            "teknologi" | "technology" | "stack" | "techstack" | "dependensi" | "dependency" | "library" | "framework" => FactCategory::TechStack,
+            "teknologi" | "technology" | "stack" | "techstack" | "dependensi" | "dependency" | "library" | "framework" => {
+                FactCategory::TechStack
+            }
             "konvensi" | "convention" | "coding_convention" | "gaya_kode" => FactCategory::KonvensiKode,
             "aturan" | "business_rule" | "aturan_domain" | "rule" => FactCategory::AturanBisnis,
             "bug" | "bugfix" | "perbaikan_bug" | "masalah" | "issue" => FactCategory::BugFix,
-            "infra" | "infrastructure" | "deployment" | "deploy" | "konfigurasi" | "config" | "configuration" => FactCategory::Infrastruktur,
+            "infra" | "infrastructure" | "deployment" | "deploy" | "konfigurasi" | "config" | "configuration" => {
+                FactCategory::Infrastruktur
+            }
             "alur_kerja" | "proses" | "process" => FactCategory::Workflow,
             "tool" | "tools" | "preferensi" | "preference" => FactCategory::PreferensiTool,
             "project" => FactCategory::Proyek,
@@ -1444,7 +1520,9 @@ fn default_occurrences() -> u32 {
 impl Lesson {
     /// Diarsipkan karena keliru (bukan sekadar usang): jangan dihidupkan kembali otomatis.
     pub fn is_rejected(&self) -> bool {
-        self.status == "rejected" || (self.status == "archived" && self.archived_reason.as_deref().is_some_and(|r| r.trim_start().to_lowercase().starts_with("salah:")))
+        self.status == "rejected"
+            || (self.status == "archived"
+                && self.archived_reason.as_deref().is_some_and(|r| r.trim_start().to_lowercase().starts_with("salah:")))
     }
 
     /// Nama folder skill: `[a-z0-9-]`, paling panjang 64 karakter, dari judul ternormalisasi.
@@ -1461,7 +1539,11 @@ impl Lesson {
             }
         }
         let out = out.trim_matches('-').to_string();
-        if out.is_empty() { format!("pelajaran-{}", self.id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect::<String>().to_lowercase()) } else { out }
+        if out.is_empty() {
+            format!("pelajaran-{}", self.id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect::<String>().to_lowercase())
+        } else {
+            out
+        }
     }
 
     /// Kunci dedup judul: huruf kecil, tanpa tanda baca, spasi tunggal.
@@ -1563,30 +1645,15 @@ mod tests {
 
     #[test]
     fn entity_kind_infers_technical_names() {
-        assert_eq!(
-            EntityKind::parse_with_name("person", "BACKEND/api-master-sensor"),
-            EntityKind::Project
-        );
+        assert_eq!(EntityKind::parse_with_name("person", "BACKEND/api-master-sensor"), EntityKind::Project);
         assert_eq!(
             EntityKind::parse_with_name("", "total_value_formulation_test.go pada BACKEND/api-data-warehouse"),
             EntityKind::Component
         );
-        assert_eq!(
-            EntityKind::parse_with_name("person", "berkas autentikasi pada BACKEND/api-trans-stock-company"),
-            EntityKind::Component
-        );
-        assert_eq!(
-            EntityKind::parse_with_name("project", "LLM-MEMORY"),
-            EntityKind::Project
-        );
-        assert_eq!(
-            EntityKind::parse_with_name("tool", "SurrealDB"),
-            EntityKind::Tool
-        );
-        assert_eq!(
-            EntityKind::parse_with_name("person", "Pakde Karno"),
-            EntityKind::Person
-        );
+        assert_eq!(EntityKind::parse_with_name("person", "berkas autentikasi pada BACKEND/api-trans-stock-company"), EntityKind::Component);
+        assert_eq!(EntityKind::parse_with_name("project", "LLM-MEMORY"), EntityKind::Project);
+        assert_eq!(EntityKind::parse_with_name("tool", "SurrealDB"), EntityKind::Tool);
+        assert_eq!(EntityKind::parse_with_name("person", "Pakde Karno"), EntityKind::Person);
     }
 
     #[test]
@@ -1598,14 +1665,8 @@ mod tests {
 
     #[test]
     fn parse_source_tag_extracts_client_and_project() {
-        assert_eq!(
-            parse_source_tag("antigravity:LLM-MEMORY"),
-            (Some("antigravity".into()), Some("LLM-MEMORY".into()))
-        );
-        assert_eq!(
-            parse_source_tag("claude-code"),
-            (Some("claude-code".into()), None)
-        );
+        assert_eq!(parse_source_tag("antigravity:LLM-MEMORY"), (Some("antigravity".into()), Some("LLM-MEMORY".into())));
+        assert_eq!(parse_source_tag("claude-code"), (Some("claude-code".into()), None));
     }
 
     #[test]
@@ -1618,7 +1679,10 @@ mod tests {
         // Orang + tech_stack -> preferensi_tool.
         assert_eq!(norm("tech_stack", "menggunakan", EntityKind::Person).category, C::PreferensiTool);
         // Orang tetap boleh berafiliasi politik.
-        assert_eq!(norm("afiliasi_politik", "mendukung", EntityKind::Person), super::CategoryCheck { category: C::AfiliasiPolitik, confidence_factor: 1.0, changed: false });
+        assert_eq!(
+            norm("afiliasi_politik", "mendukung", EntityKind::Person),
+            super::CategoryCheck { category: C::AfiliasiPolitik, confidence_factor: 1.0, changed: false }
+        );
         // Kategori asing -> lainnya, keyakinan turun.
         let u = norm("latensi_konteks", "memiliki", EntityKind::Project);
         assert_eq!((u.category, u.confidence_factor), (C::Lainnya, UNKNOWN_CATEGORY_CONFIDENCE));

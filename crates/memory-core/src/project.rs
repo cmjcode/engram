@@ -25,7 +25,12 @@ fn is_ignored_dir(p: &Path) -> bool {
         return true;
     }
     if let Some(h) = &home
-        && (p == h || p == h.join(".gemini") || p == h.join(".gemini").join("config") || p == h.join(".claude") || p == h.join(".codex") || p == h.join(".cursor"))
+        && (p == h
+            || p == h.join(".gemini")
+            || p == h.join(".gemini").join("config")
+            || p == h.join(".claude")
+            || p == h.join(".codex")
+            || p == h.join(".cursor"))
     {
         return true;
     }
@@ -47,7 +52,10 @@ fn gitdir_of(file: &Path) -> Option<PathBuf> {
 
 /// Folder sementara OS (`/tmp`, `/private/tmp`, `/var/folders`, `$TMPDIR`): bukan proyek.
 fn temp_root_of(p: &Path) -> Option<PathBuf> {
-    let mut roots: Vec<PathBuf> = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/var/tmp", "/private/var/tmp"].iter().map(PathBuf::from).collect();
+    let mut roots: Vec<PathBuf> = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/var/tmp", "/private/var/tmp"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
     if let Some(t) = std::env::var_os("TMPDIR").map(PathBuf::from).filter(|t| t.is_absolute() && t.components().count() > 2) {
         roots.push(t);
     }
@@ -70,18 +78,19 @@ pub fn decode_claude_project_dir(encoded: &str) -> Option<PathBuf> {
         if depth > 24 {
             return None;
         }
-        let mut names: Vec<String> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
         names.sort_by_key(|n| std::cmp::Reverse(n.len()));
         for n in names {
             let enc = claude_encode(&n);
             if enc.is_empty() {
                 continue;
             }
-            let next = if rest == enc {
-                Some("")
-            } else {
-                rest.strip_prefix(&enc).and_then(|r| r.strip_prefix('-'))
-            };
+            let next = if rest == enc { Some("") } else { rest.strip_prefix(&enc).and_then(|r| r.strip_prefix('-')) };
             if let Some(r) = next
                 && let Some(found) = walk(&dir.join(&n), r, depth + 1)
             {
@@ -132,7 +141,13 @@ pub fn detect_project(cwd: &Path) -> Option<ProjectId> {
         }
         let git = d.join(".git");
         if git.is_dir() {
-            return basename(d).map(|name| ProjectId { name, root_key: root_key_of(d), root: d.to_path_buf(), worktree: None, from_git: true });
+            return basename(d).map(|name| ProjectId {
+                name,
+                root_key: root_key_of(d),
+                root: d.to_path_buf(),
+                worktree: None,
+                from_git: true,
+            });
         }
         if git.is_file() {
             // Worktree: gitdir menunjuk ke <repo>/.git/worktrees/<nama>.
@@ -141,12 +156,24 @@ pub fn detect_project(cwd: &Path) -> Option<ProjectId> {
                 if let Some(i) = s.find("/.git/worktrees/") {
                     let parent = PathBuf::from(&s[..i]);
                     if let Some(name) = basename(&parent) {
-                        return Some(ProjectId { name, root_key: root_key_of(&parent), root: d.to_path_buf(), worktree: basename(d), from_git: true });
+                        return Some(ProjectId {
+                            name,
+                            root_key: root_key_of(&parent),
+                            root: d.to_path_buf(),
+                            worktree: basename(d),
+                            from_git: true,
+                        });
                     }
                 }
                 // Submodule (`.git/modules/<nama>`): perlakukan folder ini sebagai proyek sendiri.
             }
-            return basename(d).map(|name| ProjectId { name, root_key: root_key_of(d), root: d.to_path_buf(), worktree: None, from_git: true });
+            return basename(d).map(|name| ProjectId {
+                name,
+                root_key: root_key_of(d),
+                root: d.to_path_buf(),
+                worktree: None,
+                from_git: true,
+            });
         }
         dir = d.parent();
     }
@@ -188,10 +215,13 @@ pub fn same_remote(a: &str, b: &str) -> bool {
 /// Nama proyek berkualifikasi `n` segmen terakhir dari akar repo, mis. `ADEMBRO/backend`
 /// untuk `~/kerja/ADEMBRO/backend` dengan `n = 2`. `None` bila path tidak cukup dalam.
 pub fn qualified_project_name(root: &Path, n: usize) -> Option<String> {
-    let segs: Vec<String> = root.components().filter_map(|c| match c {
-        std::path::Component::Normal(x) => Some(x.to_string_lossy().to_string()),
-        _ => None,
-    }).collect();
+    let segs: Vec<String> = root
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(x) => Some(x.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
     (n >= 1 && segs.len() >= n).then(|| segs[segs.len() - n..].join("/"))
 }
 
@@ -333,25 +363,38 @@ pub fn detect_git_info(cwd: &Path) -> Option<GitInfo> {
         let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
         let head = head.trim();
         if let Some(ref_name) = head.strip_prefix("ref:").map(str::trim) {
-            let branch = ref_name
-                .strip_prefix("refs/heads/")
-                .unwrap_or(ref_name)
-                .trim()
-                .to_string();
+            let branch = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name).trim().to_string();
             let commit = resolve_git_ref(&git_dir, &common_dir, ref_name);
-            return Some(GitInfo {
-                branch: (!branch.is_empty()).then_some(branch),
-                commit,
-            });
+            return Some(GitInfo { branch: (!branch.is_empty()).then_some(branch), commit });
         } else if head.len() >= 7 && head.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(GitInfo {
-                branch: None,
-                commit: Some(head[..head.len().min(12)].to_ascii_lowercase()),
-            });
+            return Some(GitInfo { branch: None, commit: Some(head[..head.len().min(12)].to_ascii_lowercase()) });
         }
         return None;
     }
     None
+}
+
+/// Apakah `s` berbentuk path berkas, bukan identifier kode. Ekstraksi kadang mengisi
+/// daftar berkas dengan simbol (`memory_core::text`, `RecallOut`, nama fungsi tes); simbol
+/// seperti itu tidak boleh dilaporkan sebagai "berkas yang sudah tidak ada di disk".
+/// Path: tanpa spasi/`::`/kurung, dan berisi `/` atau berakhiran ekstensi (`main.rs`,
+/// `Cargo.toml`, `.env`).
+pub fn looks_like_path(s: &str) -> bool {
+    if s.contains("::") || s.chars().any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '{' | '}' | ',' | '`')) {
+        return false;
+    }
+    if s.contains('/') {
+        return true;
+    }
+    match s.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !ext.is_empty()
+                && ext.len() <= 10
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && (stem.is_empty() || !stem.ends_with('.'))
+        }
+        None => false,
+    }
 }
 
 /// Periksa daftar path berkas relatif terhadap akar proyek `root`; kembalikan daftar
@@ -363,7 +406,7 @@ pub fn check_stale_files(root: &Path, files: &[String]) -> Vec<String> {
     let mut stale = Vec::new();
     for f in files {
         let f = f.trim().replace('\\', "/");
-        if f.is_empty() || f.starts_with('/') || f.contains("..") {
+        if f.is_empty() || f.starts_with('/') || f.contains("..") || !looks_like_path(&f) {
             continue;
         }
         if !root.join(&f).exists() && !stale.contains(&f) {
@@ -481,11 +524,8 @@ pub fn detect_git_remote(cwd: &Path) -> Option<String> {
     for line in cfg.lines() {
         let l = line.trim();
         if l.starts_with('[') {
-            current = l
-                .strip_prefix("[remote")
-                .and_then(|r| r.trim().strip_prefix('"'))
-                .and_then(|r| r.split('"').next())
-                .map(str::to_string);
+            current =
+                l.strip_prefix("[remote").and_then(|r| r.trim().strip_prefix('"')).and_then(|r| r.split('"').next()).map(str::to_string);
             continue;
         }
         let Some(name) = &current else { continue };
@@ -661,12 +701,29 @@ pub fn resolve_group<'a>(metas: &[crate::ProjectMeta], proj: &str, cwds: impl In
     Some(ProjectGroup { tags, members, is_umbrella, umbrella })
 }
 
-
 #[cfg(test)]
 mod tests {
 
     fn gm(p: &str, tags: &[&str]) -> crate::ProjectMeta {
         crate::ProjectMeta::build("s", p, None, "", &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(), None)
+    }
+
+    #[test]
+    fn stale_check_ignores_code_identifiers() {
+        use super::*;
+        for p in ["src/main.rs", "Cargo.toml", "crates/a/b.rs", ".env", "README.md"] {
+            assert!(looks_like_path(p), "{p}");
+        }
+        for s in ["memory_core::text", "RecallOut", "mcp_recall_output_stays_bounded_with_many_dispositions", "fn foo()", "Vec<String>", ""]
+        {
+            assert!(!looks_like_path(s), "{s}");
+        }
+        let dir = std::env::temp_dir().join(format!("engram-stale-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/text.rs"), "").unwrap();
+        let files: Vec<String> = ["src/text.rs", "src/gone.rs", "memory_core::text", "RecallOut"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(check_stale_files(&dir, &files), vec!["src/gone.rs".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -709,7 +766,13 @@ mod tests {
 
     #[test]
     fn resolve_group_by_tag_umbrella_prefix_and_cwd() {
-        let metas = vec![gm("api-a", &["VOLTUNES"]), gm("api-b", &["#voltunes"]), gm("iot-pwa", &["VOLTUNES"]), gm("TRACKER", &["FOX"]), gm("lone", &[])];
+        let metas = vec![
+            gm("api-a", &["VOLTUNES"]),
+            gm("api-b", &["#voltunes"]),
+            gm("iot-pwa", &["VOLTUNES"]),
+            gm("TRACKER", &["FOX"]),
+            gm("lone", &[]),
+        ];
 
         let g = super::resolve_group(&metas, "api-a", std::iter::empty()).unwrap();
         assert_eq!(g.members, vec!["api-b", "iot-pwa"]);
@@ -816,7 +879,12 @@ mod tests {
         assert!(same_project("LLM-MEMORY", "llm-memory"));
         assert!(!same_project("api-a", "api-b"));
         let v = project_variants(["BACKEND/Api-X", "engram"]);
-        assert!(v.contains(&"BACKEND/Api-X".to_string()) && v.contains(&"backend/api-x".to_string()) && v.contains(&"Api-X".to_string()) && v.contains(&"engram".to_string()));
+        assert!(
+            v.contains(&"BACKEND/Api-X".to_string())
+                && v.contains(&"backend/api-x".to_string())
+                && v.contains(&"Api-X".to_string())
+                && v.contains(&"engram".to_string())
+        );
     }
 
     #[test]
@@ -830,7 +898,10 @@ mod tests {
         assert_eq!(a, project_meta_id("budi", "llm-memory"));
         assert_ne!(a, project_meta_id("budi", "LLM-MEMORY-2"));
         assert!(crate::ids::is_valid_id(&a));
-        assert_eq!(episode_links("Pakai [[TABULAR]] dari [[llm-memory]] dan [[api-x|API]]", Some("LLM-MEMORY")), vec!["TABULAR".to_string(), "api-x".to_string()]);
+        assert_eq!(
+            episode_links("Pakai [[TABULAR]] dari [[llm-memory]] dan [[api-x|API]]", Some("LLM-MEMORY")),
+            vec!["TABULAR".to_string(), "api-x".to_string()]
+        );
         assert_eq!(episode_links("tanpa tautan", None), Vec::<String>::new());
     }
 

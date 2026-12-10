@@ -101,7 +101,12 @@ async fn http_api_and_mcp_end_to_end() {
     let html = c.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
     assert!(html.contains("engram"));
     post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi", "birth": "1979-03-10"})).await;
-    let r = post(&c, format!("{base}/api/subjects/budi/remember"), json!({"text": "Pakde Karno membuka toko batik di Solo waktu saya kecil.", "source": "uji"})).await;
+    let r = post(
+        &c,
+        format!("{base}/api/subjects/budi/remember"),
+        json!({"text": "Pakde Karno membuka toko batik di Solo waktu saya kecil.", "source": "uji"}),
+    )
+    .await;
     assert!(r["job_id"].is_string());
     st.rt.drain().await.unwrap();
 
@@ -131,7 +136,10 @@ async fn http_api_and_mcp_end_to_end() {
     let form = reqwest::multipart::Form::new()
         .part("file", reqwest::multipart::Part::bytes(b"Lebaran 1995 di rumah Mbah bersama sepupu.".to_vec()).file_name("lebaran.txt"))
         .part("file", reqwest::multipart::Part::bytes(vec![0xFF, 0xD8]).file_name("lebaran.jpg"))
-        .part("file", reqwest::multipart::Part::bytes(b"Catatan harian tentang sawah Bapak di Klaten.".to_vec()).file_name("../../catatan.md"));
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"Catatan harian tentang sawah Bapak di Klaten.".to_vec()).file_name("../../catatan.md"),
+        );
     let imp: Value = c.post(format!("{base}/api/subjects/budi/import")).multipart(form).send().await.unwrap().json().await.unwrap();
     assert_eq!(imp["queued"], 2, "{imp}");
     st.rt.drain().await.unwrap();
@@ -139,11 +147,21 @@ async fn http_api_and_mcp_end_to_end() {
     assert_eq!(b["batch"]["done"], 2);
 
     // MCP lewat HTTP.
-    let init = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})).await;
+    let init = post(
+        &c,
+        format!("{base}/mcp"),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+    )
+    .await;
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["serverInfo"]["name"], "engram");
     // Versi tidak dikenal -> versi terbaru yang didukung server.
-    let init2 = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2030-01-01"}})).await;
+    let init2 = post(
+        &c,
+        format!("{base}/mcp"),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2030-01-01"}}),
+    )
+    .await;
     assert_eq!(init2["result"]["protocolVersion"], crate::mcp::PROTOCOL_VERSION);
     // Streamable HTTP: GET membuka stream SSE, tanpa Accept SSE -> 405.
     let no_sse = c.get(format!("{base}/mcp")).send().await.unwrap();
@@ -156,7 +174,15 @@ async fn http_api_and_mcp_end_to_end() {
     let coding = post(&c, format!("{base}/mcp?profile=coding"), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
     let coding_names: Vec<&str> = coding["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(coding_names, crate::mcp::CODING_TOOLS);
-    assert_eq!(c.post(format!("{base}/mcp?profile=nope")).json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).send().await.unwrap().status(), 400);
+    assert_eq!(
+        c.post(format!("{base}/mcp?profile=nope"))
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     let notif = c.post(format!("{base}/mcp")).json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).send().await.unwrap();
     assert_eq!(notif.status(), 202);
     let tools = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
@@ -167,11 +193,21 @@ async fn http_api_and_mcp_end_to_end() {
     let recall_tool = tools["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "recall").unwrap();
     assert_eq!(recall_tool["annotations"]["readOnlyHint"], true);
     assert_eq!(recall_tool["outputSchema"]["type"], "object");
-    let comp = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "compact", "arguments": {"mode": "candidates"}}})).await;
+    let comp = post(
+        &c,
+        format!("{base}/mcp"),
+        json!({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "compact", "arguments": {"mode": "candidates"}}}),
+    )
+    .await;
     assert_eq!(comp["result"]["isError"], false, "{comp}");
     assert_eq!(comp["result"]["structuredContent"]["mode"], "candidates");
     assert!(comp["result"]["structuredContent"]["candidates"].is_object());
-    let call = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "who_is", "arguments": {"name": "Karno"}}})).await;
+    let call = post(
+        &c,
+        format!("{base}/mcp"),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "who_is", "arguments": {"name": "Karno"}}}),
+    )
+    .await;
     let text = call["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("pakde dari subjek"), "{text}");
     let none = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "resep rendang padang"}}})).await;
@@ -217,7 +253,12 @@ async fn mcp_progressive_disclosure_budget_and_redaction() {
     let small = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "toko batik", "detail": "full", "budget": 200}}})).await;
     assert!(small["result"]["content"][0]["text"].as_str().unwrap().chars().count() <= 200 * 4 + 400);
     // timeline dengan jangkar & project_context slim.
-    let tl = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "timeline", "arguments": {"anchor": id}}})).await;
+    let tl = post(
+        &c,
+        format!("{base}/mcp"),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "timeline", "arguments": {"anchor": id}}}),
+    )
+    .await;
     assert!(tl["result"]["content"][0]["text"].as_str().unwrap().contains("<- jangkar"));
     let pc = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "project_context", "arguments": {"project": "LLM-MEMORY", "budget": 800}}})).await;
     assert_eq!(pc["result"]["structuredContent"]["found"], true, "{pc}");
@@ -235,7 +276,12 @@ async fn mcp_recall_output_stays_bounded_with_many_dispositions() {
     let (base, st, _d) = spawn(None).await;
     let c = reqwest::Client::new();
     post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi"})).await;
-    post(&c, format!("{base}/api/subjects/budi/remember"), json!({"text": "Vlog SurrealKV membengkak karena episode ditulis ulang berkali-kali.", "source": "claude-code:ENGRAM"})).await;
+    post(
+        &c,
+        format!("{base}/api/subjects/budi/remember"),
+        json!({"text": "Vlog SurrealKV membengkak karena episode ditulis ulang berkali-kali.", "source": "claude-code:ENGRAM"}),
+    )
+    .await;
     st.rt.drain().await.unwrap();
     // Kasus nyata: 213 disposisi berbukti panjang; kata "dan"/"cara" di query dulu mencocokkan semuanya.
     let quote = "Query bukti: BACKEND/query_validasi/bukti_pod_accounting_vs_poe.sql ".repeat(4);
@@ -261,6 +307,145 @@ async fn mcp_recall_output_stays_bounded_with_many_dispositions() {
 }
 
 #[tokio::test]
+async fn mcp_principles_output_stays_bounded_with_many_principles() {
+    use memory_core::model::Principle;
+    let (base, st, _d) = spawn(None).await;
+    let c = reqwest::Client::new();
+    post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi"})).await;
+    // Kasus nyata: 236 prinsip × ~9 bukti → `structuredContent` ~1,6 MB.
+    let long = "dengan menjaga keutuhan data sumber dan menerapkan aturan ketat pada parameter skala ".repeat(6);
+    for i in 0..240 {
+        let p: Principle = serde_json::from_value(json!({
+            "id": format!("pr{i:03}"), "subject": "budi", "domain": format!("domain {i}"),
+            "statement": format!("Dalam pengembangan bidang {i}, ia {long}"),
+            "confidence": 0.5 + (i % 40) as f32 / 100.0, "status": "active",
+            "evidence": (0..9).map(|k| json!({"episode_id": format!("ep{i}x{k}"), "quote": long})).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        st.rt.store.put_principle(&p).await.unwrap();
+    }
+    for (id, args) in [(1, json!({})), (2, json!({"situation": "merancang tool MCP untuk agen AI"})), (3, json!({"limit": 30}))] {
+        let r = post(
+            &c,
+            format!("{base}/mcp"),
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "principles", "arguments": args}}),
+        )
+        .await;
+        let size = serde_json::to_string(&r["result"]).unwrap().len();
+        assert!(size < 24_000, "principles {args} → {size} byte");
+        let ps = r["result"]["structuredContent"]["principles"].as_array().unwrap_or_else(|| panic!("{r}"));
+        assert!(ps.len() <= 30, "{args}");
+        // Bukti hanya ID, bukan kutipan episode.
+        for p in ps {
+            assert!(p["evidence"].as_array().unwrap().iter().all(Value::is_string), "{p}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_feedback_closes_rejects_and_archives() {
+    use memory_core::model::{Fact, Lesson};
+    let (base, st, _d) = spawn(None).await;
+    let c = reqwest::Client::new();
+    post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi"})).await;
+    let fact = |id: &str| -> Fact {
+        serde_json::from_value(json!({
+            "id": id, "subject": "budi", "entity_id": "ent1", "predicate": "memiliki bug pada", "category": "bug_fix",
+            "object_text": "tool recall", "valid_from": "2026-11-01", "observed_at": "2026-11-01", "confidence": 0.7, "status": "active"
+        }))
+        .unwrap()
+    };
+    st.rt.store.put_fact(&fact("fa")).await.unwrap();
+    st.rt.store.put_fact(&fact("fb")).await.unwrap();
+    let l: Lesson = serde_json::from_value(json!({"id": "l1", "subject": "budi", "title": "Jebakan lama", "status": "active"})).unwrap();
+    st.rt.store.put_lesson(&l).await.unwrap();
+    let call = |id: u32, args: Value| {
+        let c = c.clone();
+        let url = format!("{base}/mcp");
+        async move {
+            post(&c, url, json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "feedback", "arguments": args}}))
+                .await
+        }
+    };
+    let r = call(1, json!({"id": "f:fa", "verdict": "stale"})).await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let fa = st.rt.store.get_fact("fa").await.unwrap().unwrap();
+    assert!(fa.valid_to.is_some() && !fa.is_current(), "{fa:?}");
+    call(2, json!({"id": "f:fb", "verdict": "wrong"})).await;
+    assert_eq!(st.rt.store.get_fact("fb").await.unwrap().unwrap().status, memory_core::model::FactStatus::Rejected);
+    let r = call(3, json!({"id": "ls:l1", "verdict": "wrong", "note": "kode sudah berubah"})).await;
+    assert_eq!(r["result"]["structuredContent"]["kind"], "lesson", "{r}");
+    let l = st.rt.store.get_lesson("l1").await.unwrap().unwrap();
+    assert_eq!(l.status, "archived");
+    assert!(l.archived_reason.as_deref().is_some_and(|r| r.starts_with("salah:")), "{l:?}");
+    // ID tak dikenal / verdict salah → galat yang jelas, bukan diam.
+    assert_eq!(call(4, json!({"id": "f:nope", "verdict": "stale"})).await["result"]["isError"], true);
+    assert_eq!(call(5, json!({"id": "f:fa", "verdict": "maybe"})).await["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn mcp_remember_reports_what_was_stored() {
+    let (base, st, _d) = spawn(None).await;
+    let c = reqwest::Client::new();
+    post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi"})).await;
+    // Tanpa worker latar: langsung kembali dengan state pending (tidak menunggu sia-sia).
+    let t0 = std::time::Instant::now();
+    let r = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remember", "arguments": {"subject": "budi", "text": "Keputusan: vault ENGRAM dikompaksi berkala dengan ALTER SYSTEM COMPACT.", "source": "claude-code:ENGRAM"}}})).await;
+    assert!(t0.elapsed() < std::time::Duration::from_secs(4), "menunggu tanpa worker");
+    assert_eq!(r["result"]["structuredContent"]["state"], "pending", "{r}");
+    // Dengan worker (disimulasikan drain paralel): hasil ekstraksi dilaporkan.
+    st.rt.workers_active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let rt = st.rt.clone();
+    let worker = tokio::spawn(async move {
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            rt.drain().await.unwrap();
+        }
+    });
+    let r = post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "remember", "arguments": {"subject": "budi", "text": "Akar masalah: vlog SurrealKV membengkak karena episode ditulis ulang saat sinkronisasi entitas merged.", "source": "claude-code:ENGRAM", "wait": 10}}})).await;
+    worker.abort();
+    let sc = &r["result"]["structuredContent"];
+    assert!(matches!(sc["state"].as_str(), Some("processed" | "skipped")), "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Tersimpan"), "{text}");
+    if sc["state"] == "processed" && !sc["episodes"].as_array().unwrap().is_empty() {
+        assert!(text.contains("ep:"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_every_tool_structured_content_stays_bounded() {
+    let (base, st, _d) = spawn(None).await;
+    let c = reqwest::Client::new();
+    post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi"})).await;
+    let long = "Episode panjang tentang build ENGRAM, SurrealKV, dan recall MCP. ".repeat(40);
+    for i in 0..60 {
+        post(&c, format!("{base}/api/subjects/budi/remember"), json!({"text": format!("{i}: {long}"), "source": "claude-code:ENGRAM"}))
+            .await;
+    }
+    st.rt.drain().await.unwrap();
+    let calls = [
+        ("timeline", json!({})),
+        ("memory_gaps", json!({})),
+        ("family_tree", json!({})),
+        ("session_activity", json!({"mode": "search"})),
+        ("compact", json!({"mode": "candidates"})),
+        ("curate", json!({"action": "find_duplicates"})),
+    ];
+    for (i, (name, args)) in calls.into_iter().enumerate() {
+        let r = post(
+            &c,
+            format!("{base}/mcp"),
+            json!({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args.clone()}}),
+        )
+        .await;
+        let size = serde_json::to_string(&r["result"]).unwrap().len();
+        // Anggaran bawaan + ruang ID; jauh di bawah batas yang dulu menembus ratusan KB.
+        assert!(size < 40_000, "{name} {args} → {size} byte");
+    }
+}
+
+#[tokio::test]
 async fn hook_session_lifecycle_inject_and_file_context() {
     let (base, st, _d) = spawn(None).await;
     let c = reqwest::Client::new();
@@ -268,7 +453,11 @@ async fn hook_session_lifecycle_inject_and_file_context() {
     let hook = |ev: &str, body: Value| post(&c, format!("{base}/api/hooks/claude-code/{ev}"), body);
     // Giliran basa-basi: LLM melewatkannya, tidak jadi episode.
     hook("session-init", json!({"session_id": "s1", "project": "LLM-MEMORY", "cwd": "/tmp/x", "prompt": "halo"})).await;
-    let r = hook("summarize", json!({"session_id": "s1", "project": "LLM-MEMORY", "assistant_text": "Halo juga, ada yang bisa dibantu hari ini di proyek ini?"})).await;
+    let r = hook(
+        "summarize",
+        json!({"session_id": "s1", "project": "LLM-MEMORY", "assistant_text": "Halo juga, ada yang bisa dibantu hari ini di proyek ini?"}),
+    )
+    .await;
     assert_eq!(r["ingested"], true, "{r}");
     st.rt.drain().await.unwrap();
     assert_eq!(st.rt.store.count_episodes("budi").await.unwrap(), 0);
@@ -287,7 +476,8 @@ async fn hook_session_lifecycle_inject_and_file_context() {
     assert!(again["ingested"] == false || again["duplicate"] == true, "{again}");
     st.rt.drain().await.unwrap();
 
-    let src: Value = c.get(format!("{base}/api/sources/{}", sum["source_id"].as_str().unwrap())).send().await.unwrap().json().await.unwrap();
+    let src: Value =
+        c.get(format!("{base}/api/sources/{}", sum["source_id"].as_str().unwrap())).send().await.unwrap().json().await.unwrap();
     let dump = src.to_string();
     assert!(!dump.contains("rahasia123") && !dump.contains("AKIAABCDEFGHIJKLMNOP"), "{dump}");
     assert_eq!(src["source"]["kind"], "agent_session");
@@ -349,7 +539,10 @@ async fn token_is_enforced_for_api_and_mcp_but_not_ui() {
     let c = reqwest::Client::new();
     assert_eq!(c.get(format!("{base}/")).send().await.unwrap().status(), 200);
     assert_eq!(c.get(format!("{base}/api/subjects")).send().await.unwrap().status(), 401);
-    assert_eq!(c.post(format!("{base}/mcp")).json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).send().await.unwrap().status(), 401);
+    assert_eq!(
+        c.post(format!("{base}/mcp")).json(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).send().await.unwrap().status(),
+        401
+    );
     let ok = c.get(format!("{base}/api/subjects")).bearer_auth("rahasia").send().await.unwrap();
     assert_eq!(ok.status(), 200);
 }
@@ -414,10 +607,15 @@ async fn subject_token_is_scoped_to_its_own_subject() {
             r.json::<Value>().await.unwrap()
         }
     };
-    let r = mcp("tok-a", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remember",
-        "arguments": {"subject": "tenant_b", "text": "Pakde Karno membuka toko batik di Solo waktu saya kecil.", "source": "uji"}}})).await;
+    let r = mcp(
+        "tok-a",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remember",
+        "arguments": {"subject": "tenant_b", "text": "Pakde Karno membuka toko batik di Solo waktu saya kecil.", "source": "uji"}}}),
+    )
+    .await;
     assert_eq!(r["result"]["isError"], false, "{r}");
-    let r = mcp("tok-a", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_subjects", "arguments": {}}})).await;
+    let r = mcp("tok-a", json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_subjects", "arguments": {}}}))
+        .await;
     assert_eq!(r["result"]["isError"], true, "{r}");
     let r = mcp("tok-a", json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})).await;
     let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -433,12 +631,23 @@ async fn subject_token_is_scoped_to_its_own_subject() {
     let r = mcp("tok-a", json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "recall", "arguments": {"subject": "tenant_b", "query": "toko batik"}}})).await;
     assert_eq!(r["result"]["isError"], false, "{r}");
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("batik"), "{r}");
-    let r = mcp("tok-b", json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "toko batik"}}})).await;
+    let r = mcp(
+        "tok-b",
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "toko batik"}}}),
+    )
+    .await;
     assert!(!r["result"]["content"][0]["text"].as_str().unwrap().contains("batik"), "{r}");
 
     // Record lintas subjek: sumber milik A tidak bisa dibaca token B, bisa oleh A dan global.
-    let sources: Value = c.get(format!("{base}/api/subjects/tenant_a/sources")).bearer_auth("global").send().await.unwrap().json().await.unwrap();
-    let src_id = sources.as_array().and_then(|a| a.first()).or_else(|| sources["sources"].as_array().and_then(|a| a.first())).and_then(|s| s["id"].as_str()).unwrap().to_string();
+    let sources: Value =
+        c.get(format!("{base}/api/subjects/tenant_a/sources")).bearer_auth("global").send().await.unwrap().json().await.unwrap();
+    let src_id = sources
+        .as_array()
+        .and_then(|a| a.first())
+        .or_else(|| sources["sources"].as_array().and_then(|a| a.first()))
+        .and_then(|s| s["id"].as_str())
+        .unwrap()
+        .to_string();
     assert_eq!(status_get(&format!("/api/sources/{src_id}"), "tok-b").await, 403);
     assert_eq!(status_get(&format!("/api/sources/{src_id}"), "tok-a").await, 200);
     assert_eq!(status_get(&format!("/api/sources/{src_id}"), "global").await, 200);
@@ -477,7 +686,13 @@ async fn mcp_install_disabled_without_local_url() {
 #[test]
 fn ui_has_no_icon_glyphs() {
     const ALLOWED: &[char] = &['·', '–', '—', '…'];
-    for (name, src) in [("index.html", crate::INDEX_HTML), ("app.js", crate::APP_JS), ("app.css", crate::APP_CSS), ("liquid-glass.js", crate::LIQUID_GLASS_JS), ("graph.js", crate::GRAPH_JS)] {
+    for (name, src) in [
+        ("index.html", crate::INDEX_HTML),
+        ("app.js", crate::APP_JS),
+        ("app.css", crate::APP_CSS),
+        ("liquid-glass.js", crate::LIQUID_GLASS_JS),
+        ("graph.js", crate::GRAPH_JS),
+    ] {
         let bad: Vec<char> = src.chars().filter(|c| !c.is_ascii() && !ALLOWED.contains(c)).collect();
         assert!(bad.is_empty(), "{name} memuat karakter non-ASCII yang dilarang: {bad:?}");
     }
@@ -694,9 +909,11 @@ async fn about_and_settings_api() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
 
     // Tes koneksi memakai nilai yang belum disimpan.
-    let t = post(&c, format!("{base}/api/settings/test"), json!({"kind": "embedding", "values": {"embedding": {"provider": "hash"}}})).await;
+    let t =
+        post(&c, format!("{base}/api/settings/test"), json!({"kind": "embedding", "values": {"embedding": {"provider": "hash"}}})).await;
     assert_eq!(t["ok"], true);
-    let t = post(&c, format!("{base}/api/settings/test"), json!({"kind": "llm", "values": {"llm": {"base_url": "http://127.0.0.1:9/v1"}}})).await;
+    let t = post(&c, format!("{base}/api/settings/test"), json!({"kind": "llm", "values": {"llm": {"base_url": "http://127.0.0.1:9/v1"}}}))
+        .await;
     assert_eq!(t["ok"], false);
 
     // Tanpa aplikasi desktop: buka ulang, pasang update, dan buka folder tidak tersedia.
@@ -734,27 +951,13 @@ async fn watched_folders_api() {
     let fid = added["folder"]["id"].as_str().unwrap().to_string();
     assert_eq!(added["folder"]["label"], "Catatan Arsitektur");
 
-    let list: Value = c
-        .get(format!("{base}/api/subjects/budi/watched-folders"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let list: Value = c.get(format!("{base}/api/subjects/budi/watched-folders")).send().await.unwrap().json().await.unwrap();
     assert_eq!(list["folders"].as_array().unwrap().len(), 1);
 
     let removed = post(&c, format!("{base}/api/watched-folders/{fid}/remove"), json!({})).await;
     assert_eq!(removed["ok"], true);
 
-    let list_after: Value = c
-        .get(format!("{base}/api/subjects/budi/watched-folders"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let list_after: Value = c.get(format!("{base}/api/subjects/budi/watched-folders")).send().await.unwrap().json().await.unwrap();
     assert!(list_after["folders"].as_array().unwrap().is_empty());
 }
 
@@ -792,7 +995,9 @@ async fn project_meta_api_links_tags_and_overview() {
 
     // Beranda proyek memuat proyek yang hanya punya metadata, beserta tag dan backlink.
     let ov: Value = c.get(format!("{base}/api/subjects/budi/projects")).send().await.unwrap().json().await.unwrap();
-    let find = |n: &str| ov["projects"].as_array().unwrap().iter().find(|p| p["project"] == n).cloned().unwrap_or_else(|| panic!("{n} tidak ada: {ov}"));
+    let find = |n: &str| {
+        ov["projects"].as_array().unwrap().iter().find(|p| p["project"] == n).cloned().unwrap_or_else(|| panic!("{n} tidak ada: {ov}"))
+    };
     assert_eq!(find("BACKEND/api-x")["tags"], json!(["backend", "OPERON"]));
     assert_eq!(find("LLM-MEMORY")["backlinks"], json!(["BACKEND/api-x"]));
 
@@ -891,7 +1096,12 @@ async fn hub_routes_mount_only_when_enabled_and_bypass_memory_token() {
     cfg.vault.path = dir.path().to_path_buf();
     cfg.server.token_env = None;
     let rt = Runtime::open_with(cfg, Arc::new(ScriptedLlm::new(llm)), Arc::new(HashEmbedder::new(DIM))).await.unwrap();
-    let hub_cfg = memory_core::config::HubConfig { enabled: true, base_url: "http://127.0.0.1:1".into(), github_client_id: "gh".into(), ..Default::default() };
+    let hub_cfg = memory_core::config::HubConfig {
+        enabled: true,
+        base_url: "http://127.0.0.1:1".into(),
+        github_client_id: "gh".into(),
+        ..Default::default()
+    };
     let http = reqwest::Client::new();
     let hub = memory_hub::HubState::with_parts(
         rt.store.clone(),
@@ -918,7 +1128,11 @@ async fn hub_routes_mount_only_when_enabled_and_bypass_memory_token() {
     let info: Value = c.get(format!("{base}/hub/api/info")).send().await.unwrap().json().await.unwrap();
     assert_eq!(info["providers"], json!(["github"]));
     assert_eq!(c.get(format!("{base}/hub/api/repos")).send().await.unwrap().status(), 401);
-    assert_eq!(c.get(format!("{base}/hub/api/repos")).bearer_auth("rahasia-lokal").send().await.unwrap().status(), 401, "token lokal bukan kredensial hub");
+    assert_eq!(
+        c.get(format!("{base}/hub/api/repos")).bearer_auth("rahasia-lokal").send().await.unwrap().status(),
+        401,
+        "token lokal bukan kredensial hub"
+    );
     // Login GitHub mengalihkan ke github.com dengan callback ke hub ini.
     let nr = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
     let r = nr.get(format!("{base}/hub/auth/login/github")).send().await.unwrap();
@@ -947,7 +1161,12 @@ async fn vault_sync_through_server_with_hub_login() {
     cfg.server.sync_owners = vec!["Budi@Example.com".into()];
     let srt = Runtime::open_with(cfg, Arc::new(ScriptedLlm::new(llm)), Arc::new(HashEmbedder::new(DIM))).await.unwrap();
     let http = reqwest::Client::new();
-    let hub_cfg = memory_core::config::HubConfig { enabled: true, base_url: "http://127.0.0.1:1".into(), github_client_id: "gh".into(), ..Default::default() };
+    let hub_cfg = memory_core::config::HubConfig {
+        enabled: true,
+        base_url: "http://127.0.0.1:1".into(),
+        github_client_id: "gh".into(),
+        ..Default::default()
+    };
     let hub = memory_hub::HubState::with_parts(
         srt.store.clone(),
         hub_cfg,
@@ -972,7 +1191,13 @@ async fn vault_sync_through_server_with_hub_login() {
     let token_for = |name: &'static str| {
         let hub = hub.clone();
         async move {
-            let ident = ProviderIdentity { provider_id: format!("gh-{name}"), email: format!("{name}@example.com"), email_verified: true, name: Some(name.into()), avatar_url: None };
+            let ident = ProviderIdentity {
+                provider_id: format!("gh-{name}"),
+                email: format!("{name}@example.com"),
+                email_verified: true,
+                name: Some(name.into()),
+                avatar_url: None,
+            };
             let u = users::login_identity(&hub, Provider::GitHub, &ident).await.unwrap();
             users::issue_tokens(&hub, &u, "uji").await.unwrap()
         }
@@ -984,13 +1209,25 @@ async fn vault_sync_through_server_with_hub_login() {
             cfg.vault.path = dir;
             let r = Runtime::open_with(cfg, Arc::new(ScriptedLlm::new(llm)), Arc::new(HashEmbedder::new(DIM))).await.unwrap();
             // Pengguna hanya mengisi URL (tanpa skema pun boleh untuk https; di sini loopback http).
-            let s = sync::save_settings(&r.vault, SyncSettings { server: Some(format!("{base}/")), interval_minutes: 0, device_name: Some(name.into()), ..Default::default() }).unwrap();
+            let s = sync::save_settings(
+                &r.vault,
+                SyncSettings {
+                    server: Some(format!("{base}/")),
+                    interval_minutes: 0,
+                    device_name: Some(name.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             assert_eq!(s.server.as_deref(), Some(base.as_str()));
             r
         }
     };
     let ingest = |r: Runtime, text: &'static str| async move {
-        r.pipeline.ingest(IngestDoc { subject: "budi".into(), kind: SourceKind::Memoir, text: text.into(), ..Default::default() }).await.unwrap();
+        r.pipeline
+            .ingest(IngestDoc { subject: "budi".into(), kind: SourceKind::Memoir, text: text.into(), ..Default::default() })
+            .await
+            .unwrap();
         r.drain().await.unwrap();
     };
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1048,11 +1285,13 @@ async fn vault_sync_through_server_with_hub_login() {
     // Langsung lewat HTTP: tanpa token 401, token global boleh, path sumber jahat ditolak.
     let hc = reqwest::Client::new();
     assert_eq!(hc.get(format!("{base}/api/vault-sync/info")).send().await.unwrap().status(), 401);
-    let info: Value = hc.get(format!("{base}/api/vault-sync/info")).bearer_auth("rahasia-lokal").send().await.unwrap().json().await.unwrap();
+    let info: Value =
+        hc.get(format!("{base}/api/vault-sync/info")).bearer_auth("rahasia-lokal").send().await.unwrap().json().await.unwrap();
     assert_eq!(info["account"], "token");
     let bad = hc.put(format!("{base}/api/vault-sync/sources/.ssh%2Fid_rsa")).bearer_auth("rahasia-lokal").body("x").send().await.unwrap();
     assert_eq!(bad.status(), 400);
-    let bad = hc.put(format!("{base}/api/vault-sync/sources/a/%2E%2E/%2E%2E/x")).bearer_auth("rahasia-lokal").body("x").send().await.unwrap();
+    let bad =
+        hc.put(format!("{base}/api/vault-sync/sources/a/%2E%2E/%2E%2E/x")).bearer_auth("rahasia-lokal").body("x").send().await.unwrap();
     assert!(bad.status().is_client_error(), "{}", bad.status());
     assert!(!sdir.path().join("x").exists());
 
@@ -1123,7 +1362,13 @@ async fn agent_loop_activity_lessons_and_handoff() {
         let (c, base) = (c.clone(), base.clone());
         async move { c.get(format!("{base}{path}")).send().await.unwrap().json::<Value>().await.unwrap() }
     };
-    let mcp = |name: &str, args: Value| post(&c, format!("{base}/mcp"), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}));
+    let mcp = |name: &str, args: Value| {
+        post(
+            &c,
+            format!("{base}/mcp"),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}),
+        )
+    };
     post(&c, format!("{base}/api/subjects"), json!({"id": "budi", "name": "Budi"})).await;
     let hook = |ev: &str, body: Value| post(&c, format!("{base}/api/hooks/claude-code/{ev}"), body);
     let sess = json!({"session_id": "s1", "project": "LLM-MEMORY", "cwd": "/tmp/x"});
@@ -1175,7 +1420,11 @@ async fn agent_loop_activity_lessons_and_handoff() {
     // Kandidat tulisan agent: tidak terlihat di konteks sesi sampai disetujui.
     let created = mcp("curate_lesson", json!({"action": "create", "kind": "debugging_pattern", "title": "Cek satuan waktu saat token cepat kedaluwarsa", "detail": "Bandingkan satuan expiry dengan epoch server.", "applicability": "saat tes auth gagal karena expiry", "session_id": "s1", "evidence_events": [event_id], "tags": ["Auth"]})).await;
     let lesson = &created["result"]["structuredContent"];
-    assert_eq!((lesson["status"].as_str(), lesson["origin"].as_str(), lesson["tags"][0].as_str()), (Some("candidate"), Some("authored"), Some("auth")), "{created}");
+    assert_eq!(
+        (lesson["status"].as_str(), lesson["origin"].as_str(), lesson["tags"][0].as_str()),
+        (Some("candidate"), Some("authored"), Some("auth")),
+        "{created}"
+    );
     let id = lesson["id"].as_str().unwrap().to_string();
     let cands = get("/api/subjects/budi/lessons?status=candidate".into()).await;
     assert_eq!(cands.as_array().unwrap().len(), 1);

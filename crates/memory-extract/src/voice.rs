@@ -73,7 +73,14 @@ impl Pipeline {
                 .map(|t| t.text)
                 .unwrap_or_default()
         };
-        let vp = VoiceProfile { subject: subject.to_string(), style, idioms: idioms(&quotes, 20), language_mix, sample_quotes, updated_at: now_rfc3339() };
+        let vp = VoiceProfile {
+            subject: subject.to_string(),
+            style,
+            idioms: idioms(&quotes, 20),
+            language_mix,
+            sample_quotes,
+            updated_at: now_rfc3339(),
+        };
         self.store.put_voice_profile(&vp).await?;
         Ok(vp)
     }
