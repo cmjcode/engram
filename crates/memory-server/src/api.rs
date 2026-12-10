@@ -372,7 +372,7 @@ async fn facts(State(st): State<AppState>, Path(s): Path<String>, Query(p): Quer
         _ => Some(FactStatus::Active),
     };
     let rows = st.rt.store.list_facts(&s, status, p.limit.unwrap_or(500).min(2000)).await?;
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let today = memory_core::time::today_iso();
     let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(rows.len());
     for f in rows {
@@ -1483,7 +1483,7 @@ pub(crate) async fn remember_text_with_project(
             title: format!("Diingat agent: {}", source.unwrap_or("percakapan")),
             text: text.to_string(),
             project: project.map(str::to_string),
-            occurred_from: Some(chrono::Utc::now().format("%Y-%m-%d").to_string()),
+            occurred_from: Some(memory_core::time::today_iso()),
             meta: json!({"via": "remember", "source": source, "project": project}),
             ..Default::default()
         })

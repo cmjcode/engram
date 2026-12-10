@@ -169,15 +169,19 @@ impl Retriever {
         own_lesson_ids: &HashSet<String>,
         task: Option<&str>,
     ) -> Result<Option<GroupContext>> {
-        let Some(group) = memory_core::project::resolve_group(metas, proj, cwds.iter().map(String::as_str)) else {
+        let Some(mut group) = memory_core::project::resolve_group(metas, proj, cwds.iter().map(String::as_str)) else {
             return Ok(None);
         };
+        // Nama lain proyek ini sendiri (alias entitas, mis. nama lama LLM-MEMORY untuk ENGRAM) bukan
+        // repo saudara: riwayatnya milik proyek ini dan sudah ikut lewat `project_names`.
+        let own_names = self.store.project_names(subject, proj).await?;
+        group.members.retain(|m| !own_names.iter().any(|n| same_project(n, m)));
         let names = group_names(&group);
         if names.is_empty() {
             return Ok(Some(GroupContext { group, ..Default::default() }));
         }
         let lookup: Vec<String> = group.members.iter().cloned().chain(group.umbrella.clone()).collect();
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let today = memory_core::time::today_iso();
 
         let umbrella_names: Vec<String> = project_variants(group.umbrella.as_deref());
         let (ents, lessons, briefs, umbrella_eps) = tokio::try_join!(
@@ -192,7 +196,13 @@ impl Retriever {
                     .store
                     .list_episodes(
                         subject,
-                        &EpisodeFilter { status: Some(EpisodeStatus::Active), projects: umbrella_names.clone(), limit: 20, newest_first: true, ..Default::default() },
+                        &EpisodeFilter {
+                            status: Some(EpisodeStatus::Active),
+                            projects: umbrella_names.clone(),
+                            limit: 20,
+                            newest_first: true,
+                            ..Default::default()
+                        },
                     )
                     .await?)
             },
@@ -202,8 +212,13 @@ impl Retriever {
         // Entitas proyek diutamakan atas organisasi bernama mirip (mis. proyek VOLTUNES vs PT Voltunes).
         let ent_of = |name: &str| -> Option<&Entity> {
             let by_name = |k: Option<EntityKind>| ents.iter().find(|e| k.is_none_or(|k| e.kind == k) && same_project(&e.name, name));
-            let by_alias = |k: Option<EntityKind>| ents.iter().find(|e| k.is_none_or(|k| e.kind == k) && e.aliases.iter().any(|a| same_project(a, name)));
-            by_name(Some(EntityKind::Project)).or_else(|| by_alias(Some(EntityKind::Project))).or_else(|| by_name(None)).or_else(|| by_alias(None))
+            let by_alias = |k: Option<EntityKind>| {
+                ents.iter().find(|e| k.is_none_or(|k| e.kind == k) && e.aliases.iter().any(|a| same_project(a, name)))
+            };
+            by_name(Some(EntityKind::Project))
+                .or_else(|| by_alias(Some(EntityKind::Project)))
+                .or_else(|| by_name(None))
+                .or_else(|| by_alias(None))
         };
         let self_name = self.store.self_entity(subject).await?.map(|e| e.name);
         let ids: Vec<String> = ents.iter().map(|e| e.id.clone()).collect();
@@ -265,8 +280,10 @@ impl Retriever {
         let mut shared_decisions: Vec<Decision> = Vec::new();
         if let Some(u) = group.umbrella.as_deref() {
             if let Some(ue) = ent_of(u) {
-                let mut uf: Vec<&Fact> =
-                    facts.iter().filter(|f| f.entity_id == ue.id && f.category != "komponen" && !crate::is_event_fact(&f.category)).collect();
+                let mut uf: Vec<&Fact> = facts
+                    .iter()
+                    .filter(|f| f.entity_id == ue.id && f.category != "komponen" && !crate::is_event_fact(&f.category))
+                    .collect();
                 uf.sort_by(|a, b| b.valid_from.cmp(&a.valid_from));
                 shared_facts = uf.into_iter().take(12).map(|f| fact_view(f, &ue.name, &today)).collect();
             }
@@ -284,7 +301,9 @@ impl Retriever {
         // versi iOS" di konteks backend): hanya yang berulang, atau yang relevan dengan `task`.
         let relevant = |l: &Lesson| {
             l.occurrences >= GROUP_LESSON_MIN_OCCURRENCES
-                || task.is_some_and(|t| memory_core::text::semantic_text_similarity(t, &format!("{} {}", l.title, l.detail)) >= GROUP_LESSON_TASK_RELEVANCE)
+                || task.is_some_and(|t| {
+                    memory_core::text::semantic_text_similarity(t, &format!("{} {}", l.title, l.detail)) >= GROUP_LESSON_TASK_RELEVANCE
+                })
         };
         let mut lessons: Vec<Lesson> = lessons.into_iter().filter(|l| !own_lesson_ids.contains(&l.id) && relevant(l)).collect();
         lessons.sort_by_key(|l| std::cmp::Reverse(l.occurrences));

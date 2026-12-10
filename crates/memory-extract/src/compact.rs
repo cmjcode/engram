@@ -27,6 +27,10 @@ use crate::llm_types::{CompactEpisodesOut, CompactFactsOut, EpisodeRollupOut, Fa
 use crate::review::Decision as ReviewDecision;
 use crate::{Pipeline, Result, det_id, prompts, today_iso};
 
+/// Cosine inti kalimat dua prinsip yang dianggap redaksi lain dari pola yang sama
+/// (sama dengan ambang dedup saat render di memory-retrieve).
+const PRINCIPLE_DUP_COSINE: f32 = 0.88;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CompactReport {
     pub episode_clusters: u32,
@@ -37,6 +41,8 @@ pub struct CompactReport {
     pub facts_rejected: u32,
     pub reviews_resolved: u32,
     pub phases_updated: u32,
+    #[serde(default)]
+    pub principles_merged: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -84,6 +90,23 @@ pub struct CompactCandidates {
     pub episode_clusters: Vec<EpisodeClusterCandidate>,
     pub entity_fact_groups: Vec<EntityFactCandidate>,
     pub open_reviews: Vec<ReviewItem>,
+    /// Kelompok prinsip aktif yang maknanya sama (redaksi berbeda); gabung lewat `principle_merges`.
+    #[serde(default)]
+    pub principle_groups: Vec<PrincipleGroupCandidate>,
+}
+
+/// Prinsip-prinsip yang inti kalimatnya nyaris sama (cosine ≥ 0,88). Butir pertama = keyakinan tertinggi.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PrincipleGroupCandidate {
+    /// `[id, pernyataan, keyakinan, jumlah bukti]`.
+    pub principles: Vec<(String, String, f32, usize)>,
+}
+
+/// Gabungkan prinsip: bukti `absorb_ids` dipindah ke `keep_id`, lalu yang diserap ditolak.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PrincipleMergeOut {
+    pub keep_id: String,
+    pub absorb_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -106,6 +129,8 @@ pub struct CompactPlan {
     pub fact_rejections: Vec<String>,
     #[serde(default)]
     pub review_decisions: Vec<ReviewResolution>,
+    #[serde(default)]
+    pub principle_merges: Vec<PrincipleMergeOut>,
 }
 
 impl Pipeline {
@@ -221,7 +246,37 @@ impl Pipeline {
         }
 
         let open_reviews = self.store.list_reviews(subject, ReviewStatus::Open, None, 200).await?;
-        Ok(CompactCandidates { subject: subject.to_string(), episode_clusters, entity_fact_groups, open_reviews })
+        let principle_groups = self.principle_duplicate_groups(subject).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "kandidat prinsip duplikat dilewati");
+            vec![]
+        });
+        Ok(CompactCandidates { subject: subject.to_string(), episode_clusters, entity_fact_groups, open_reviews, principle_groups })
+    }
+
+    /// Kelompok prinsip aktif yang inti kalimatnya nyaris sama (embedding, tanpa LLM).
+    async fn principle_duplicate_groups(&self, subject: &str) -> Result<Vec<PrincipleGroupCandidate>> {
+        let mut all = self.store.list_principles(subject, Some(ReflectiveStatus::Active)).await?;
+        if all.len() < 2 {
+            return Ok(vec![]);
+        }
+        all.sort_by(|a, b| b.confidence.total_cmp(&a.confidence).then_with(|| b.evidence.len().cmp(&a.evidence.len())));
+        let cores: Vec<String> = all.iter().map(|p| memory_core::text::principle_core(&p.statement).to_string()).collect();
+        let vecs = self.embedder.embed(&cores).await?;
+        let mut groups = Vec::new();
+        for members in greedy_clusters(&vecs, PRINCIPLE_DUP_COSINE) {
+            if members.len() < 2 {
+                continue;
+            }
+            let principles = members
+                .iter()
+                .map(|&i| (all[i].id.clone(), truncate_chars(&all[i].statement, 300), all[i].confidence, all[i].evidence.len()))
+                .collect();
+            groups.push(PrincipleGroupCandidate { principles });
+            if groups.len() >= 30 {
+                break;
+            }
+        }
+        Ok(groups)
     }
 
     /// Terapkan rencana pemadatan memori secara non-destruktif dan idempoten.
@@ -343,7 +398,38 @@ impl Pipeline {
             }
         }
 
-        // 4. Selesaikan review item bila ada.
+        // 4. Gabung prinsip duplikat: bukti pindah ke `keep_id`, yang diserap ditolak (bisa dipulihkan).
+        if !plan.principle_merges.is_empty() {
+            let lock = self.subject_lock(subject).await;
+            let _g = lock.lock().await;
+            let all = self.store.list_principles(subject, None).await?;
+            for m in plan.principle_merges {
+                let Some(mut keep) = all.iter().find(|p| p.id == m.keep_id && p.status == ReflectiveStatus::Active).cloned() else {
+                    continue;
+                };
+                let mut absorbed_any = false;
+                for aid in m.absorb_ids.iter().filter(|a| **a != m.keep_id) {
+                    let Some(mut abs) = all.iter().find(|p| &p.id == aid && p.status == ReflectiveStatus::Active).cloned() else {
+                        continue;
+                    };
+                    for ev in &abs.evidence {
+                        if !keep.evidence.iter().any(|x| x.episode_id == ev.episode_id) {
+                            keep.evidence.push(ev.clone());
+                        }
+                    }
+                    keep.confidence = keep.confidence.max(abs.confidence);
+                    abs.status = ReflectiveStatus::Rejected;
+                    self.store.put_principle(&abs).await?;
+                    report.principles_merged += 1;
+                    absorbed_any = true;
+                }
+                if absorbed_any {
+                    self.store.put_principle(&keep).await?;
+                }
+            }
+        }
+
+        // 5. Selesaikan review item bila ada.
         for rev in plan.review_decisions {
             if self.resolve_review(&rev.review_id, rev.decision, rev.note).await.is_ok() {
                 report.reviews_resolved += 1;

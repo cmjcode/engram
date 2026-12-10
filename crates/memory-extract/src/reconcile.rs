@@ -352,7 +352,18 @@ fn version_fact(f: &Fact) -> Option<Vec<u64>> {
 
 pub fn is_problem_fact(f: &Fact) -> bool {
     let t = fact_text(f);
-    has_word(&t, PROBLEM_WORDS) || normalize(&t).contains("tidak ada")
+    let n = normalize(&t);
+    has_word(&t, PROBLEM_WORDS) || ABSENCE_PHRASES.iter().any(|p| n.contains(p))
+}
+
+/// Frasa ketiadaan ("tidak memiliki tool annotations"): keadaan yang selesai begitu fiturnya ditambahkan.
+const ABSENCE_PHRASES: &[&str] = &["tidak ada", "tidak memiliki", "belum memiliki", "belum ada", "tidak punya", "belum punya"];
+
+/// Teks episode (judul + ringkasan) yang melaporkan penyelesaian: memuat kata seperti
+/// "memperbaiki", "perbaikan", "ditambahkan". Dipakai untuk episode tanpa `obs_type`
+/// (mis. dari `remember`) yang tetap menutup masalah bertopik sama.
+pub fn text_reports_resolution(text: &str) -> bool {
+    has_word(text, RESOLVE_WORDS)
 }
 
 /// Token topik (stem, tanpa stopword & kata penanda masalah) untuk mencocokkan masalah dengan penyelesainya.
@@ -447,6 +458,7 @@ mod tests {
             superseded_by: None,
             supersedes: None,
             created_at: String::new(),
+            verified_at: None,
         }
     }
 

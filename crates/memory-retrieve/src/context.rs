@@ -43,7 +43,22 @@ pub fn fit_text(text: &str, max_chars: usize) -> String {
 pub fn index_line(id: &str, date: &str, obs_type: Option<&str>, project: Option<&str>, title: &str, approx_tokens: usize) -> String {
     let label = memory_core::model::obs_type_label(obs_type);
     let proj = project.map(|p| format!(" ({p})")).unwrap_or_default();
-    format!("- ep:{id} | {date} | [{label}]{proj} | {} | ~{} tok", if title.trim().is_empty() { "(tanpa judul)" } else { title.trim() }, approx_tokens.max(1))
+    let date = display_date(date);
+    format!(
+        "- ep:{id} | {date} | [{label}]{proj} | {} | ~{} tok",
+        if title.trim().is_empty() { "(tanpa judul)" } else { title.trim() },
+        approx_tokens.max(1)
+    )
+}
+
+/// Tanggal untuk indeks. Waktu berpresisi tahun ("2026", "Nov–Des 2026" yang hanya terbaca tahunnya)
+/// disimpan sebagai `YYYY-01-01`; menampilkannya utuh menyesatkan agent seolah episode terjadi
+/// 1 Januari, jadi cukup tahunnya.
+pub fn display_date(date: &str) -> String {
+    match date.strip_suffix("-01-01") {
+        Some(y) if y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) => y.to_string(),
+        _ => date.to_string(),
+    }
 }
 
 /// Fakta sekali-pakai ("Budi memberikan instruksi") yang tidak berguna di indeks ringkas.
@@ -101,7 +116,9 @@ pub fn assemble_index(r: &RecallResult, reference: &str, as_of: bool, budget_tok
         push("## Indeks memori (ambil detail dengan get_episodes(ids=[...]))".into(), &mut out);
         for e in &r.episodes {
             let date = e.time_start.as_deref().unwrap_or(&e.time);
-            let tok = (e.excerpt.chars().count().max(e.summary.chars().count()) / 4).max(20);
+            // Biaya ambil penuh, bukan panjang cuplikan (cuplikan selalu dipotong 600 karakter).
+            let tok =
+                if e.approx_tokens > 0 { e.approx_tokens } else { (e.excerpt.chars().count().max(e.summary.chars().count()) / 4).max(20) };
             if !push(index_line(&e.id, date, e.obs_type.as_deref(), e.project.as_deref(), &e.title, tok), &mut out) {
                 break;
             }

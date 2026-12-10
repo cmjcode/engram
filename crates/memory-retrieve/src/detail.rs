@@ -49,8 +49,13 @@ pub struct EpisodesDetail {
 
 impl Retriever {
     pub async fn get_episodes(&self, subject: &str, ids: &[String], budget_tokens: usize) -> Result<EpisodesDetail> {
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let ids: Vec<String> = ids.iter().map(|i| i.trim().trim_start_matches("ep:").to_string()).filter(|i| memory_core::ids::is_valid_id(i)).take(25).collect();
+        let today = memory_core::time::today_iso();
+        let ids: Vec<String> = ids
+            .iter()
+            .map(|i| i.trim().trim_start_matches("ep:").to_string())
+            .filter(|i| memory_core::ids::is_valid_id(i))
+            .take(25)
+            .collect();
         let eps = self.store.episodes_by_ids(&ids).await?;
         let mut out = EpisodesDetail::default();
         let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();

@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use memory_core::MemoryConfig;
+use memory_core::model::{ProjectMeta, SourceKind};
 use memory_extract::ingest::IngestDoc;
 use memory_extract::{Pipeline, Vault};
 use memory_llm::mock::{ScriptedLlm, last_user};
 use memory_llm::{ChatRequest, HashEmbedder};
-use memory_core::model::{ProjectMeta, SourceKind};
 use memory_store::Store;
 use serde_json::{Value, json};
 
@@ -27,7 +27,10 @@ fn llm(req: &ChatRequest) -> memory_llm::Result<String> {
                "kind": "preference", "exclusive": true, "time": {"kind": "age", "age": age}, "quote": quote, "confidence": 0.9})
     };
     match req.task.as_str() {
-        "segment" => Ok(json!({"segments": units(user).into_iter().map(|i| json!({"start": i, "end": i, "significance": 0.9})).collect::<Vec<_>>()}).to_string()),
+        "segment" => {
+            Ok(json!({"segments": units(user).into_iter().map(|i| json!({"start": i, "end": i, "significance": 0.9})).collect::<Vec<_>>()})
+                .to_string())
+        }
         "extract" => {
             let text = user.split("TEKS:\n").nth(1).unwrap_or("");
             let mut out = json!({"title": "cerita", "summary": text, "time": {"kind": "unknown"},
@@ -55,7 +58,8 @@ fn llm(req: &ChatRequest) -> memory_llm::Result<String> {
                     "object_is_entity": false, "category": "arsitektur", "kind": "fact", "exclusive": false,
                     "time": {"kind": "unknown"}, "quote": "memakai SurrealDB", "confidence": 0.9
                 }));
-                out["decisions"] = json!([{"situation": "Butuh database lokal", "action": "Memakai SurrealDB embedded", "reason": "Satu binary"}]);
+                out["decisions"] =
+                    json!([{"situation": "Butuh database lokal", "action": "Memakai SurrealDB embedded", "reason": "Satu binary"}]);
             }
             if text.contains("Kandang__unit_id") {
                 out["title"] = json!("Filter kandang di tracker");
@@ -65,7 +69,8 @@ fn llm(req: &ChatRequest) -> memory_llm::Result<String> {
                     "object_is_entity": false, "category": "arsitektur", "kind": "fact", "exclusive": false,
                     "time": {"kind": "unknown"}, "quote": "filter Kandang__unit_id.in", "confidence": 0.9
                 }));
-                out["decisions"] = json!([{"situation": "Filter kandang lambat", "action": "Memakai Kandang__unit_id.in", "reason": "Query cepat"}]);
+                out["decisions"] =
+                    json!([{"situation": "Filter kandang lambat", "action": "Memakai Kandang__unit_id.in", "reason": "Query cepat"}]);
             }
             Ok(out.to_string())
         }
@@ -89,7 +94,16 @@ async fn setup() -> (Retriever, Pipeline, tempfile::TempDir) {
     let text = "Waktu umur 20 saya pendukung Partai A, ikut kampanye keliling kampung.\n\
                 Setelah umur 40 saya pindah mendukung Partai B karena kecewa dengan pimpinannya.\n\
                 Pakde Karno membuka toko batik di Solo dan sering mengajak saya ke pasar Klewer.";
-    let out = p.ingest(IngestDoc { subject: "budi".into(), kind: SourceKind::Interview, title: "w".into(), text: text.into(), ..Default::default() }).await.unwrap();
+    let out = p
+        .ingest(IngestDoc {
+            subject: "budi".into(),
+            kind: SourceKind::Interview,
+            title: "w".into(),
+            text: text.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     p.process_source(&out.source.id, None).await.unwrap();
     (Retriever::new(store, emb, llm, cfg), p, dir)
 }
@@ -204,7 +218,14 @@ async fn project_context_and_project_scoped_recall() {
     // Metadata proyek: repo + tag di LLM-MEMORY, tautan [[LLM-MEMORY]] dari FRONTEND/TRACKER (backlink).
     let store = &r.store;
     store
-        .put_project_meta(&ProjectMeta::build("budi", "LLM-MEMORY", Some("git@github.com:budi/engram.git"), "Dipakai oleh [[api-lain]].", &["#memori".into()], None))
+        .put_project_meta(&ProjectMeta::build(
+            "budi",
+            "LLM-MEMORY",
+            Some("git@github.com:budi/engram.git"),
+            "Dipakai oleh [[api-lain]].",
+            &["#memori".into()],
+            None,
+        ))
         .await
         .unwrap();
     store.put_project_meta(&ProjectMeta::build("budi", "FRONTEND/TRACKER", None, "Butuh [[LLM-MEMORY]]", &[], None)).await.unwrap();
@@ -213,7 +234,11 @@ async fn project_context_and_project_scoped_recall() {
     assert!(pc.found);
     assert_eq!(pc.repo.as_deref(), Some("git@github.com:budi/engram.git"));
     assert_eq!(pc.related, vec!["api-lain".to_string(), "FRONTEND/TRACKER".to_string()]);
-    assert!(pc.context.contains("Repositori: budi/engram") && pc.context.contains("#memori") && pc.context.contains("[[FRONTEND/TRACKER]]"), "{}", pc.context);
+    assert!(
+        pc.context.contains("Repositori: budi/engram") && pc.context.contains("#memori") && pc.context.contains("[[FRONTEND/TRACKER]]"),
+        "{}",
+        pc.context
+    );
     assert_eq!(pc.project, "LLM-MEMORY");
     assert!(!pc.episodes.is_empty());
     assert!(pc.context.contains("LLM-MEMORY"));
@@ -226,10 +251,7 @@ async fn project_context_and_project_scoped_recall() {
     assert!(pc_other.context.contains("Kandang__unit_id"), "{}", pc_other.context);
     assert!(!pc_other.context.contains("SurrealDB embedded"), "{}", pc_other.context);
 
-    let q = RecallQuery {
-        project: Some("LLM-MEMORY".into()),
-        ..RecallQuery::new("budi", "arsitektur menyimpan vektor")
-    };
+    let q = RecallQuery { project: Some("LLM-MEMORY".into()), ..RecallQuery::new("budi", "arsitektur menyimpan vektor") };
     let res = r.recall(&q).await.unwrap();
     assert!(res.found);
     assert!(res.episodes.iter().any(|e| e.project.as_deref() == Some("LLM-MEMORY")));
@@ -254,7 +276,11 @@ async fn index_mode_get_episodes_and_anchor_timeline() {
     p.process_source(&out.source.id, None).await.unwrap();
 
     // Mode indeks: satu baris per episode dengan ID & perkiraan token, tanpa kutipan panjang.
-    let q = RecallQuery { detail: Some("index".into()), project: Some("LLM-MEMORY".into()), ..RecallQuery::new("budi", "penyimpanan vektor SurrealDB") };
+    let q = RecallQuery {
+        detail: Some("index".into()),
+        project: Some("LLM-MEMORY".into()),
+        ..RecallQuery::new("budi", "penyimpanan vektor SurrealDB")
+    };
     let res = r.recall(&q).await.unwrap();
     assert!(res.found);
     assert!(res.context.contains("## Indeks memori"), "{}", res.context);
@@ -295,8 +321,8 @@ fn _unused(_: Value) {}
 
 #[tokio::test]
 async fn project_context_and_recall_cover_project_group() {
-    use memory_core::model::{Entity, EntityKind, EntityStatus, Evidence, Fact, FactKind, FactStatus};
     use memory_core::TimeRef;
+    use memory_core::model::{Entity, EntityKind, EntityStatus, Evidence, Fact, FactKind, FactStatus};
     let (r, p, _d) = setup().await;
     let mut ep_of = std::collections::HashMap::new();
     for (proj, text) in [
@@ -317,12 +343,19 @@ async fn project_context_and_recall_cover_project_group() {
             .await
             .unwrap();
         p.process_source(&out.source.id, None).await.unwrap();
-        let eps = r.store.list_episodes("budi", &memory_store::EpisodeFilter { project: Some(proj.into()), limit: 5, ..Default::default() }).await.unwrap();
+        let eps = r
+            .store
+            .list_episodes("budi", &memory_store::EpisodeFilter { project: Some(proj.into()), limit: 5, ..Default::default() })
+            .await
+            .unwrap();
         ep_of.insert(proj, eps[0].id.clone());
     }
     let store = &r.store;
     for (p, tags) in [("api-a", vec!["VOLTUNES"]), ("api-b", vec!["#voltunes"]), ("OTHER", vec!["FOX"])] {
-        store.put_project_meta(&ProjectMeta::build("budi", p, None, "", &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(), None)).await.unwrap();
+        store
+            .put_project_meta(&ProjectMeta::build("budi", p, None, "", &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(), None))
+            .await
+            .unwrap();
     }
     let ent = |id: &str, name: &str, kind: EntityKind| Entity {
         id: id.into(),
@@ -364,10 +397,17 @@ async fn project_context_and_recall_cover_project_group() {
         superseded_by: None,
         supersedes: None,
         created_at: String::new(),
+        verified_at: None,
     };
-    store.put_fact(&fact("f-b1", "ent-b", "adalah", "layanan antrean laporan berbasis Redis Streams", "arsitektur", &ep_of["api-b"])).await.unwrap();
+    store
+        .put_fact(&fact("f-b1", "ent-b", "adalah", "layanan antrean laporan berbasis Redis Streams", "arsitektur", &ep_of["api-b"]))
+        .await
+        .unwrap();
     store.put_fact(&fact("f-b2", "ent-b", "menggunakan", "Go", "tech_stack", &ep_of["api-b"])).await.unwrap();
-    store.put_fact(&fact("f-v1", "ent-v", "berjalan di", "jaringan docker eksternal chick", "infrastruktur", &ep_of["VOLTUNES"])).await.unwrap();
+    store
+        .put_fact(&fact("f-v1", "ent-v", "berjalan di", "jaringan docker eksternal chick", "infrastruktur", &ep_of["VOLTUNES"]))
+        .await
+        .unwrap();
 
     // Satu repo ditanya: konteks memuat peta repo saudara + arsitektur payung, tanpa grup lain.
     let pc = r.project_context("budi", "api-a", None).await.unwrap();

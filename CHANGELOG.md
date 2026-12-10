@@ -5,7 +5,49 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
 
 ## [Unreleased]
 
+### Fixed
+- **`retell_count` no longer inflates (seen at 10,504).** Re-imported document snapshots ("Folder penting"
+  updates) and agent-session turns on the same topic no longer count as retellings; only conversational and
+  biographic sources do. `engram repair` recomputes inflated counts (compact rollups still count recursively).
+- **Dates follow the local time zone.** "Today", fact validity, and the day of an episode recorded from a
+  UTC timestamp now use the machine's local date (a 05:00 WIB session was filed under the previous day).
+- Facts whose `valid_to` is today no longer show as current (same-day transient states).
+- Episode index token estimates reflect the full `get_episodes` cost (text, summary, decisions, quotes)
+  instead of the 600-char excerpt (every hit showed "~150 tok").
+- Year-precision episodes show `2026` instead of a fake `2026-01-01`; a same-year range label is `2026`,
+  not `2026–2026`.
+- `project_context` always shows the session index and principles: every section has a budget share, so long
+  decisions can no longer push them out.
+- The SessionStart hook waits up to 4 s (was 2.5 s) and, when the server does not answer, tells the agent
+  to call `project_context` instead of silently injecting nothing. The server warms the principle embedding
+  cache on start.
+- Sessions in non-git folders named with a random ID (client scratch workspaces) no longer create projects
+  such as `e7a31be9…`.
+
+### Added
+- **`engram repair [--apply]`** (dry-run by default): applies fact lifecycle rules retroactively (older version
+  facts closed by newer ones; problem/absence facts closed by a later fix fact or resolving episode on the same
+  topic) and recomputes inflated `retell_count`.
+- **Status section in `project_context`:** manifest version, uncommitted file count, last session with its
+  next steps, and the newest note.
+- Facts carry `verified_at` (set by `feedback` verdict `useful`); `project_context` marks facts as
+  "(dicek <date>)" or "(belum dicek, N hari)" after 30 days.
+- `compact` candidates list `principle_groups` (principles whose core sentence embeddings are ≥ 0.88 similar);
+  `compact` apply accepts `principle_merges`.
+- `session_activity mode=filters` returns `project_counts` (ranked by sessions, case variants merged, random-ID
+  names skipped); the MCP text shows the 30 most active projects.
+
 ### Changed
+- Decisions in `project_context` skip diagnoses ("Mengidentifikasi bahwa …") and proposals, merge near-duplicate
+  situations, are newest first, and carry their date and `ep:` ID.
+- Extraction: diagnoses are not decisions; descriptive phrases ("Fakta usang", "ambang 0,45") are rejected as
+  entities and as fact subjects; at most 12 entities per episode.
+- Fact lifecycle: absence facts ("tidak memiliki …", "belum ada …") count as problems, and episodes without a
+  type whose title/summary reports a fix (e.g. from `remember`) close problems on the same topic.
+- Principles are embedded without their shared frame ("Dalam pengembangan X, ia …"), deduplicated by embedding
+  at render time, and `recall` only shows principles that share a topic word with the query.
+- `recall` boosts recent episodes when the query asks for the latest ("terakhir", "terbaru", "kemarin", "latest").
+- A project's own aliases (e.g. its old name) are no longer listed as sibling repositories in its group.
 - **`project_context` rewritten for relevance and budget.** Decisions come only from the project's own
   episodes (mentions by other projects get a separate "Disebut oleh entitas/proyek lain" section). Facts are
   actor-first, deduplicated (similarity ≥ 0.85 both ways), and stale bug-fix states are dropped. Principles are

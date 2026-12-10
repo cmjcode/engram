@@ -584,6 +584,7 @@ async fn curated_rename_and_merge_survive_sync_with_a_stale_computer() {
         superseded_by: None,
         supersedes: None,
         created_at: "2026-01-01T00:00:00Z".into(),
+        verified_at: None,
     };
     a.store.put_entity(&ent("x", "Pak Karno", 1), None).await.unwrap();
     a.store.put_entity(&ent("y", "Sukarno", 3), None).await.unwrap();

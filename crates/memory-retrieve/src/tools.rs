@@ -194,6 +194,8 @@ const PC_MAX_OBJECT_FACTS: usize = 5;
 const FACT_DUP_SIMILARITY: f32 = 0.85;
 /// Dua prinsip dengan kemiripan teks setinggi ini dianggap kembar.
 const PRINCIPLE_DUP_SIMILARITY: f32 = 0.8;
+/// Cosine inti kalimat dua prinsip yang dianggap redaksi lain dari pola yang sama.
+pub const PRINCIPLE_DUP_COSINE: f32 = 0.88;
 /// Fakta `bug_fix` lebih tua dari ini turun ke akhir daftar (kemungkinan sudah selesai).
 const STALE_BUGFIX_DAYS: i64 = 30;
 
@@ -377,7 +379,8 @@ pub fn dedup_principles(views: impl IntoIterator<Item = PrincipleView>, max: usi
         if out.len() >= max {
             break;
         }
-        if out.iter().any(|o| similar_both_ways(&o.principle.statement, &v.principle.statement) >= PRINCIPLE_DUP_SIMILARITY) {
+        let core = |p: &PrincipleView| memory_core::text::principle_core(&p.principle.statement).to_string();
+        if out.iter().any(|o| similar_both_ways(&core(o), &core(&v)) >= PRINCIPLE_DUP_SIMILARITY) {
             continue;
         }
         out.push(v);
@@ -457,7 +460,7 @@ impl Retriever {
     }
 
     async fn who_is_entity(&self, subject: &str, entity: Entity) -> Result<WhoIs> {
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let today = memory_core::time::today_iso();
         let mut names: HashMap<String, String> = HashMap::new();
         names.insert(entity.id.clone(), entity.name.clone());
         let mut current = Vec::new();
@@ -668,7 +671,7 @@ impl Retriever {
             .iter()
             .map(|e| TimelineItem {
                 kind: "episode".into(),
-                date: Some(e.created_at.chars().take(10).collect()),
+                date: Some(memory_core::time::local_day(&e.created_at)),
                 label: if e.title.is_empty() { e.text.chars().take(80).collect() } else { e.title.clone() },
                 id: e.id.clone(),
                 life_phase: e.life_phase.clone(),
@@ -729,7 +732,31 @@ impl Retriever {
             })
             .collect();
         let kept = filter_principle_scores(scored, self.cfg.retrieval.principle_min_relevance);
-        Ok(dedup_principles(kept.into_iter().map(|(p, _)| p), max))
+        let lexical = dedup_principles(kept.into_iter().map(|(p, _)| p), usize::MAX);
+        self.dedup_principles_semantic(lexical, max).await
+    }
+
+    /// Buang prinsip yang maknanya sama dengan prinsip yang sudah dipilih (cosine inti kalimat
+    /// ≥ [`PRINCIPLE_DUP_COSINE`]): distilasi bisa menghasilkan dua redaksi untuk pola yang sama.
+    async fn dedup_principles_semantic(&self, views: Vec<PrincipleView>, max: usize) -> Result<Vec<PrincipleView>> {
+        if views.len() < 2 {
+            return Ok(views.into_iter().take(max).collect());
+        }
+        let cores: Vec<String> = views.iter().map(|v| memory_core::text::principle_core(&v.principle.statement).to_string()).collect();
+        let Ok(vecs) = self.embed_cached(&cores).await else { return Ok(views.into_iter().take(max).collect()) };
+        let mut out: Vec<PrincipleView> = Vec::new();
+        let mut kept_vecs: Vec<&Vec<f32>> = Vec::new();
+        for (v, vec) in views.into_iter().zip(vecs.iter()) {
+            if out.len() >= max {
+                break;
+            }
+            if kept_vecs.iter().any(|k| cosine(k, vec) >= PRINCIPLE_DUP_COSINE) {
+                continue;
+            }
+            kept_vecs.push(vec);
+            out.push(v);
+        }
+        Ok(out)
     }
 
     /// (prinsip urut relevansi, `true` bila relevansi dari embedding; `false` = urutan keyakinan).
@@ -739,7 +766,9 @@ impl Retriever {
         let rel: Vec<f32> = match situation.filter(|s| !s.trim().is_empty()) {
             Some(s) if !all.is_empty() => {
                 if let Ok(q) = self.embedder.embed_one(s).await
-                    && let Ok(vs) = self.embed_cached(&all.iter().map(|p| p.statement.clone()).collect::<Vec<_>>()).await
+                    && let Ok(vs) = self
+                        .embed_cached(&all.iter().map(|p| memory_core::text::principle_core(&p.statement).to_string()).collect::<Vec<_>>())
+                        .await
                 {
                     ranked = true;
                     vs.iter().map(|v| cosine(v, &q)).collect()
@@ -763,7 +792,7 @@ impl Retriever {
     pub async fn persona_context(&self, subject: &str, question: &str, as_of: Option<&str>) -> Result<PersonaContext> {
         let subj = self.store.get_subject(subject).await?;
         let name = subj.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| subject.to_string());
-        let reference = as_of.map(str::to_string).unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+        let reference = as_of.map(str::to_string).unwrap_or_else(|| memory_core::time::today_iso());
         let age =
             subj.as_ref().and_then(|s| chrono::NaiveDate::parse_from_str(&reference, "%Y-%m-%d").ok().and_then(|d| s.anchors.age_at(d)));
         let recall = self.recall(&RecallQuery { as_of: as_of.map(str::to_string), ..RecallQuery::new(subject, question) }).await?;
@@ -823,7 +852,7 @@ impl Retriever {
             limit: Some(15),
             ..Default::default()
         };
-        let now = chrono::Utc::now();
+        let now = chrono::Local::now();
         let today = now.format("%Y-%m-%d").to_string();
         let ic = &self.cfg.inject;
         let rules_since = (now - chrono::Duration::days(i64::from(ic.decisions_window_days))).format("%Y-%m-%d").to_string();
@@ -958,19 +987,27 @@ impl Retriever {
 
         // Keputusan hanya dari episode proyek ini, terbaru dulu; dengan `task`, yang paling
         // mirip tugas dulu (urut stabil: seri tetap terbaru dulu).
-        let mut decisions: Vec<Decision> = Vec::new();
-        for ep in &own {
-            for d in &ep.decisions {
-                if !decisions.iter().any(|x| x.situation == d.situation && x.action == d.action) {
-                    decisions.push(d.clone());
+        // Diagnosis ("Mengidentifikasi bahwa ...") dan usulan bukan keputusan; keputusan yang hampir
+        // sama (masalah 38 GB pernah muncul 4x dengan redaksi berbeda) cukup sekali, yang terbaru.
+        let mut by_date: Vec<&Episode> = own.iter().collect();
+        by_date.sort_by_key(|e| std::cmp::Reverse(episode_day(e)));
+        let mut dated: Vec<DatedDecision> = Vec::new();
+        for ep in by_date {
+            for d in ep.decisions.iter().filter(|d| !d.is_diagnosis() && !d.is_proposal()) {
+                if dated.iter().any(|x| near_duplicate_decision(&x.decision, d)) {
+                    continue;
                 }
+                dated.push(DatedDecision { decision: d.clone(), episode: ep.id.clone(), date: episode_day(ep) });
             }
         }
         if let Some(t) = task {
-            let score = |d: &Decision| memory_core::text::semantic_text_similarity(t, &format!("{} {}", d.situation, d.action));
-            decisions.sort_by(|a, b| score(b).total_cmp(&score(a)));
+            let score = |d: &DatedDecision| {
+                memory_core::text::semantic_text_similarity(t, &format!("{} {}", d.decision.situation, d.decision.action))
+            };
+            dated.sort_by(|a, b| score(b).total_cmp(&score(a)));
         }
-        decisions.truncate(15);
+        dated.truncate(15);
+        let decisions: Vec<Decision> = dated.iter().map(|d| d.decision.clone()).collect();
 
         // Bila ada `task`, prioritaskan pelajaran (`lessons`) yang paling relevan secara semantik dengan tugas.
         if let Some(t) = task {
@@ -1159,10 +1196,62 @@ impl Retriever {
             let listed: Vec<&str> = stale_files.iter().take(6).map(String::as_str).collect();
             push(&format!("Catatan: berkas di memori lama yang sudah tidak ada di disk: {}", listed.join(", ")), &mut ctx);
         }
+        // Status terkini: versi, working tree, dan sesi terakhir + langkah berikutnya. Tanpa ini agent
+        // harus merakitnya sendiri dari git log dan recall di setiap awal sesi.
+        {
+            let mut lines: Vec<String> = Vec::new();
+            let mut head: Vec<String> = Vec::new();
+            if let Some(v) = repo_root.as_deref().and_then(memory_core::project::detect_manifest_version) {
+                head.push(format!("versi manifest {v}"));
+            }
+            if let Some(n) = repo_root.as_deref().and_then(memory_core::project::git_dirty_count) {
+                head.push(if n == 0 { "working tree bersih".to_string() } else { format!("{n} berkas belum di-commit") });
+            }
+            if !head.is_empty() {
+                lines.push(format!("- {}", head.join(" | ")));
+            }
+            let newest_summary =
+                own.iter().filter(|e| e.obs_type.as_deref() == Some("session_summary")).max_by(|a, b| a.created_at.cmp(&b.created_at));
+            if let Some(e) = newest_summary {
+                let next = e.text.lines().find_map(|l| l.strip_prefix("Langkah berikut:")).map(str::trim).filter(|t| !t.is_empty());
+                lines.push(format!(
+                    "- Sesi terakhir [{}]: {} ep:{}",
+                    memory_core::time::local_day(&e.created_at),
+                    truncate_chars(&e.title, 120),
+                    e.id
+                ));
+                if let Some(n) = next {
+                    lines.push(format!("- Langkah berikutnya (dari sesi itu): {}", truncate_chars(n, 300)));
+                }
+            }
+            if let Some(e) = own.iter().max_by(|a, b| a.created_at.cmp(&b.created_at))
+                && newest_summary.is_none_or(|s| s.id != e.id && s.created_at < e.created_at)
+            {
+                lines.push(format!(
+                    "- Catatan terbaru [{}]: {} ep:{}",
+                    memory_core::time::local_day(&e.created_at),
+                    truncate_chars(&e.title, 120),
+                    e.id
+                ));
+            }
+            if !lines.is_empty() {
+                push("\n## Status terkini", &mut ctx);
+                for l in lines {
+                    if !push(&l, &mut ctx) {
+                        break;
+                    }
+                }
+            }
+        }
+        // Jatah per bagian: tanpa batas, bagian awal (pelajaran, fakta, keputusan) menghabiskan anggaran
+        // dan indeks sesi + prinsip tidak pernah tampil. Sisa yang tidak terpakai mengalir ke bagian berikutnya.
+        let section_end = |share_pct: usize, ctx: &String| crate::approx_tokens(ctx) + own_budget * share_pct / 100;
         if !lessons.is_empty() {
+            let cap = section_end(20, &ctx);
             push("\n## Konvensi & jebakan proyek (berulang; koreksi: curate_lesson(id))", &mut ctx);
             for l in dedup_lessons(lessons.iter()) {
-                if !push(&lesson_line(l), &mut ctx) {
+                let line = lesson_line(l);
+                if crate::approx_tokens(&ctx) + crate::approx_tokens(&line) > cap || !push(&line, &mut ctx) {
                     break;
                 }
                 refs.lessons.push(l.id.clone());
@@ -1170,34 +1259,35 @@ impl Retriever {
         }
         let fact_line = |f: &FactView| {
             let cite = f.evidence.first().map(|e| format!(" [ep:{e}]")).unwrap_or_default();
-            format!("- [{}] {} f:{}{cite}", if f.category.is_empty() { "umum" } else { &f.category }, f.statement, f.id)
+            format!(
+                "- [{}] {} f:{}{cite}{}",
+                if f.category.is_empty() { "umum" } else { &f.category },
+                f.statement,
+                f.id,
+                freshness_note(f, &today)
+            )
         };
         let shown_actor: Vec<&FactView> = actor_facts.iter().filter(|f| !crate::is_event_fact(&f.category)).take(25).collect();
         let shown_object: Vec<&FactView> = object_facts.iter().filter(|f| !crate::is_event_fact(&f.category)).collect();
         if !shown_actor.is_empty() || !shown_object.is_empty() {
-            push("\n## Fakta & arsitektur aktif (berlaku sekarang; fakta salah: compact(fact_rejections=[id]))", &mut ctx);
+            let cap = section_end(25, &ctx);
+            let fits = |line: &str, ctx: &String| crate::approx_tokens(ctx) + crate::approx_tokens(line) <= cap;
+            push("\n## Fakta & arsitektur aktif (berlaku sekarang; salah/usang: feedback(id, verdict))", &mut ctx);
             for f in &shown_actor {
-                if !push(&fact_line(f), &mut ctx) {
+                let line = fact_line(f);
+                if !fits(&line, &ctx) || !push(&line, &mut ctx) {
                     break;
                 }
                 refs.facts.push(f.id.clone());
             }
-            if !shown_object.is_empty() {
+            if !shown_object.is_empty() && fits("### Disebut oleh entitas/proyek lain", &ctx) {
                 push("### Disebut oleh entitas/proyek lain", &mut ctx);
                 for f in &shown_object {
-                    if !push(&fact_line(f), &mut ctx) {
+                    let line = fact_line(f);
+                    if !fits(&line, &ctx) || !push(&line, &mut ctx) {
                         break;
                     }
                     refs.facts.push(f.id.clone());
-                }
-            }
-        }
-        if !decisions.is_empty() {
-            push("\n## Keputusan teknis & penyelesaian masalah", &mut ctx);
-            for d in decisions.iter() {
-                let reason = d.reason.as_deref().filter(|r| !r.is_empty()).map(|r| format!(" (alasan: {r})")).unwrap_or_default();
-                if !push(&format!("- {} -> {}{}", d.situation, d.action, reason), &mut ctx) {
-                    break;
                 }
             }
         }
@@ -1234,6 +1324,29 @@ impl Retriever {
                         break 'sections;
                     }
                     refs.episodes.push(r.id);
+                }
+            }
+        }
+        if !dated.is_empty() {
+            push("\n## Keputusan teknis (terbaru dulu; detail: get_episodes)", &mut ctx);
+            for d in &dated {
+                let x = &d.decision;
+                let reason = x
+                    .reason
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .map(|r| format!(" (alasan: {})", truncate_chars(r, 160)))
+                    .unwrap_or_default();
+                let line = format!(
+                    "- [{}] {} -> {}{} ep:{}",
+                    d.date,
+                    truncate_chars(&x.situation, 200),
+                    truncate_chars(&x.action, 240),
+                    reason,
+                    d.episode
+                );
+                if !push(&line, &mut ctx) {
+                    break;
                 }
             }
         }
@@ -1387,5 +1500,49 @@ mod principle_filter_tests {
         let kept = filter_principle_scores(vec![("kuat", 0.60, 0), ("tertinggal", 0.50, 3)], 0.45);
         assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec!["kuat"]);
         assert!(filter_principle_scores::<&str>(vec![("lemah", 0.30, 5)], 0.45).is_empty());
+    }
+}
+
+/// Keputusan beserta episode & tanggal asalnya (untuk urutan, sitasi, dan dedup).
+struct DatedDecision {
+    decision: Decision,
+    episode: String,
+    date: String,
+}
+
+/// Tanggal kejadian episode (ISO) untuk pengurutan: waktu cerita, lalu tanggal rekam, lalu dibuat.
+fn episode_day(e: &Episode) -> String {
+    e.time_start
+        .clone()
+        .filter(|d| d.len() >= 10)
+        .or_else(|| (!e.observed_at.is_empty()).then(|| e.observed_at.chars().take(10).collect()))
+        .unwrap_or_else(|| memory_core::time::local_day(&e.created_at))
+}
+
+/// Dua keputusan tentang masalah yang sama: token situasi (tanpa stopword) beririsan ≥ 50%.
+fn near_duplicate_decision(a: &Decision, b: &Decision) -> bool {
+    if a.situation == b.situation && a.action == b.action {
+        return true;
+    }
+    let ta = memory_core::text::content_tokens(&a.situation);
+    let tb = memory_core::text::content_tokens(&b.situation);
+    let small = ta.len().min(tb.len());
+    small >= 3 && ta.intersection(&tb).count() * 2 >= small
+}
+
+/// Fakta yang belum pernah dicek dan berumur lebih dari ini diberi catatan umur.
+const UNVERIFIED_NOTE_DAYS: i64 = 30;
+
+/// Catatan kesegaran fakta untuk agent: " (dicek 2026-12-10)" bila pernah dipastikan lewat
+/// `feedback` useful, " (belum dicek, 45 hari)" bila sudah lama tidak dikonfirmasi; kosong selain itu.
+pub fn freshness_note(f: &FactView, today: &str) -> String {
+    if let Some(v) = f.verified_at.as_deref().filter(|v| !v.is_empty()) {
+        return format!(" (dicek {v})");
+    }
+    let parse = |s: &str| chrono::NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok();
+    let since = f.valid_from.as_deref().and_then(parse).or_else(|| parse(&f.observed_at));
+    match (since, parse(today)) {
+        (Some(d), Some(t)) if (t - d).num_days() > UNVERIFIED_NOTE_DAYS => format!(" (belum dicek, {} hari)", (t - d).num_days()),
+        _ => String::new(),
     }
 }

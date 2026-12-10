@@ -194,6 +194,14 @@ enum Cmd {
         #[arg(long)]
         apply: bool,
     },
+    /// Terapkan aturan baru ke data lama (bawaan: pratinjau): tutup fakta versi lama & masalah yang
+    /// sudah diselesaikan, dan hitung ulang `retell_count` yang menggelembung. Jalankan `engram backup`
+    /// sebelum `--apply`.
+    Repair {
+        /// Tulis perubahan (tanpa ini hanya laporan).
+        #[arg(long)]
+        apply: bool,
+    },
     /// Distilasi prinsip & disposisi.
     Distill,
     /// Bangun profil gaya tutur.
@@ -437,7 +445,10 @@ enum RepoCmd {
 
 /// Token GitHub dari `gh auth token` (untuk `engram repo join --github`).
 fn gh_token() -> Result<String> {
-    let out = std::process::Command::new("gh").args(["auth", "token"]).output().context("`gh` (GitHub CLI) tidak ditemukan; pasang lalu `gh auth login`")?;
+    let out = std::process::Command::new("gh")
+        .args(["auth", "token"])
+        .output()
+        .context("`gh` (GitHub CLI) tidak ditemukan; pasang lalu `gh auth login`")?;
     let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
     anyhow::ensure!(out.status.success() && !t.is_empty(), "`gh auth token` gagal; jalankan `gh auth login`");
     Ok(t)
@@ -449,7 +460,9 @@ impl RepoCmd {
         use serde_json::json;
         Ok(match self {
             RepoCmd::Init { path, project, hub } => (path, project.as_deref(), json!({"action": "init", "hub": hub})),
-            RepoCmd::Join { path, github } => (path, None, json!({"action": "join", "github_token": if *github { Some(gh_token()?) } else { None }})),
+            RepoCmd::Join { path, github } => {
+                (path, None, json!({"action": "join", "github_token": if *github { Some(gh_token()?) } else { None }}))
+            }
             RepoCmd::Push { path, full, dry_run } => (path, None, json!({"action": "push", "full": full, "dry_run": dry_run})),
             RepoCmd::Pull { path } => (path, None, json!({"action": "pull"})),
             RepoCmd::Status { path, project } => (path, project.as_deref(), json!({"action": "status"})),
@@ -472,7 +485,9 @@ async fn repo_direct(rt: &Runtime, subject: &str, cmd: &RepoCmd) -> Result<serde
 
 fn repo_human(cmd: &RepoCmd, v: &serde_json::Value) -> String {
     use serde_json::Value;
-    let list = |v: &Value, k: &str| v[k].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default();
+    let list = |v: &Value, k: &str| {
+        v[k].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>()).unwrap_or_default()
+    };
     let warnings = |v: &Value| list(v, "warnings").iter().map(|w| format!("\nperingatan: {w}")).collect::<String>();
     let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
     let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
@@ -495,7 +510,12 @@ fn repo_human(cmd: &RepoCmd, v: &serde_json::Value) -> String {
     let sync_line = |v: &Value| {
         let mut out = Vec::new();
         if n(v, "pushed") + n(v, "withdrawn") > 0 || matches!(cmd, RepoCmd::Push { .. }) {
-            out.push(format!("Dikirim ke hub: {} record ({} dicabut, {} tidak berubah).", n(v, "pushed"), n(v, "withdrawn"), n(v, "unchanged")));
+            out.push(format!(
+                "Dikirim ke hub: {} record ({} dicabut, {} tidak berubah).",
+                n(v, "pushed"),
+                n(v, "withdrawn"),
+                n(v, "unchanged")
+            ));
         }
         if !v["import"].is_null() {
             out.push(import_line(&v["import"]));
@@ -511,17 +531,27 @@ fn repo_human(cmd: &RepoCmd, v: &serde_json::Value) -> String {
     match cmd {
         RepoCmd::Push { dry_run: true, .. } => {
             let mut lines = list(v, "preview").into_iter().map(|p| format!("  {p}")).collect::<Vec<_>>();
-            lines.push(format!("Uji coba: {} record akan dikirim, {} dicabut (tidak ada yang dikirim).", n(v, "pushed"), n(v, "withdrawn")));
+            lines.push(format!(
+                "Uji coba: {} record akan dikirim, {} dicabut (tidak ada yang dikirim).",
+                n(v, "pushed"),
+                n(v, "withdrawn")
+            ));
             lines.join("\n")
         }
-        RepoCmd::Init { .. } | RepoCmd::Migrate { .. } => format!("Repo {} terhubung ke hub {} (proyek {}).\n{}", s(v, "root"), s(v, "hub"), s(v, "project"), sync_line(v)),
+        RepoCmd::Init { .. } | RepoCmd::Migrate { .. } => {
+            format!("Repo {} terhubung ke hub {} (proyek {}).\n{}", s(v, "root"), s(v, "hub"), s(v, "project"), sync_line(v))
+        }
         RepoCmd::Join { .. } | RepoCmd::Push { .. } | RepoCmd::Pull { .. } | RepoCmd::RotateKey { .. } => sync_line(v),
         RepoCmd::Disconnect { .. } => "Sinkronisasi hub repo ini dihentikan di vault ini.".into(),
         RepoCmd::Import { .. } => import_line(v),
         RepoCmd::Export { .. } => format!("Bundel lama ditulis ke {} (tidak disarankan; pakai `engram repo push`).", s(v, "dir")),
         RepoCmd::Hooks { .. } => {
             let removed = list(v, "removed");
-            if removed.is_empty() { "Git hook tidak dipakai lagi; memori tim lewat hub.".into() } else { format!("Hook git dicabut: {}", removed.join(", ")) }
+            if removed.is_empty() {
+                "Git hook tidak dipakai lagi; memori tim lewat hub.".into()
+            } else {
+                format!("Hook git dicabut: {}", removed.join(", "))
+            }
         }
         RepoCmd::Status { .. } => {
             let mut out = vec![format!("Repo: {} (proyek {})", s(v, "root"), s(v, "project"))];
@@ -538,7 +568,14 @@ fn repo_human(cmd: &RepoCmd, v: &serde_json::Value) -> String {
             if v["logged_in"] == false {
                 out.push("Belum login ke hub: `engram login --hub <url>`".into());
             }
-            out.push(format!("Push terakhir: {}; pull terakhir: {}; cursor {}; {} record dikirim; {} record rekan tergabung", v["last_push_at"].as_str().unwrap_or("-"), v["last_pull_at"].as_str().unwrap_or("-"), n(v, "cursor"), n(v, "pushed"), n(v, "imported")));
+            out.push(format!(
+                "Push terakhir: {}; pull terakhir: {}; cursor {}; {} record dikirim; {} record rekan tergabung",
+                v["last_push_at"].as_str().unwrap_or("-"),
+                v["last_pull_at"].as_str().unwrap_or("-"),
+                n(v, "cursor"),
+                n(v, "pushed"),
+                n(v, "imported")
+            ));
             if v["enabled"] == false {
                 out.push("Otomatisasi dimatikan di memory.toml ([repo_share] enabled = false).".into());
             }
@@ -736,9 +773,10 @@ fn load_config(path: &Path) -> Result<MemoryConfig> {
     let s = std::fs::read_to_string(path).with_context(|| format!("membaca {}", path.display()))?;
     let mut cfg = MemoryConfig::from_toml(&s).with_context(|| format!("format {}", path.display()))?;
     if cfg.vault.path.is_relative()
-        && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            cfg.vault.path = dir.join(&cfg.vault.path);
-        }
+        && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+    {
+        cfg.vault.path = dir.join(&cfg.vault.path);
+    }
     Ok(cfg)
 }
 
@@ -809,7 +847,10 @@ async fn background(rt: &Runtime, stop: &tokio::sync::watch::Receiver<bool>, inb
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,surrealdb=warn,surrealdb_core=warn,surrealdb_core::kvs::tasks=off".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,surrealdb=warn,surrealdb_core=warn,surrealdb_core::kvs::tasks=off".into()),
+        )
         .init();
     let cli = Cli::parse();
 
@@ -832,7 +873,9 @@ async fn main() -> Result<()> {
     }
     // Perintah akun hub tidak membuka vault (aman dijalankan saat server/desktop berjalan).
     match &cli.cmd {
-        Cmd::Login { hub, provider, no_browser } => return hub_cmd::login(&cli.config, hub.as_deref(), provider, *no_browser, cli.json).await,
+        Cmd::Login { hub, provider, no_browser } => {
+            return hub_cmd::login(&cli.config, hub.as_deref(), provider, *no_browser, cli.json).await;
+        }
         Cmd::Logout => return hub_cmd::logout(cli.json).await,
         Cmd::Whoami => return hub_cmd::whoami(cli.json).await,
         Cmd::Health { url } => return hub_cmd::health(url).await,
@@ -840,9 +883,15 @@ async fn main() -> Result<()> {
     }
     // Perintah sesi agent memakai API: server yang berjalan, atau vault dibuka di proses ini.
     let cli = match cli {
-        Cli { cmd: Cmd::Sessions { cmd }, config, subject, json } => return agent_cmd::sessions(&config, subject.as_deref(), json, cmd).await,
-        Cli { cmd: Cmd::Lessons { cmd }, config, subject, json } => return agent_cmd::lessons(&config, subject.as_deref(), json, cmd).await,
-        Cli { cmd: Cmd::Handoff { cmd }, config, subject, json } => return agent_cmd::handoff(&config, subject.as_deref(), json, cmd).await,
+        Cli { cmd: Cmd::Sessions { cmd }, config, subject, json } => {
+            return agent_cmd::sessions(&config, subject.as_deref(), json, cmd).await;
+        }
+        Cli { cmd: Cmd::Lessons { cmd }, config, subject, json } => {
+            return agent_cmd::lessons(&config, subject.as_deref(), json, cmd).await;
+        }
+        Cli { cmd: Cmd::Handoff { cmd }, config, subject, json } => {
+            return agent_cmd::handoff(&config, subject.as_deref(), json, cmd).await;
+        }
         Cli { cmd: Cmd::Skills { cmd }, json, .. } => return agent_cmd::skills_cmd(json, cmd),
         other => other,
     };
@@ -906,7 +955,12 @@ async fn main() -> Result<()> {
                 print(cli.json, &rep, || {
                     format!(
                         "Database: {:.0} MB -> {:.0} MB\nEkspor: {:.0} MB -> {:.0} MB ({} folder lama dihapus)\nSelesai dalam {} detik.",
-                        mb("db_before_bytes"), mb("db_after_bytes"), mb("exports_before_bytes"), mb("exports_after_bytes"), removed, rep["secs"]
+                        mb("db_before_bytes"),
+                        mb("db_after_bytes"),
+                        mb("exports_before_bytes"),
+                        mb("exports_after_bytes"),
+                        removed,
+                        rep["secs"]
                     )
                 });
                 Ok(())
@@ -920,7 +974,10 @@ async fn main() -> Result<()> {
                         rep.restore.rows,
                         rep.restore.source_files,
                         rep.restore.reembedded,
-                        rep.archived_legacy_db.as_ref().map(|p| format!("\nDatabase RocksDB lama diarsipkan di {} (hapus bila semuanya berjalan baik).", p.display())).unwrap_or_default()
+                        rep.archived_legacy_db
+                            .as_ref()
+                            .map(|p| format!("\nDatabase RocksDB lama diarsipkan di {} (hapus bila semuanya berjalan baik).", p.display()))
+                            .unwrap_or_default()
                     )
                 });
                 Ok(())
@@ -931,7 +988,9 @@ async fn main() -> Result<()> {
         let cfg = load_config(&cli.config)?;
         return match cmd {
             None => bench::speed::run(&cfg, *episodes, *queries, index, dir.clone()).await,
-            Some(BenchCmd::Eval { path, out, refresh }) => bench::eval::run(&cfg, &bench::gold::discover(path)?, *refresh, out.as_deref(), cli.json).await,
+            Some(BenchCmd::Eval { path, out, refresh }) => {
+                bench::eval::run(&cfg, &bench::gold::discover(path)?, *refresh, out.as_deref(), cli.json).await
+            }
             Some(BenchCmd::Tune { path, grid, max_leak, top }) => {
                 bench::tune::run(&cfg, &bench::gold::discover(path)?, grid.as_deref(), *max_leak, *top, cli.json).await
             }
@@ -948,11 +1007,27 @@ async fn main() -> Result<()> {
     let j = cli.json;
 
     match cli.cmd {
-        Cmd::Init { .. } | Cmd::Bench { .. } | Cmd::Vault { .. } | Cmd::Hook { .. } | Cmd::Login { .. } | Cmd::Logout | Cmd::Whoami | Cmd::Health { .. } | Cmd::Sessions { .. } | Cmd::Lessons { .. } | Cmd::Handoff { .. } | Cmd::Skills { .. } => unreachable!(),
+        Cmd::Init { .. }
+        | Cmd::Bench { .. }
+        | Cmd::Vault { .. }
+        | Cmd::Hook { .. }
+        | Cmd::Login { .. }
+        | Cmd::Logout
+        | Cmd::Whoami
+        | Cmd::Health { .. }
+        | Cmd::Sessions { .. }
+        | Cmd::Lessons { .. }
+        | Cmd::Handoff { .. }
+        | Cmd::Skills { .. } => unreachable!(),
         Cmd::Subject { cmd } => match cmd {
             SubjectCmd::List => {
                 let subs = rt.store.list_subjects().await?;
-                print(j, &subs, || subs.iter().map(|s| format!("{}\t{}\t{}", s.id, s.name, s.anchors.birth.map(|b| b.to_string()).unwrap_or_default())).collect::<Vec<_>>().join("\n"));
+                print(j, &subs, || {
+                    subs.iter()
+                        .map(|s| format!("{}\t{}\t{}", s.id, s.name, s.anchors.birth.map(|b| b.to_string()).unwrap_or_default()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
             }
             SubjectCmd::Add { id, name, birth } => {
                 let mut s = rt.pipeline.ensure_subject(&id, Some(&name)).await?;
@@ -984,7 +1059,14 @@ async fn main() -> Result<()> {
                 None => None,
             };
             let sum = importer(&rt).import_paths(&subject, &paths, &label, hint).await?;
-            eprintln!("{} berkas -> {} dokumen: {} diantrekan, {} duplikat, {} gagal", sum.files, sum.documents, sum.queued, sum.duplicates, sum.failed.len());
+            eprintln!(
+                "{} berkas -> {} dokumen: {} diantrekan, {} duplikat, {} gagal",
+                sum.files,
+                sum.documents,
+                sum.queued,
+                sum.duplicates,
+                sum.failed.len()
+            );
             for f in &sum.failed {
                 eprintln!("  gagal: {f}");
             }
@@ -992,7 +1074,9 @@ async fn main() -> Result<()> {
                 let n = rt.drain().await?;
                 let b = rt.store.get_batch(&sum.batch_id).await?;
                 eprintln!("{n} job dijalankan.");
-                print(j, &b, || b.as_ref().map(|b| format!("Batch {}: {}/{} selesai, {} gagal", b.id, b.done, b.total, b.failed)).unwrap_or_default());
+                print(j, &b, || {
+                    b.as_ref().map(|b| format!("Batch {}: {}/{} selesai, {} gagal", b.id, b.done, b.total, b.failed)).unwrap_or_default()
+                });
             }
         }
         Cmd::Jobs { cmd } => match cmd {
@@ -1020,7 +1104,18 @@ async fn main() -> Result<()> {
                 let jobs = rt.store.list_jobs(st, 100).await?;
                 print(j, &jobs, || {
                     jobs.iter()
-                        .map(|x| format!("{}\t{}\t{:?}\t{}/{} {}\t{}", x.id, x.kind, x.status, x.progress_done, x.progress_total, x.stage.clone().unwrap_or_default(), x.error.clone().unwrap_or_default()))
+                        .map(|x| {
+                            format!(
+                                "{}\t{}\t{:?}\t{}/{} {}\t{}",
+                                x.id,
+                                x.kind,
+                                x.status,
+                                x.progress_done,
+                                x.progress_total,
+                                x.stage.clone().unwrap_or_default(),
+                                x.error.clone().unwrap_or_default()
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("\n")
                 });
@@ -1060,7 +1155,8 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Mcp { profile } => {
-            let profile = memory_server::mcp::Profile::parse(&profile).ok_or_else(|| anyhow::anyhow!("profile tidak dikenal: {profile} (pakai 'full', 'coding', atau 'operon')"))?;
+            let profile = memory_server::mcp::Profile::parse(&profile)
+                .ok_or_else(|| anyhow::anyhow!("profile tidak dikenal: {profile} (pakai 'full', 'coding', atau 'operon')"))?;
             let stop = shutdown_signal();
             let _hs = background(&rt, &stop, false).await;
             memory_server::mcp::serve_stdio(memory_server::AppState::new(rt.clone(), importer(&rt)), profile).await?;
@@ -1083,7 +1179,12 @@ async fn main() -> Result<()> {
                         s.push_str(&format!("\n  [sekarang] {}", f.statement));
                     }
                     for f in &w.history {
-                        s.push_str(&format!("\n  [dulu {}-{}] {}", f.valid_from.as_deref().unwrap_or("?"), f.valid_to.as_deref().unwrap_or("?"), f.statement));
+                        s.push_str(&format!(
+                            "\n  [dulu {}-{}] {}",
+                            f.valid_from.as_deref().unwrap_or("?"),
+                            f.valid_to.as_deref().unwrap_or("?"),
+                            f.statement
+                        ));
                     }
                     for k in &w.kin {
                         s.push_str(&format!("\n  {}: {}", k.relation, k.name));
@@ -1094,11 +1195,22 @@ async fn main() -> Result<()> {
         }
         Cmd::Timeline { entity, phase, limit } => {
             let t = rt.retriever.timeline(&subject, entity.as_deref(), phase.as_deref(), None, None, limit).await?;
-            print(j, &t, || t.items.iter().map(|i| format!("{}\t{}\t{}", i.date.as_deref().unwrap_or("?"), i.time, i.label)).collect::<Vec<_>>().join("\n"));
+            print(j, &t, || {
+                t.items
+                    .iter()
+                    .map(|i| format!("{}\t{}\t{}", i.date.as_deref().unwrap_or("?"), i.time, i.label))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
         }
         Cmd::Principles { situation } => {
             let ps = rt.retriever.principles(&subject, situation.as_deref()).await?;
-            print(j, &ps, || ps.iter().map(|p| format!("- {} ({:.0}%, {} bukti)", p.principle.statement, p.principle.confidence * 100.0, p.evidence.len())).collect::<Vec<_>>().join("\n"));
+            print(j, &ps, || {
+                ps.iter()
+                    .map(|p| format!("- {} ({:.0}%, {} bukti)", p.principle.statement, p.principle.confidence * 100.0, p.evidence.len()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
         }
         Cmd::Review { cmd } => match cmd {
             ReviewCmd::List => {
@@ -1173,6 +1285,26 @@ async fn main() -> Result<()> {
                 s
             });
         }
+        Cmd::Repair { apply } => {
+            let r = rt.pipeline.repair_memory(&subject, apply).await?;
+            print(j, &r, || {
+                let verb = if r.dry_run { "akan" } else { "telah" };
+                let mut s = format!(
+                    "Fakta: {} dari {} fakta aktif {verb} ditutup menjadi riwayat.\nPenceritaan ulang: {} dari {} episode {verb} diturunkan hitungannya.",
+                    r.facts_closed, r.facts_scanned, r.retell_fixed, r.episodes_scanned
+                );
+                for [id, st, why] in &r.fact_samples {
+                    s.push_str(&format!("\n  f:{id}  {st}  ({why})"));
+                }
+                for [id, title, old, new] in &r.retell_samples {
+                    s.push_str(&format!("\n  ep:{id}  {title}  {old} -> {new}"));
+                }
+                if r.dry_run {
+                    s.push_str("\n(pratinjau; tambah --apply untuk menulis)");
+                }
+                s
+            });
+        }
         Cmd::Distill => {
             let r = rt.pipeline.distill(&subject).await?;
             print(j, &r, || format!("{r:?}"));
@@ -1231,10 +1363,23 @@ async fn main() -> Result<()> {
                 let proj = project.clone().or_else(|| memory_core::project::detect_project(&root).map(|p| p.name));
                 dirs.push((projects_dir.join(encoded).join("memory"), proj));
             }
-            let known: Vec<String> = rt.store.list_entities(&subject, Some(memory_core::model::EntityKind::Project), 2000, 0).await?.into_iter().map(|e| e.name).collect();
+            let known: Vec<String> = rt
+                .store
+                .list_entities(&subject, Some(memory_core::model::EntityKind::Project), 2000, 0)
+                .await?
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
             let guess = |dir: &std::path::Path| -> Option<String> {
                 let enc = dir.parent()?.file_name()?.to_string_lossy().to_lowercase();
-                known.iter().filter(|n| { let k: String = n.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect(); enc.ends_with(&format!("-{k}")) || enc == k }).max_by_key(|n| n.len()).cloned()
+                known
+                    .iter()
+                    .filter(|n| {
+                        let k: String = n.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+                        enc.ends_with(&format!("-{k}")) || enc == k
+                    })
+                    .max_by_key(|n| n.len())
+                    .cloned()
             };
             let (mut found, mut saved, mut dup) = (0u32, 0u32, 0u32);
             for (dir, proj) in dirs {
@@ -1243,12 +1388,20 @@ async fn main() -> Result<()> {
                     eprintln!("lewati (tidak ada): {}", dir.display());
                     continue;
                 };
-                let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md")).collect();
+                let mut files: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "md") && p.file_name().is_some_and(|n| n != "MEMORY.md"))
+                    .collect();
                 files.sort();
                 for f in files {
                     let raw = std::fs::read_to_string(&f)?;
                     let (fm, body) = split_frontmatter(&raw);
-                    let title = fm.get("name").cloned().filter(|t| !t.is_empty()).unwrap_or_else(|| f.file_stem().unwrap_or_default().to_string_lossy().to_string());
+                    let title = fm
+                        .get("name")
+                        .cloned()
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| f.file_stem().unwrap_or_default().to_string_lossy().to_string());
                     if body.trim().is_empty() {
                         continue;
                     }
@@ -1304,7 +1457,15 @@ async fn main() -> Result<()> {
                     }
                     let s = sync::save_settings(&rt.vault, s)?;
                     match &s.dir {
-                        Some(d) => println!("Folder sync: {}\nSync otomatis: {}", d.display(), if s.interval_minutes == 0 { "mati (manual)".to_string() } else { format!("tiap {} menit saat worker/serve berjalan", s.interval_minutes) }),
+                        Some(d) => println!(
+                            "Folder sync: {}\nSync otomatis: {}",
+                            d.display(),
+                            if s.interval_minutes == 0 {
+                                "mati (manual)".to_string()
+                            } else {
+                                format!("tiap {} menit saat worker/serve berjalan", s.interval_minutes)
+                            }
+                        ),
                         None => println!("Sinkronisasi dimatikan."),
                     }
                     if s.dir.is_some() && !sync::status(&rt).encrypted {
@@ -1337,12 +1498,23 @@ async fn main() -> Result<()> {
                             Some(d) => format!("Folder sync: {}{}", d.display(), if st.dir_ok { "" } else { " (TIDAK bisa diakses)" }),
                             None => "Sinkronisasi belum diatur. Jalankan `engram sync setup --dir <folder Google Drive>`.".into(),
                         };
-                        s.push_str(&format!("\nKomputer ini: {} | enkripsi: {} | sync terakhir: {}", st.device_name, if st.encrypted { "ya" } else { "tidak" }, st.last_sync_at.as_deref().unwrap_or("-")));
+                        s.push_str(&format!(
+                            "\nKomputer ini: {} | enkripsi: {} | sync terakhir: {}",
+                            st.device_name,
+                            if st.encrypted { "ya" } else { "tidak" },
+                            st.last_sync_at.as_deref().unwrap_or("-")
+                        ));
                         if let Some(e) = &st.last_error {
                             s.push_str(&format!("\nGalat terakhir: {e}"));
                         }
                         for d in &st.devices {
-                            s.push_str(&format!("\n  {}{}\t{} record\t{}", d.name, if d.this_device { " (ini)" } else { "" }, d.rows, d.updated_at));
+                            s.push_str(&format!(
+                                "\n  {}{}\t{} record\t{}",
+                                d.name,
+                                if d.this_device { " (ini)" } else { "" },
+                                d.rows,
+                                d.updated_at
+                            ));
                         }
                         for p in st.suggestions.iter().filter(|_| st.settings.dir.is_none()) {
                             s.push_str(&format!("\nSaran folder: {}", p.display()));
@@ -1456,7 +1628,8 @@ async fn main() -> Result<()> {
                 let edit = EntityEdit { name: Some(name), merge: apply, ..Default::default() };
                 let o = rt.pipeline.update_entity(&subject, &id, &edit).await?;
                 print(j, &o, || {
-                    let n = |e: &Option<memory_core::model::Entity>| e.as_ref().map(|x| format!("{} ({})", x.name, x.id)).unwrap_or_default();
+                    let n =
+                        |e: &Option<memory_core::model::Entity>| e.as_ref().map(|x| format!("{} ({})", x.name, x.id)).unwrap_or_default();
                     let mut s = match o.status {
                         EditStatus::MergeRequired => "[pratinjau] nama sudah dipakai; akan digabung:".to_string(),
                         EditStatus::Merged => "[selesai] digabung:".to_string(),
@@ -1464,7 +1637,14 @@ async fn main() -> Result<()> {
                         _ => "tidak ada perubahan".to_string(),
                     };
                     for r in &o.merges {
-                        s.push_str(&format!("\n  {} -> {}: {} fakta, {} kekerabatan, {} episode", n(&r.from), n(&r.into), r.facts_moved, r.kin_moved, r.episodes_moved));
+                        s.push_str(&format!(
+                            "\n  {} -> {}: {} fakta, {} kekerabatan, {} episode",
+                            n(&r.from),
+                            n(&r.into),
+                            r.facts_moved,
+                            r.kin_moved,
+                            r.episodes_moved
+                        ));
                     }
                     if o.status == EditStatus::MergeRequired {
                         s.push_str("\nJalankan ulang dengan --apply untuk menggabungkan.");
@@ -1512,7 +1692,8 @@ async fn main() -> Result<()> {
                 let req = memory_extract::curate::MergeEntitiesIn { from, into, canonical_name: canonical, dry_run: !apply, force };
                 let r = rt.pipeline.merge_entities_manual(&subject, &req).await?;
                 print(j, &r, || {
-                    let n = |e: &Option<memory_core::model::Entity>| e.as_ref().map(|x| format!("{} ({})", x.name, x.id)).unwrap_or_default();
+                    let n =
+                        |e: &Option<memory_core::model::Entity>| e.as_ref().map(|x| format!("{} ({})", x.name, x.id)).unwrap_or_default();
                     let mut s = format!(
                         "{} {} -> {}\n  fakta dipindah: {}\n  kekerabatan: {}\n  episode: {}\n  fakta kembar diserap: {}\n  metadata proyek digabung: {}",
                         if r.dry_run { "[pratinjau]" } else { "[selesai]" },
@@ -1541,7 +1722,12 @@ async fn main() -> Result<()> {
                 print(j, &r, || {
                     let mut by: std::collections::BTreeMap<(String, String, String), usize> = std::collections::BTreeMap::new();
                     for c in &r.changes {
-                        *by.entry((c.table.clone(), c.from.clone().unwrap_or_else(|| "(tanpa proyek)".into()), c.to.clone().unwrap_or_else(|| "(tanpa proyek)".into()))).or_default() += 1;
+                        *by.entry((
+                            c.table.clone(),
+                            c.from.clone().unwrap_or_else(|| "(tanpa proyek)".into()),
+                            c.to.clone().unwrap_or_else(|| "(tanpa proyek)".into()),
+                        ))
+                        .or_default() += 1;
                     }
                     let mut lines: Vec<String> = by.iter().map(|((t, f, to), n)| format!("{n:5} {t:8} {f} -> {to}")).collect();
                     lines.extend(r.tagged.iter().map(|t| format!("  tag  {t}")));
@@ -1582,7 +1768,11 @@ fn move_vault(config: &Path, cfg: &MemoryConfig, to: &Path) -> Result<()> {
     if plan.use_existing {
         println!("memory.toml sekarang memakai vault yang sudah ada di {}", plan.target.display());
     } else {
-        println!("{files} berkas disalin ke {}.\nVault lama di {} tidak dihapus; hapus bila semuanya sudah berjalan baik.", plan.target.display(), cfg.vault.path.display());
+        println!(
+            "{files} berkas disalin ke {}.\nVault lama di {} tidak dihapus; hapus bila semuanya sudah berjalan baik.",
+            plan.target.display(),
+            cfg.vault.path.display()
+        );
     }
     Ok(())
 }
@@ -1594,7 +1784,14 @@ async fn smoke(rt: &Runtime) -> Result<()> {
     for role in [ModelRole::Light, ModelRole::Extract] {
         let t = std::time::Instant::now();
         let r = llm
-            .chat(ChatRequest { role, messages: vec![Message::user("Jawab satu kata: ibu kota Jawa Tengah?")], json_schema: None, temperature: Some(0.0), max_tokens: Some(20), task: "smoke".into() })
+            .chat(ChatRequest {
+                role,
+                messages: vec![Message::user("Jawab satu kata: ibu kota Jawa Tengah?")],
+                json_schema: None,
+                temperature: Some(0.0),
+                max_tokens: Some(20),
+                task: "smoke".into(),
+            })
             .await;
         match r {
             Ok(s) => println!("  {role:?}: OK {} ms -> {}", t.elapsed().as_millis(), s.trim().chars().take(60).collect::<String>()),
@@ -1613,7 +1810,8 @@ async fn smoke(rt: &Runtime) -> Result<()> {
 mod tests {
     #[test]
     fn frontmatter_split() {
-        let (fm, body) = super::split_frontmatter("---\nname: disk-space\ndescription: \"disk nearly full\"\ntype: project\n---\n\nIsi catatan.");
+        let (fm, body) =
+            super::split_frontmatter("---\nname: disk-space\ndescription: \"disk nearly full\"\ntype: project\n---\n\nIsi catatan.");
         assert_eq!(fm.get("name").map(String::as_str), Some("disk-space"));
         assert_eq!(fm.get("description").map(String::as_str), Some("disk nearly full"));
         assert_eq!(body.trim(), "Isi catatan.");

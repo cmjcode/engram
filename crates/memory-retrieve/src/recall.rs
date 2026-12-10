@@ -73,6 +73,9 @@ pub struct EpisodeHit {
     #[serde(default)]
     pub obs_type: Option<String>,
     pub retell_count: u32,
+    /// Perkiraan token bila episode ini diambil penuh dengan `get_episodes`.
+    #[serde(default)]
+    pub approx_tokens: usize,
     pub score: f32,
     /// Jalur yang menemukan: vector, fulltext, graph, project.
     pub via: Vec<String>,
@@ -88,6 +91,12 @@ pub struct FactView {
     pub valid_to: Option<String>,
     /// Berlaku pada titik acuan (sekarang atau as_of).
     pub current: bool,
+    /// Kapan terakhir dipastikan benar (`feedback` useful), bila pernah.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    /// Tanggal fakta direkam (ISO), untuk menilai umur fakta yang belum pernah dicek.
+    #[serde(default)]
+    pub observed_at: String,
     pub status: FactStatus,
     pub confidence: f32,
     pub time: String,
@@ -134,6 +143,43 @@ pub fn episode_in_window(e: &Episode, from: Option<&str>, to: Option<&str>) -> b
     starts_ok && ends_ok
 }
 
+/// Query yang menanyakan hal terbaru ("sesi terakhir", "kemarin", "latest changes").
+pub fn has_recency_intent(query: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "terakhir",
+        "terbaru",
+        "kemarin",
+        "barusan",
+        "tadi",
+        "baru-baru",
+        "belakangan",
+        "latest",
+        "recent",
+        "recently",
+        "last",
+        "yesterday",
+    ];
+    let n = normalize(query);
+    n.split_whitespace().any(|w| WORDS.contains(&w)) || n.contains("hari ini") || n.contains("minggu ini") || n.contains("this week")
+}
+
+/// Tanggal episode untuk kebaruan: tanggal rekam, lalu tanggal dibuat (lokal).
+fn episode_day_of(e: &Episode) -> String {
+    if !e.observed_at.is_empty() { e.observed_at.chars().take(10).collect() } else { memory_core::time::local_day(&e.created_at) }
+}
+
+/// Pengali kebaruan: ×2 untuk hari ini, ~×1,5 seminggu lalu, mendekati ×1 sebulan lalu.
+pub fn recency_boost(day: &str, reference: &str) -> f32 {
+    let parse = |s: &str| chrono::NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok();
+    match (parse(day), parse(reference)) {
+        (Some(d), Some(r)) => {
+            let age = (r - d).num_days().max(0) as f32;
+            1.0 + (-age / 10.0).exp()
+        }
+        _ => 1.0,
+    }
+}
+
 pub fn fact_view(f: &Fact, entity_name: &str, reference: &str) -> FactView {
     FactView {
         id: f.id.clone(),
@@ -142,12 +188,18 @@ pub fn fact_view(f: &Fact, entity_name: &str, reference: &str) -> FactView {
         category: f.category.clone(),
         valid_from: f.valid_from.clone(),
         valid_to: f.valid_to.clone(),
-        current: f.status == FactStatus::Active && f.valid_at(reference),
+        // Fakta yang sudah punya `valid_to` tidak lagi "berlaku" pada hari berakhirnya: keadaan sesaat
+        // (mis. bug yang diperbaiki di hari yang sama, valid_from = valid_to) tidak boleh tampil sebagai kini.
+        current: f.status == FactStatus::Active
+            && f.valid_from.as_deref().is_none_or(|v| v <= reference)
+            && f.valid_to.as_deref().is_none_or(|t| t > reference),
         status: f.status,
         confidence: f.confidence,
         time: f.time.label(),
         evidence: f.evidence.iter().map(|e| e.episode_id.clone()).collect(),
         superseded_by: f.superseded_by.clone(),
+        verified_at: f.verified_at.clone(),
+        observed_at: f.observed_at.chars().take(10).collect(),
     }
 }
 
@@ -202,7 +254,7 @@ impl Retriever {
     pub async fn recall(&self, q: &RecallQuery) -> Result<RecallResult> {
         let rc = &self.cfg.retrieval;
         let limit = q.limit.unwrap_or(rc.top_k).clamp(1, 50);
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let today = memory_core::time::today_iso();
         let reference = q.as_of.clone().unwrap_or(today);
         let to = match (&q.to, &q.as_of) {
             (Some(t), Some(a)) => Some(t.clone().min(a.clone())),
@@ -217,6 +269,7 @@ impl Retriever {
         };
         let index = self.store.vector_index();
         let want_project = q.project.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let recent_intent = q.as_of.is_none() && has_recency_intent(&q.query);
 
         // 1. Kandidat episode & entitas dari tiga jalur secara paralel.
         let v_fut = async {
@@ -396,6 +449,9 @@ impl Retriever {
             let meta_text = format!("{} {} {}", e.title, e.summary, e.concepts.join(" "));
             let align_bonus = 0.25 * semantic_text_similarity(&q.query, &meta_text);
             let rerank_mult = consensus_boost * (1.0 + sym_bonus + align_bonus);
+            // Niat waktu ("sesi terakhir", "kemarin", "latest"): episode baru naik tajam,
+            // tanpa ini episode 2026-11-02 mengalahkan episode hari ini untuk "perbaikan terakhir".
+            let recency_mult = if recent_intent { recency_boost(&episode_day_of(e), &reference) } else { 1.0 };
 
             hits.push(EpisodeHit {
                 id: e.id.clone(),
@@ -408,7 +464,13 @@ impl Retriever {
                 project: e.project.clone(),
                 obs_type: e.obs_type.clone(),
                 retell_count: e.retell_count,
-                score: *score * (1.0 + 0.05 * e.retell_count.min(10) as f32) * (0.75 + 0.5 * e.importance) * proj_boost * rerank_mult,
+                approx_tokens: e.approx_tokens(),
+                score: *score
+                    * (1.0 + 0.05 * e.retell_count.min(10) as f32)
+                    * (0.75 + 0.5 * e.importance)
+                    * proj_boost
+                    * rerank_mult
+                    * recency_mult,
                 via,
             });
         }
@@ -545,7 +607,9 @@ impl Retriever {
                 .collect();
             if !all.is_empty() {
                 if let Some(qv) = &qvec
-                    && let Ok(vecs) = self.embed_cached(&all.iter().map(|p| p.statement.clone()).collect::<Vec<_>>()).await
+                    && let Ok(vecs) = self
+                        .embed_cached(&all.iter().map(|p| memory_core::text::principle_core(&p.statement).to_string()).collect::<Vec<_>>())
+                        .await
                 {
                     let scored: Vec<(Principle, f32, usize)> = all
                         .into_iter()
@@ -555,6 +619,9 @@ impl Retriever {
                             (p, cosine(&v, qv), hits)
                         })
                         .collect();
+                    // Di recall prinsip hanya pelengkap: wajib ada token topik yang sama dengan query.
+                    // Tanpa itu, query "perbaikan engram sesi terakhir" memunculkan prinsip "sistem stok".
+                    let scored: Vec<(Principle, f32, usize)> = scored.into_iter().filter(|(_, _, hits)| *hits > 0).collect();
                     let kept = crate::tools::filter_principle_scores(scored, rc.principle_min_relevance);
                     principles = kept.into_iter().take(MAX_PRINCIPLES).map(|(p, _)| p).collect();
                 } else {

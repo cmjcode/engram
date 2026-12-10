@@ -19,6 +19,7 @@ pub mod llm_types;
 pub mod process;
 pub mod prompts;
 pub mod reconcile;
+pub mod repair;
 pub mod resolve;
 pub mod review;
 pub mod segment;
@@ -135,7 +136,7 @@ pub fn det_id(parts: &[&str]) -> String {
 }
 
 pub fn today_iso() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    memory_core::time::today_iso()
 }
 
 #[cfg(test)]

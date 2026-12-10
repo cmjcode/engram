@@ -79,7 +79,7 @@ fn render(p: &Parts<'_>, plan: Plan) -> String {
     if plan.sessions > 0 && !p.summaries.is_empty() {
         out.push_str("\n## Sesi terakhir\n");
         for e in p.summaries.iter().take(plan.sessions) {
-            let date = e.created_at.chars().take(10).collect::<String>();
+            let date = memory_core::time::local_day(&e.created_at);
             out.push_str(&format!("- ep:{} | {date} | {}\n", e.id, if e.title.is_empty() { "(ringkasan sesi)" } else { &e.title }));
             if plan.session_excerpt > 0 {
                 for line in truncate_chars(&e.text, plan.session_excerpt).lines().filter(|l| !l.trim().is_empty()) {
@@ -252,7 +252,7 @@ impl Retriever {
         {
             // Hanya fakta dengan pelaku = proyek ini, tanpa kembar; fakta di mana proyek hanya
             // objek ("X terintegrasi dengan proyek ini") tidak masuk konteks awal sesi.
-            let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            let today = memory_core::time::today_iso();
             let (actor, _) = crate::arrange_project_facts(w.current_facts, |f| f.entity.eq_ignore_ascii_case(&ent.name), &today);
             facts = actor.into_iter().filter(|f| !is_event_fact(&f.category)).take(12).collect();
         }
@@ -349,14 +349,7 @@ impl Retriever {
             let changed = if e.files_modified.iter().any(|f| path.ends_with(f.as_str()) || f.ends_with(path)) { " [diubah]" } else { "" };
             out.push_str(&format!(
                 "{}{changed}\n",
-                index_line(
-                    &e.id,
-                    &e.created_at.chars().take(10).collect::<String>(),
-                    e.obs_type.as_deref(),
-                    None,
-                    &e.title,
-                    e.approx_tokens()
-                )
+                index_line(&e.id, &memory_core::time::local_day(&e.created_at), e.obs_type.as_deref(), None, &e.title, e.approx_tokens())
             ));
         }
         Ok(Some(crate::fit_text(&out, max_chars.clamp(300, 10_000))))

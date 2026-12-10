@@ -353,6 +353,7 @@ async fn compact_rolls_up_episodes_and_compacts_facts_non_destructively() {
         superseded_by: None,
         supersedes: None,
         created_at: "2026-02-01T00:00:00Z".into(),
+        verified_at: None,
     };
     let f_dup = Fact {
         id: "f_dup".into(),
@@ -387,6 +388,7 @@ async fn compact_rolls_up_episodes_and_compacts_facts_non_destructively() {
                 }],
                 fact_rejections: vec!["f_noise".into()],
                 review_decisions: vec![],
+                principle_merges: vec![],
             },
         )
         .await
@@ -537,6 +539,7 @@ async fn manual_entity_merge_moves_facts_renames_dedups_and_merges_project_meta(
         superseded_by: None,
         supersedes: None,
         created_at: observed.into(),
+        verified_at: None,
     };
     p.store.put_fact(&f("f_a", "ent_fox", "q1", "2026-01-01")).await.unwrap();
     p.store.put_fact(&f("f_b", "ent_foxlogger", "q2", "2026-02-01")).await.unwrap();
@@ -656,6 +659,7 @@ fn fact_on(id: &str, entity: &str, pred: &str, obj_text: &str, obj_entity: Optio
         superseded_by: None,
         supersedes: None,
         created_at: observed.into(),
+        verified_at: None,
     }
 }
 

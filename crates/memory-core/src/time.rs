@@ -38,7 +38,6 @@ pub enum TimeRef {
     Unknown,
 }
 
-
 /// Rentang tanggal hasil resolusi.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ResolvedTime {
@@ -106,29 +105,21 @@ impl LifeAnchors {
         if matches!(key.as_str(), "lahir" | "kelahiran" | "birth" | "born") {
             return self.birth;
         }
-        self.events
-            .iter()
-            .find(|(k, _)| normalize(k) == key)
-            .map(|(_, d)| *d)
-            .or_else(|| {
-                // Cocokkan sebagian: "menikah" vs "nikah".
-                self.events
-                    .iter()
-                    .find(|(k, _)| {
-                        let k = normalize(k);
-                        k.contains(&key) || key.contains(&k)
-                    })
-                    .map(|(_, d)| *d)
-            })
+        self.events.iter().find(|(k, _)| normalize(k) == key).map(|(_, d)| *d).or_else(|| {
+            // Cocokkan sebagian: "menikah" vs "nikah".
+            self.events
+                .iter()
+                .find(|(k, _)| {
+                    let k = normalize(k);
+                    k.contains(&key) || key.contains(&k)
+                })
+                .map(|(_, d)| *d)
+        })
     }
 
     pub fn phase_ages(&self, phase: &str) -> Option<(u32, u32)> {
         let key = normalize(phase);
-        self.phases
-            .iter()
-            .find(|(k, _)| normalize(k) == key)
-            .map(|(_, v)| *v)
-            .or_else(|| default_phase_ages(&key))
+        self.phases.iter().find(|(k, _)| normalize(k) == key).map(|(_, v)| *v).or_else(|| default_phase_ages(&key))
     }
 
     /// Umur subjek pada tanggal tertentu.
@@ -140,6 +131,32 @@ impl LifeAnchors {
         }
         u32::try_from(age).ok()
     }
+}
+
+/// Tanggal hari ini menurut zona waktu lokal mesin (pengguna), bukan UTC: sesi pukul 05:00 WIB
+/// harus tercatat di hari yang sama, bukan hari sebelumnya.
+pub fn today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+/// Tanggal lokal ISO dari stempel waktu (lihat [`local_date_of`]); bila tidak terbaca,
+/// 10 karakter pertamanya.
+pub fn local_day(ts: &str) -> String {
+    local_date_of(ts).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| ts.chars().take(10).collect())
+}
+
+/// [`today`] dalam format ISO `YYYY-MM-DD`.
+pub fn today_iso() -> String {
+    today().format("%Y-%m-%d").to_string()
+}
+
+/// Tanggal lokal dari sebuah stempel waktu. RFC 3339 (`2026-12-09T22:48:43Z`) dikonversi ke zona
+/// lokal; teks yang hanya berupa tanggal (`2026-12-09`) dipakai apa adanya.
+pub fn local_date_of(ts: &str) -> Option<NaiveDate> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts.trim()) {
+        return Some(dt.with_timezone(&chrono::Local).date_naive());
+    }
+    NaiveDate::parse_from_str(ts.trim().get(..10)?, "%Y-%m-%d").ok()
 }
 
 /// Fase hidup umum dalam konteks Indonesia, dalam umur (inklusif).
@@ -184,11 +201,7 @@ pub const STANDARD_PHASES: &[(&str, u32, u32)] = &[
 ];
 
 pub fn standard_phase_for_age(age: u32) -> &'static str {
-    STANDARD_PHASES
-        .iter()
-        .find(|(_, a, b)| age >= *a && age <= *b)
-        .map(|(n, _, _)| *n)
-        .unwrap_or("usia lanjut")
+    STANDARD_PHASES.iter().find(|(_, a, b)| age >= *a && age <= *b).map(|(n, _, _)| *n).unwrap_or("usia lanjut")
 }
 
 fn add_years(date: NaiveDate, years: f64) -> NaiveDate {
@@ -253,6 +266,13 @@ impl TimeRef {
             TimeRef::Exact { date } => date.format("%d-%m-%Y").to_string(),
             TimeRef::Approx { around, .. } => format!("sekitar {}", around.year()),
             TimeRef::Range { start, end, ongoing } => {
+                // Rentang dalam satu tahun cukup ditulis tahunnya ("2026", bukan "2026–2026").
+                if !ongoing
+                    && let (Some(s), Some(e)) = (start, end)
+                    && s.year() == e.year()
+                {
+                    return s.year().to_string();
+                }
                 let s = start.map(|d| d.year().to_string()).unwrap_or_else(|| "?".into());
                 let e = match (end, ongoing) {
                     (_, true) => "sekarang".to_string(),
@@ -346,11 +366,7 @@ impl RawTime {
             "range" => {
                 let start = self.year.and_then(|y| ymd(y, 1, 1));
                 let end = self.year_end.and_then(|y| ymd(y, 12, 31));
-                if start.is_some() || end.is_some() || ongoing {
-                    Some(TimeRef::Range { start, end, ongoing })
-                } else {
-                    None
-                }
+                if start.is_some() || end.is_some() || ongoing { Some(TimeRef::Range { start, end, ongoing }) } else { None }
             }
             "age" => self.age.map(|from| TimeRef::Age { from, to: self.age_end }),
             "relative" => self.anchor.as_ref().map(|a| TimeRef::Relative {
@@ -379,31 +395,32 @@ pub fn parse_time_hint(text: &str) -> Option<TimeRef> {
     let tokens: Vec<&str> = t.split_whitespace().collect();
     for (i, tok) in tokens.iter().enumerate() {
         if matches!(*tok, "umur" | "usia" | "umurku" | "berumur")
-            && let Some(n) = tokens.get(i + 1).and_then(|n| n.trim_end_matches("an").parse::<u32>().ok()) {
-                let decade = tokens[i + 1].ends_with("an") || tokens.get(i + 2) == Some(&"an");
-                return Some(TimeRef::Age { from: n, to: decade.then_some(n + 9) });
-            }
+            && let Some(n) = tokens.get(i + 1).and_then(|n| n.trim_end_matches("an").parse::<u32>().ok())
+        {
+            let decade = tokens[i + 1].ends_with("an") || tokens.get(i + 2) == Some(&"an");
+            return Some(TimeRef::Age { from: n, to: decade.then_some(n + 9) });
+        }
     }
     for tok in &tokens {
         if tok.len() == 4
             && let Ok(y) = tok.parse::<i32>()
-                && (1900..=2100).contains(&y) {
-                    let (s, e) = year_bounds(y);
-                    return Some(TimeRef::Range { start: s, end: e, ongoing: false });
-                }
+            && (1900..=2100).contains(&y)
+        {
+            let (s, e) = year_bounds(y);
+            return Some(TimeRef::Range { start: s, end: e, ongoing: false });
+        }
     }
     if tokens.iter().any(|w| matches!(*w, "sekarang" | "kini" | "skrg" | "saiki" | "ayeuna")) || t.contains("saat ini") {
         return Some(TimeRef::Current);
     }
-    if tokens.iter().any(|w| matches!(*w, "dulu" | "dahulu" | "dulunya" | "pernah" | "mbiyen" | "biyen" | "baheula" | "bareto" | "jaman" | "zaman")) {
+    if tokens
+        .iter()
+        .any(|w| matches!(*w, "dulu" | "dahulu" | "dulunya" | "pernah" | "mbiyen" | "biyen" | "baheula" | "bareto" | "jaman" | "zaman"))
+    {
         return Some(TimeRef::Past);
     }
     if default_phase_ages(&t).is_some() {
-        let phase = tokens
-            .iter()
-            .find(|w| default_phase_ages(w).is_some())
-            .map(|w| (*w).to_string())
-            .unwrap_or(t.clone());
+        let phase = tokens.iter().find(|w| default_phase_ages(w).is_some()).map(|w| (*w).to_string()).unwrap_or(t.clone());
         return Some(TimeRef::LifePhase { phase });
     }
     None
@@ -443,8 +460,7 @@ mod tests {
 
     #[test]
     fn relative_to_named_event() {
-        let r = TimeRef::Relative { anchor: "menikah".into(), offset_years: 1.0, span_years: None }
-            .resolve(&anchors(), d(2024, 1, 1));
+        let r = TimeRef::Relative { anchor: "menikah".into(), offset_years: 1.0, span_years: None }.resolve(&anchors(), d(2024, 1, 1));
         assert_eq!(r.start.unwrap().year(), 2006);
     }
 

@@ -37,10 +37,7 @@ async fn absent_optional_matches_none_condition() {
         let d = Doc { id: id.clone(), subject: "s".into(), text: "x".into(), valid_to: vt.map(Into::into), status: "active".into() };
         s.upsert("fact", &id, &d, None).await.unwrap();
     }
-    let open: Vec<Doc> = s
-        .rows_as("SELECT * FROM fact WHERE (valid_to = NONE OR valid_to = NULL);", binds! {})
-        .await
-        .unwrap();
+    let open: Vec<Doc> = s.rows_as("SELECT * FROM fact WHERE (valid_to = NONE OR valid_to = NULL);", binds! {}).await.unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].id, "f0");
 }
@@ -48,7 +45,12 @@ async fn absent_optional_matches_none_condition() {
 #[tokio::test]
 async fn hnsw_search_with_subject_filter_and_missing_embeddings() {
     let s = mem().await;
-    let vecs = [("a", "s1", Some([1.0, 0.0, 0.0, 0.0])), ("b", "s1", Some([0.9, 0.1, 0.0, 0.0])), ("c", "s2", Some([1.0, 0.0, 0.0, 0.0])), ("d", "s1", None)];
+    let vecs = [
+        ("a", "s1", Some([1.0, 0.0, 0.0, 0.0])),
+        ("b", "s1", Some([0.9, 0.1, 0.0, 0.0])),
+        ("c", "s2", Some([1.0, 0.0, 0.0, 0.0])),
+        ("d", "s1", None),
+    ];
     for (id, subj, v) in vecs {
         let d = Doc { id: id.into(), subject: subj.into(), text: "t".into(), valid_to: None, status: "active".into() };
         s.upsert("episode", id, &d, v.as_ref().map(|x| x.as_slice())).await.unwrap();
@@ -257,7 +259,18 @@ mod repo_tests {
     #[tokio::test]
     async fn batch_counters_and_stats() {
         let s = mem().await;
-        let b = ImportBatch { id: "b1".into(), subject: "s".into(), label: "x".into(), total: 0, done: 0, failed: 0, duplicates: 0, failures: vec![], created_at: memory_core::ids::now_rfc3339(), updated_at: String::new() };
+        let b = ImportBatch {
+            id: "b1".into(),
+            subject: "s".into(),
+            label: "x".into(),
+            total: 0,
+            done: 0,
+            failed: 0,
+            duplicates: 0,
+            failures: vec![],
+            created_at: memory_core::ids::now_rfc3339(),
+            updated_at: String::new(),
+        };
         s.put_batch(&b).await.unwrap();
         s.batch_incr("b1", "total", None).await.unwrap();
         s.batch_incr("b1", "failed", Some("a.txt: rusak".into())).await.unwrap();
@@ -293,6 +306,7 @@ mod repo_tests {
             superseded_by: None,
             supersedes: None,
             created_at: String::new(),
+            verified_at: None,
         };
         s.put_fact(&f).await.unwrap();
         assert_eq!(s.facts_in_category("e1", "afiliasi_politik").await.unwrap().len(), 1);
@@ -307,7 +321,14 @@ mod repo_tests {
 async fn project_meta_roundtrip_and_backlinks() {
     use memory_core::model::ProjectMeta;
     let store = mem().await;
-    let a = ProjectMeta::build("budi", "BACKEND/api-x", Some("git@github.com:org/api-x.git"), "Memakai [[LLM-MEMORY]] dan [[tabular|tabel]]", &["#backend, OPERON".into()], None);
+    let a = ProjectMeta::build(
+        "budi",
+        "BACKEND/api-x",
+        Some("git@github.com:org/api-x.git"),
+        "Memakai [[LLM-MEMORY]] dan [[tabular|tabel]]",
+        &["#backend, OPERON".into()],
+        None,
+    );
     let b = ProjectMeta::build("budi", "LLM-MEMORY", None, "Tanpa tautan, hanya [[LLM-MEMORY]] dirinya sendiri", &[], None);
     store.put_project_meta(&a).await.unwrap();
     store.put_project_meta(&b).await.unwrap();
@@ -404,7 +425,13 @@ async fn compact_storage_runs_on_surrealkv() {
     for round in 0..3 {
         for i in 0..20 {
             let id = format!("e{i}");
-            let d = Doc { id: id.clone(), subject: "s".into(), text: format!("versi {round} {}", "x".repeat(8000)), valid_to: None, status: "active".into() };
+            let d = Doc {
+                id: id.clone(),
+                subject: "s".into(),
+                text: format!("versi {round} {}", "x".repeat(8000)),
+                valid_to: None,
+                status: "active".into(),
+            };
             s.upsert("episode", &id, &d, None).await.unwrap();
         }
     }
@@ -429,7 +456,10 @@ async fn new_surrealkv_store_has_no_value_log_files() {
         .map(|rd| rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "vlog")).count())
         .unwrap_or(0);
     assert_eq!(vlogs, 0, "tidak ada berkas .vlog");
-    assert!(!dir.path().read_dir().unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains('?')), "parameter path tidak jadi nama folder");
+    assert!(
+        !dir.path().read_dir().unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains('?')),
+        "parameter path tidak jadi nama folder"
+    );
     let back: Doc = s.require("episode", "e3").await.unwrap();
     assert_eq!(back.text.len(), 20_000);
 }

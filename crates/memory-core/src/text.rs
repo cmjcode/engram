@@ -28,13 +28,103 @@ pub fn tokens(s: &str) -> Vec<String> {
 /// mencocokkan query secara leksikal: tanpa ini, "dan" atau "cara" di query cocok dengan
 /// hampir semua teks.
 pub const STOPWORDS: &[&str] = &[
-    "yang", "dan", "di", "ke", "dari", "untuk", "dengan", "pada", "adalah", "ini", "itu", "atau", "juga", "dalam", "akan", "bisa",
-    "ada", "tidak", "sudah", "belum", "saya", "aku", "kami", "kita", "dia", "mereka", "karena", "kalau", "tapi", "jadi", "agar",
-    "supaya", "oleh", "seperti", "serta", "secara", "lebih", "sangat", "masih", "harus", "perlu", "saat", "ketika", "setelah",
-    "sebelum", "antara", "tentang", "terhadap", "hanya", "pun", "lah", "kah", "nya", "apa", "apakah", "kenapa", "mengapa",
-    "bagaimana", "gimana", "kapan", "dimana", "mana", "siapa", "berapa", "cara", "soal", "hal", "the", "and", "for", "with",
-    "from", "that", "this", "are", "was", "were", "have", "has", "had", "how", "why", "what", "when", "where", "who", "which",
-    "into", "about", "not", "but", "can", "does", "did", "its", "you", "your",
+    "yang",
+    "dan",
+    "di",
+    "ke",
+    "dari",
+    "untuk",
+    "dengan",
+    "pada",
+    "adalah",
+    "ini",
+    "itu",
+    "atau",
+    "juga",
+    "dalam",
+    "akan",
+    "bisa",
+    "ada",
+    "tidak",
+    "sudah",
+    "belum",
+    "saya",
+    "aku",
+    "kami",
+    "kita",
+    "dia",
+    "mereka",
+    "karena",
+    "kalau",
+    "tapi",
+    "jadi",
+    "agar",
+    "supaya",
+    "oleh",
+    "seperti",
+    "serta",
+    "secara",
+    "lebih",
+    "sangat",
+    "masih",
+    "harus",
+    "perlu",
+    "saat",
+    "ketika",
+    "setelah",
+    "sebelum",
+    "antara",
+    "tentang",
+    "terhadap",
+    "hanya",
+    "pun",
+    "lah",
+    "kah",
+    "nya",
+    "apa",
+    "apakah",
+    "kenapa",
+    "mengapa",
+    "bagaimana",
+    "gimana",
+    "kapan",
+    "dimana",
+    "mana",
+    "siapa",
+    "berapa",
+    "cara",
+    "soal",
+    "hal",
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "that",
+    "this",
+    "are",
+    "was",
+    "were",
+    "have",
+    "has",
+    "had",
+    "how",
+    "why",
+    "what",
+    "when",
+    "where",
+    "who",
+    "which",
+    "into",
+    "about",
+    "not",
+    "but",
+    "can",
+    "does",
+    "did",
+    "its",
+    "you",
+    "your",
 ];
 
 /// Token bermakna untuk pencocokan leksikal: > 2 karakter, bukan stopword, unik.
@@ -75,24 +165,67 @@ pub fn quote_supported(quote: &str, source: &str) -> bool {
 }
 
 const JV: &[&str] = &[
-    "ora", "kowe", "piye", "ngene", "ngono", "wong", "mangan", "turu", "ning", "nek", "sopo", "sampeyan",
-    "njenengan", "mboten", "inggih", "matur", "nuwun", "wis", "durung", "isih", "tenan", "wae", "karo",
-    "kuwi", "iki", "kae", "opo", "ngopo", "aku", "awakdewe", "bapake", "simbok", "mbah", "lan", "ojo",
-    "arep", "teko", "lunga", "neng", "sing", "dadi", "ngerti", "akeh", "sithik", "gedhe", "cilik", "omah",
+    "ora",
+    "kowe",
+    "piye",
+    "ngene",
+    "ngono",
+    "wong",
+    "mangan",
+    "turu",
+    "ning",
+    "nek",
+    "sopo",
+    "sampeyan",
+    "njenengan",
+    "mboten",
+    "inggih",
+    "matur",
+    "nuwun",
+    "wis",
+    "durung",
+    "isih",
+    "tenan",
+    "wae",
+    "karo",
+    "kuwi",
+    "iki",
+    "kae",
+    "opo",
+    "ngopo",
+    "aku",
+    "awakdewe",
+    "bapake",
+    "simbok",
+    "mbah",
+    "lan",
+    "ojo",
+    "arep",
+    "teko",
+    "lunga",
+    "neng",
+    "sing",
+    "dadi",
+    "ngerti",
+    "akeh",
+    "sithik",
+    "gedhe",
+    "cilik",
+    "omah",
 ];
 const SU: &[&str] = &[
-    "abdi", "anjeun", "teu", "naon", "kumaha", "mah", "atuh", "euy", "sok", "urang", "aya", "teh",
-    "sareng", "hatur", "nuhun", "punten", "mangga", "kitu", "kieu", "pisan", "henteu", "acan", "geus",
-    "bade", "badé", "ambu", "abah", "imah", "dahar", "sakola", "lain", "ieu", "eta", "kudu",
+    "abdi", "anjeun", "teu", "naon", "kumaha", "mah", "atuh", "euy", "sok", "urang", "aya", "teh", "sareng", "hatur", "nuhun", "punten",
+    "mangga", "kitu", "kieu", "pisan", "henteu", "acan", "geus", "bade", "badé", "ambu", "abah", "imah", "dahar", "sakola", "lain", "ieu",
+    "eta", "kudu",
 ];
 const ID: &[&str] = &[
-    "yang", "dan", "di", "tidak", "saya", "itu", "ini", "dengan", "untuk", "ke", "dari", "ada", "sudah",
-    "belum", "karena", "waktu", "kami", "kita", "mereka", "dia", "akan", "bisa", "juga", "tapi", "kalau",
-    "nggak", "gak", "enggak", "banget", "sekali", "rumah", "bapak", "ibu", "sekolah", "kerja",
+    "yang", "dan", "di", "tidak", "saya", "itu", "ini", "dengan", "untuk", "ke", "dari", "ada", "sudah", "belum", "karena", "waktu",
+    "kami", "kita", "mereka", "dia", "akan", "bisa", "juga", "tapi", "kalau", "nggak", "gak", "enggak", "banget", "sekali", "rumah",
+    "bapak", "ibu", "sekolah", "kerja",
 ];
 const EN: &[&str] = &[
-    "the", "and", "is", "are", "was", "were", "i", "you", "he", "she", "they", "with", "for", "of",
-    "to", "in", "that", "this", "it", "my", "have", "has", "not", "but",
+    "the", "and", "is", "are", "was", "were", "i", "you", "he", "she", "they", "with", "for", "of", "to", "in", "that", "this", "it", "my",
+    "have", "has", "not", "but",
 ];
 
 /// Bahasa yang terdeteksi dengan pangsa >= 10%, diurutkan dari terbesar.
@@ -120,10 +253,7 @@ pub fn detect_languages(text: &str) -> Vec<String> {
     }
     let total: usize = counts.iter().map(|c| c.1).sum();
     if total == 0 {
-        return whatlang::detect(text)
-            .filter(|i| i.is_reliable())
-            .map(|i| vec![i.lang().code().to_string()])
-            .unwrap_or_default();
+        return whatlang::detect(text).filter(|i| i.is_reliable()).map(|i| vec![i.lang().code().to_string()]).unwrap_or_default();
     }
     let mut v: Vec<(&str, usize)> = counts.into_iter().filter(|(_, c)| *c * 10 >= total).collect();
     v.sort_by_key(|x| std::cmp::Reverse(x.1));
@@ -131,24 +261,103 @@ pub fn detect_languages(text: &str) -> Vec<String> {
 }
 
 const DECISION: &[&str] = &[
-    "memutuskan", "keputusan", "memilih", "pilih", "akhirnya", "nekat", "berani", "mengalah", "prinsip",
-    "selalu", "harus", "jangan", "pantang", "milih", "mutuske", "nekad", "rela", "mengorbankan", "berjanji",
-    "janji", "bertekad", "menolak", "mundur", "bertahan", "memaafkan", "decided", "chose",
+    "memutuskan",
+    "keputusan",
+    "memilih",
+    "pilih",
+    "akhirnya",
+    "nekat",
+    "berani",
+    "mengalah",
+    "prinsip",
+    "selalu",
+    "harus",
+    "jangan",
+    "pantang",
+    "milih",
+    "mutuske",
+    "nekad",
+    "rela",
+    "mengorbankan",
+    "berjanji",
+    "janji",
+    "bertekad",
+    "menolak",
+    "mundur",
+    "bertahan",
+    "memaafkan",
+    "decided",
+    "chose",
     // Sinyal keputusan teknis, arsitektur, dan kerja profesional:
-    "arsitektur", "architecture", "refactor", "migrasi", "migration", "konvensi", "convention",
-    "standar", "standard", "solusi", "solution", "workaround", "root", "cause", "bug", "fix",
-    "optimasi", "skema", "schema", "endpoint", "implementasi", "aturan", "rule", "validasi",
-    "formulasi", "menggunakan", "memakai", "pakai", "diganti", "mengganti", "deprecated", "pattern",
+    "arsitektur",
+    "architecture",
+    "refactor",
+    "migrasi",
+    "migration",
+    "konvensi",
+    "convention",
+    "standar",
+    "standard",
+    "solusi",
+    "solution",
+    "workaround",
+    "root",
+    "cause",
+    "bug",
+    "fix",
+    "optimasi",
+    "skema",
+    "schema",
+    "endpoint",
+    "implementasi",
+    "aturan",
+    "rule",
+    "validasi",
+    "formulasi",
+    "menggunakan",
+    "memakai",
+    "pakai",
+    "diganti",
+    "mengganti",
+    "deprecated",
+    "pattern",
 ];
 const EMOTION: &[&str] = &[
-    "sedih", "senang", "bahagia", "marah", "kecewa", "takut", "bangga", "malu", "menangis", "nangis",
-    "rindu", "kangen", "terharu", "susah", "berat", "syukur", "bersyukur", "trauma", "hancur", "gembira",
-    "seneng", "isin", "wedi", "nesu", "sedhih", "bungah", "lega", "menyesal", "nyesel", "cinta", "sayang",
+    "sedih",
+    "senang",
+    "bahagia",
+    "marah",
+    "kecewa",
+    "takut",
+    "bangga",
+    "malu",
+    "menangis",
+    "nangis",
+    "rindu",
+    "kangen",
+    "terharu",
+    "susah",
+    "berat",
+    "syukur",
+    "bersyukur",
+    "trauma",
+    "hancur",
+    "gembira",
+    "seneng",
+    "isin",
+    "wedi",
+    "nesu",
+    "sedhih",
+    "bungah",
+    "lega",
+    "menyesal",
+    "nyesel",
+    "cinta",
+    "sayang",
 ];
 const NOISE: &[&str] = &[
-    "oke", "ok", "okey", "sip", "wkwk", "wkwkwk", "haha", "hahaha", "hehe", "test", "tes", "halo", "hai",
-    "siap", "noted", "otw", "ya", "iya", "yoi", "oh", "ohh", "hmm", "mantap", "thanks", "makasih", "lol",
-    "pagi", "siang", "malam", "selamat",
+    "oke", "ok", "okey", "sip", "wkwk", "wkwkwk", "haha", "hahaha", "hehe", "test", "tes", "halo", "hai", "siap", "noted", "otw", "ya",
+    "iya", "yoi", "oh", "ohh", "hmm", "mantap", "thanks", "makasih", "lol", "pagi", "siang", "malam", "selamat",
 ];
 
 /// Leksikon fakta operasional bisnis (outlet, omzet, target, laporan, stok, pemasok,
@@ -156,22 +365,139 @@ const NOISE: &[&str] = &[
 /// bisnis pendek tanpa sinyal emosi/keputusan tidak dibuang sebagai basa-basi.
 const BUSINESS: &[&str] = &[
     // Tempat & unit usaha
-    "outlet", "cabang", "toko", "gerai", "warung", "gudang", "kantor", "pabrik", "kasir", "franchise", "mitra",
+    "outlet",
+    "cabang",
+    "toko",
+    "gerai",
+    "warung",
+    "gudang",
+    "kantor",
+    "pabrik",
+    "kasir",
+    "franchise",
+    "mitra",
     // Uang, harga, kinerja
-    "omzet", "omset", "revenue", "penjualan", "pendapatan", "laba", "rugi", "profit", "margin", "biaya", "harga",
-    "diskon", "promo", "tarif", "invoice", "faktur", "tagihan", "pembayaran", "bayar", "tempo", "piutang", "hutang",
-    "utang", "pajak", "ppn", "rupiah", "rp", "idr", "usd", "dolar", "persen", "target", "kpi", "kuota", "budget",
-    "anggaran", "modal", "cashflow", "kas",
+    "omzet",
+    "omset",
+    "revenue",
+    "penjualan",
+    "pendapatan",
+    "laba",
+    "rugi",
+    "profit",
+    "margin",
+    "biaya",
+    "harga",
+    "diskon",
+    "promo",
+    "tarif",
+    "invoice",
+    "faktur",
+    "tagihan",
+    "pembayaran",
+    "bayar",
+    "tempo",
+    "piutang",
+    "hutang",
+    "utang",
+    "pajak",
+    "ppn",
+    "rupiah",
+    "rp",
+    "idr",
+    "usd",
+    "dolar",
+    "persen",
+    "target",
+    "kpi",
+    "kuota",
+    "budget",
+    "anggaran",
+    "modal",
+    "cashflow",
+    "kas",
     // Laporan & operasi
-    "laporan", "report", "rekap", "stok", "stock", "inventaris", "persediaan", "supplier", "pemasok", "vendor",
-    "distributor", "pelanggan", "customer", "klien", "member", "reseller", "agen", "karyawan", "pegawai", "staf",
-    "staff", "shift", "jadwal", "sop", "prosedur", "kebijakan", "kontrak", "order", "pesanan", "po", "pengiriman",
-    "ongkir", "retur", "komplain", "tutup", "buka", "beroperasi", "operasional", "produk", "menu", "layanan", "jasa",
-    "tender", "proposal", "deadline", "tenggat", "naik", "turun", "unit", "pcs",
+    "laporan",
+    "report",
+    "rekap",
+    "stok",
+    "stock",
+    "inventaris",
+    "persediaan",
+    "supplier",
+    "pemasok",
+    "vendor",
+    "distributor",
+    "pelanggan",
+    "customer",
+    "klien",
+    "member",
+    "reseller",
+    "agen",
+    "karyawan",
+    "pegawai",
+    "staf",
+    "staff",
+    "shift",
+    "jadwal",
+    "sop",
+    "prosedur",
+    "kebijakan",
+    "kontrak",
+    "order",
+    "pesanan",
+    "po",
+    "pengiriman",
+    "ongkir",
+    "retur",
+    "komplain",
+    "tutup",
+    "buka",
+    "beroperasi",
+    "operasional",
+    "produk",
+    "menu",
+    "layanan",
+    "jasa",
+    "tender",
+    "proposal",
+    "deadline",
+    "tenggat",
+    "naik",
+    "turun",
+    "unit",
+    "pcs",
     // Periode & waktu
-    "q1", "q2", "q3", "q4", "kuartal", "triwulan", "semester", "harian", "mingguan", "bulanan", "tahunan", "januari",
-    "februari", "maret", "april", "mei", "juni", "juli", "agustus", "september", "oktober", "november", "desember",
-    "senin", "selasa", "rabu", "kamis", "jumat", "sabtu", "minggu",
+    "q1",
+    "q2",
+    "q3",
+    "q4",
+    "kuartal",
+    "triwulan",
+    "semester",
+    "harian",
+    "mingguan",
+    "bulanan",
+    "tahunan",
+    "januari",
+    "februari",
+    "maret",
+    "april",
+    "mei",
+    "juni",
+    "juli",
+    "agustus",
+    "september",
+    "oktober",
+    "november",
+    "desember",
+    "senin",
+    "selasa",
+    "rabu",
+    "kamis",
+    "jumat",
+    "sabtu",
+    "minggu",
 ];
 
 pub fn count_lexicon(toks: &[String], lex: &[&str]) -> usize {
@@ -242,8 +568,8 @@ pub fn is_technical_token(tok: &str) -> bool {
         return true;
     }
     const EXTS: &[&str] = &[
-        ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".toml", ".yaml", ".yml",
-        ".sql", ".sh", ".md", ".html", ".css", ".vue", ".java", ".kt", ".swift", ".c", ".cpp", ".proto",
+        ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".toml", ".yaml", ".yml", ".sql", ".sh", ".md", ".html", ".css",
+        ".vue", ".java", ".kt", ".swift", ".c", ".cpp", ".proto",
     ];
     let low = t.to_lowercase();
     EXTS.iter().any(|ext| low.ends_with(ext))
@@ -251,9 +577,25 @@ pub fn is_technical_token(tok: &str) -> bool {
 
 fn strip_entity_prefix(s: &str) -> &str {
     const PREFIXES: &[&str] = &[
-        "berkas ", "file ", "modul ", "module ", "proyek ", "project ", "repo ", "repositori ",
-        "repository ", "service ", "microservice ", "layanan ", "aplikasi ", "komponen ",
-        "tabel ", "table ", "endpoint ", "fungsi ", "function ",
+        "berkas ",
+        "file ",
+        "modul ",
+        "module ",
+        "proyek ",
+        "project ",
+        "repo ",
+        "repositori ",
+        "repository ",
+        "service ",
+        "microservice ",
+        "layanan ",
+        "aplikasi ",
+        "komponen ",
+        "tabel ",
+        "table ",
+        "endpoint ",
+        "fungsi ",
+        "function ",
     ];
     let mut cur = s.trim();
     for p in PREFIXES {
@@ -331,6 +673,54 @@ pub fn are_distinct_technical_names(a: &str, b: &str) -> bool {
     }
 
     false
+}
+
+/// Inti kalimat prinsip untuk embedding. Prinsip hasil distilasi berpola sama
+/// ("Dalam pengembangan sistem X, ia menerapkan ..."); awalan itu mendominasi vektor sehingga
+/// cosine antar-prinsip menumpuk di 0,30-0,55 dan prinsip "stok & pengadaan" lolos untuk query ENGRAM.
+/// Awalan sebelum ", ia " / ", dia " (dalam 200 karakter pertama) dibuang; sisanya apa adanya.
+pub fn principle_core(statement: &str) -> &str {
+    let head_end = statement.char_indices().nth(200).map_or(statement.len(), |(i, _)| i);
+    let head = &statement[..head_end];
+    let starts_with_frame = {
+        let n = normalize(head);
+        n.starts_with("dalam ") || n.starts_with("saat ") || n.starts_with("ketika ") || n.starts_with("di ")
+    };
+    if !starts_with_frame {
+        return statement;
+    }
+    for marker in [", ia ", ", dia ", ", beliau "] {
+        if let Some(i) = head.find(marker) {
+            let rest = statement[i + marker.len()..].trim_start();
+            if rest.chars().count() >= 20 {
+                return rest;
+            }
+        }
+    }
+    statement
+}
+
+/// Nama "entitas" yang sebenarnya frasa deskriptif ("Fakta usang", "ambang 0,45",
+/// "enam berkas di BACKEND/x", "pagar budget di call_tool"), bukan nama diri.
+/// Hanya untuk jenis non-manusia (proyek, komponen, tool, konsep, benda, peristiwa); nama orang,
+/// organisasi, dan tempat boleh huruf kecil ("mbah kakung") atau memuat kata sambung ("Bank of X").
+pub fn is_descriptive_phrase(name: &str) -> bool {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    if words.len() <= 1 {
+        return false;
+    }
+    if words.len() >= 5 {
+        return true;
+    }
+    const CONNECTORS: &[&str] = &["di", "pada", "dari", "untuk", "dengan", "yang", "dan", "of", "in", "on", "for", "with"];
+    if words.len() >= 3 && words.iter().any(|w| CONNECTORS.contains(&w.to_lowercase().as_str())) {
+        return true;
+    }
+    // Nama diri/kode punya huruf kapital di luar huruf pertama ("Claude Code", "SurrealDB")
+    // atau karakter kode ("api-v2", "memory_core::text", "lib.rs").
+    let code_like = name.chars().any(|c| matches!(c, '/' | '.' | '_' | '-' | ':' | '@' | '#' | '`' | '(' | '['));
+    let inner_caps = name.chars().skip(1).any(char::is_uppercase);
+    !code_like && !inner_caps
 }
 
 /// Potong teks pada batas karakter agar aman untuk UTF-8.
@@ -426,9 +816,9 @@ pub fn semantic_text_similarity(query: &str, text: &str) -> f32 {
             if t_stems.contains(&qs) {
                 matched += 0.85;
             } else if q.chars().count() >= 4
-                && t_toks.iter().any(|t| {
-                    t.chars().count() >= 4 && (t.starts_with(q.as_str()) || q.starts_with(t.as_str()) || t.contains(q.as_str()))
-                })
+                && t_toks
+                    .iter()
+                    .any(|t| t.chars().count() >= 4 && (t.starts_with(q.as_str()) || q.starts_with(t.as_str()) || t.contains(q.as_str())))
             {
                 matched += 0.65;
             }
@@ -518,31 +908,16 @@ mod tests {
 
     #[test]
     fn distinct_technical_names_blocks_false_merges() {
-        assert!(are_distinct_technical_names(
-            "BACKEND/api-master-sensor",
-            "BACKEND/api-trans-project"
-        ));
-        assert!(are_distinct_technical_names(
-            "BACKEND/api-data-warehouse",
-            "BACKEND/api-master-sensor"
-        ));
-        assert!(are_distinct_technical_names(
-            "BACKEND/api-master-product",
-            "BACKEND/api-master-sensor"
-        ));
-        assert!(are_distinct_technical_names(
-            "berkas autentikasi pada BACKEND/api-trans-stock-company",
-            "BACKEND/api-trans-stock-company"
-        ));
+        assert!(are_distinct_technical_names("BACKEND/api-master-sensor", "BACKEND/api-trans-project"));
+        assert!(are_distinct_technical_names("BACKEND/api-data-warehouse", "BACKEND/api-master-sensor"));
+        assert!(are_distinct_technical_names("BACKEND/api-master-product", "BACKEND/api-master-sensor"));
+        assert!(are_distinct_technical_names("berkas autentikasi pada BACKEND/api-trans-stock-company", "BACKEND/api-trans-stock-company"));
         assert!(are_distinct_technical_names(
             "total_value_formulation_test.go pada BACKEND/api-data-warehouse",
             "BACKEND/api-data-warehouse"
         ));
         // Short alias of the same service is NOT blocked:
-        assert!(!are_distinct_technical_names(
-            "BACKEND/api-master-sensor",
-            "api-master-sensor"
-        ));
+        assert!(!are_distinct_technical_names("BACKEND/api-master-sensor", "api-master-sensor"));
         // Human names are NOT blocked by technical filter:
         assert!(!are_distinct_technical_names("Pakde Karno", "Soekarno"));
     }
@@ -552,6 +927,40 @@ mod tests {
         assert_eq!(stem_word("menyimpan"), "simpan");
         assert_eq!(stem_word("penyimpanan"), "simpan");
         assert!(semantic_text_similarity("menyimpan konfigurasi", "penyimpanan konfigurasi lokal") >= 0.8);
-        assert!(code_symbol_bonus("cek bug di spawn_blocking dan watch.rs", "Optimasi", "memakai tokio::task::spawn_blocking", &["crates/memory-jobs/src/watch.rs".into()]) >= 0.4);
+        assert!(
+            code_symbol_bonus(
+                "cek bug di spawn_blocking dan watch.rs",
+                "Optimasi",
+                "memakai tokio::task::spawn_blocking",
+                &["crates/memory-jobs/src/watch.rs".into()]
+            ) >= 0.4
+        );
+    }
+}
+
+#[cfg(test)]
+mod descriptive_phrase_tests {
+    use super::{is_descriptive_phrase, principle_core};
+
+    #[test]
+    fn principle_core_strips_frame() {
+        let s = "Dalam pengembangan sistem stok dan pengadaan, ia menerapkan prinsip satu aturan satu penulis terakhir.";
+        assert_eq!(principle_core(s), "menerapkan prinsip satu aturan satu penulis terakhir.");
+        let plain = "Selalu backup sebelum migrasi skema, ia bilang.";
+        assert_eq!(principle_core(plain), plain);
+    }
+
+    #[test]
+    fn phrases_vs_names() {
+        for junk in
+            ["Fakta usang", "ambang 0,45", "kalimat prinsip", "enam berkas di BACKEND/api-report-recording", "relevansi embedding prinsip"]
+        {
+            assert!(is_descriptive_phrase(junk), "{junk}");
+        }
+        for name in
+            ["Rust", "Claude Code", "SurrealDB", "BACKEND/api-master-sensor", "memory_core::text", "lib.rs", "Liquid Glass", "call_tool"]
+        {
+            assert!(!is_descriptive_phrase(name), "{name}");
+        }
     }
 }

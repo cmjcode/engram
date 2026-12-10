@@ -403,7 +403,7 @@ fn all_tools() -> Vec<Value> {
         tool(
             "compact",
             "Compact memory",
-            "Summarise and compact memory non-destructively, keeping the original evidence. mode='candidates' lists clusters of similar episodes, overlapping facts per entity, and open reviews; mode='apply' submits a curated plan (episode_rollups mark micro-episodes as retellings of a new canonical episode, fact_merges merge duplicate facts, fact_closures close outdated facts, fact_rejections drop transient states); mode='auto' runs the compaction with the server's own LLM.",
+            "Summarise and compact memory non-destructively, keeping the original evidence. mode='candidates' lists clusters of similar episodes, overlapping facts per entity, and open reviews; mode='apply' submits a curated plan (episode_rollups mark micro-episodes as retellings of a new canonical episode, fact_merges merge duplicate facts, fact_closures close outdated facts, fact_rejections drop transient states, principle_merges merge principles that say the same thing); mode='auto' runs the compaction with the server's own LLM.",
             schema(
                 json!({
                     "subject": subject_prop(),
@@ -446,6 +446,14 @@ fn all_tools() -> Vec<Value> {
                                     "decision": {"type": "string", "enum": ["approve", "reject", "keep_both"]},
                                     "note": {"type": "string"}
                                 }), &["review_id", "decision"])
+                            },
+                            "principle_merges": {
+                                "type": "array",
+                                "description": "Merge duplicate principles (from candidates.principle_groups): evidence moves to keep_id, absorbed ones are rejected",
+                                "items": schema(json!({
+                                    "keep_id": {"type": "string"},
+                                    "absorb_ids": {"type": "array", "items": {"type": "string"}}
+                                }), &["keep_id", "absorb_ids"])
                             }
                         }
                     }
@@ -833,14 +841,22 @@ async fn session_activity(st: &AppState, subject: &str, args: &Value) -> Result<
             Ok(text_result(out, Some(json!({"mode": "event", "events": events}))))
         }
         "filters" => {
-            let f = p.activity_filters(subject).await.map_err(|e| e.to_string())?;
+            let mut f = p.activity_filters(subject).await.map_err(|e| e.to_string())?;
+            // Agent cukup melihat proyek teraktif (ratusan nama memboroskan konteks); UI memakai API lengkap.
+            const TOP: usize = 30;
+            let total = f.project_counts.len();
+            f.project_counts.truncate(TOP);
+            f.projects = f.project_counts.iter().map(|(n, _)| n.clone()).collect();
+            let listed: Vec<String> = f.project_counts.iter().map(|(n, c)| format!("{n} ({c})")).collect();
+            let more =
+                if total > TOP { format!(" … dan {} proyek lain (cari dengan project=<nama>)", total - TOP) } else { String::new() };
             let out = format!(
-                "{} sesi ({} s.d. {}).\nClient: {}\nProyek: {}\nJenis event: {}",
+                "{} sesi ({} s.d. {}).\nClient: {}\nProyek teraktif (jumlah sesi): {}{more}\nJenis event: {}",
                 f.sessions,
                 f.from.as_deref().unwrap_or("?"),
                 f.to.as_deref().unwrap_or("?"),
                 f.clients.join(", "),
-                f.projects.join(", "),
+                listed.join(", "),
                 f.kinds.join(", ")
             );
             Ok(text_result(out, Some(json!({"mode": "filters", "filters": f}))))
@@ -1246,11 +1262,18 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                 "candidates" => {
                     let c = st.rt.pipeline.compact_candidates(&subject).await.map_err(|e| e.to_string())?;
                     let mut out = format!(
-                        "Kandidat pemadatan subjek '{subject}': {} klaster episode, {} grup fakta entitas, {} review terbuka.\n",
+                        "Kandidat pemadatan subjek '{subject}': {} klaster episode, {} grup fakta entitas, {} grup prinsip duplikat, {} review terbuka.\n",
                         c.episode_clusters.len(),
                         c.entity_fact_groups.len(),
+                        c.principle_groups.len(),
                         c.open_reviews.len()
                     );
+                    for (i, g) in c.principle_groups.iter().enumerate() {
+                        out.push_str(&format!("\n## Prinsip Duplikat #{} (gabung: principle_merges keep_id=butir pertama)\n", i + 1));
+                        for (id, st, conf, ev) in &g.principles {
+                            out.push_str(&format!("- [{id}] (keyakinan {conf:.2}, {ev} bukti) {st}\n"));
+                        }
+                    }
                     for (i, cl) in c.episode_clusters.iter().enumerate() {
                         out.push_str(&format!("\n## Klaster Episode #{} ({})\n", i + 1, cl.reason));
                         for ep in &cl.episodes {
@@ -1286,13 +1309,14 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                         serde_json::from_value(plan_val).map_err(|e| format!("format plan tidak valid: {e}"))?;
                     let rep = st.rt.pipeline.compact_apply(&subject, plan).await.map_err(|e| e.to_string())?;
                     let msg = format!(
-                        "Pemadatan diterapkan: {} episode kanonik dibuat (dari {} episode mikro), {} fakta digabung, {} fakta ditutup, {} fakta sesaat ditolak, {} review diselesaikan.",
+                        "Pemadatan diterapkan: {} episode kanonik dibuat (dari {} episode mikro), {} fakta digabung, {} fakta ditutup, {} fakta sesaat ditolak, {} review diselesaikan, {} prinsip digabung.",
                         rep.canonical_episodes_created,
                         rep.episodes_compacted,
                         rep.facts_merged,
                         rep.facts_closed,
                         rep.facts_rejected,
-                        rep.reviews_resolved
+                        rep.reviews_resolved,
+                        rep.principles_merged
                     );
                     Ok(text_result(msg, Some(json!({"mode": "apply", "report": rep}))))
                 }

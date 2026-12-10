@@ -180,7 +180,21 @@ pub fn detect_project(cwd: &Path) -> Option<ProjectId> {
     if is_ignored_dir(&cwd) {
         return None;
     }
-    basename(&cwd).map(|name| ProjectId { name, root_key: root_key_of(&cwd), root: cwd.clone(), worktree: None, from_git: false })
+    // Folder tanpa git bernama ID acak (workspace scratch klien, mis. `<hash-32>` atau UUID) bukan proyek:
+    // dulu menghasilkan "proyek" seperti e7a31be915e00a13932b69242c425a7d di daftar sesi.
+    basename(&cwd).filter(|n| !is_opaque_id(n)).map(|name| ProjectId {
+        name,
+        root_key: root_key_of(&cwd),
+        root: cwd.clone(),
+        worktree: None,
+        from_git: false,
+    })
+}
+
+/// Nama berupa ID acak: ≥ 16 karakter heksadesimal (boleh bertanda `-`, seperti UUID).
+pub fn is_opaque_id(name: &str) -> bool {
+    let hex: String = name.chars().filter(|c| *c != '-').collect();
+    hex.len() >= 16 && hex.chars().all(|c| c.is_ascii_hexdigit()) && hex.chars().any(|c| c.is_ascii_digit())
 }
 
 /// Kunci akar proyek lokal: path absolut dengan `/`, huruf kecil, `~` untuk HOME, tanpa
@@ -513,6 +527,66 @@ fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
         dir = d.parent();
     }
     None
+}
+
+/// Versi proyek dari manifest di akar repo: `Cargo.toml` (`[package]` atau `[workspace.package]`),
+/// `package.json`, atau `pyproject.toml` (`[project]`/`[tool.poetry]`). Tanpa proses eksternal.
+pub fn detect_manifest_version(root: &Path) -> Option<String> {
+    let read_toml = |name: &str| -> Option<toml::Value> { toml::from_str(&std::fs::read_to_string(root.join(name)).ok()?).ok() };
+    let str_at = |v: &toml::Value, path: &[&str]| -> Option<String> {
+        let mut cur = v;
+        for k in path {
+            cur = cur.get(k)?;
+        }
+        cur.as_str().map(str::to_string)
+    };
+    if let Some(v) = read_toml("Cargo.toml")
+        && let Some(ver) = str_at(&v, &["workspace", "package", "version"]).or_else(|| str_at(&v, &["package", "version"]))
+    {
+        return Some(ver);
+    }
+    if let Ok(txt) = std::fs::read_to_string(root.join("package.json"))
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+        && let Some(ver) = v.get("version").and_then(|x| x.as_str())
+    {
+        return Some(ver.to_string());
+    }
+    let v = read_toml("pyproject.toml")?;
+    str_at(&v, &["project", "version"]).or_else(|| str_at(&v, &["tool", "poetry", "version"]))
+}
+
+/// Jumlah berkas berubah/belum dilacak di working tree (`git status --porcelain`), atau `None`
+/// bila git tidak tersedia. Dibatasi 2 detik agar konteks proyek tidak tertahan.
+pub fn git_dirty_count(root: &Path) -> Option<usize> {
+    let mut child = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // Baca stdout di thread terpisah: keluaran besar memenuhi pipe dan menahan proses git.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut stdout, &mut out).ok().map(|_| out)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(15)),
+        }
+    }
+    let out = reader.join().ok()??;
+    Some(out.lines().filter(|l| !l.trim().is_empty()).count())
 }
 
 /// URL remote git (`origin` bila ada, selain itu remote pertama) dibaca langsung dari

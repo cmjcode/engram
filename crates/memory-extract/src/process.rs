@@ -245,7 +245,7 @@ impl Pipeline {
         let todo: Vec<usize> = items.iter().enumerate().filter(|(_, it)| it.about && it.route == Route::Episode).map(|(i, _)| i).collect();
         let known = self.known_entities_prompt(&subject.id).await?;
         let birth = subject.anchors.birth.map(iso);
-        let observed_default = source.occurred_from.clone().unwrap_or_else(|| source.created_at.chars().take(10).collect());
+        let observed_default = source.occurred_from.clone().unwrap_or_else(|| memory_core::time::local_day(&source.created_at));
         let total = todo.len();
         self.progress(job_id, "extract", 0, total).await;
         let results: Vec<(usize, Result<ExtractionOut>)> = stream::iter(todo.into_iter().map(|i| {
@@ -286,7 +286,7 @@ impl Pipeline {
         let text = self.vault.read_rel(&source.path)?;
         self.progress(job_id, "session", 0, 1).await;
         let known = self.known_entities_prompt(&subject.id).await?;
-        let observed = source.occurred_from.clone().unwrap_or_else(|| source.created_at.chars().take(10).collect());
+        let observed = source.occurred_from.clone().unwrap_or_else(|| memory_core::time::local_day(&source.created_at));
         let project = source.project.clone().or_else(|| source.meta["project"].as_str().map(str::to_string));
         let client = source.meta["client"].as_str().unwrap_or("agent").to_string();
         let user = prompts::session_user(&subject.name, project.as_deref(), &client, &observed, &known, &text);
@@ -529,8 +529,11 @@ impl Pipeline {
             return Ok(out);
         }
         let now = now_rfc3339();
-        let observed = seg.date.clone().or_else(|| src.occurred_from.clone()).unwrap_or_else(|| src.created_at.chars().take(10).collect());
-        let observed_date = parse_date(&observed).unwrap_or_else(|| chrono::Utc::now().date_naive());
+        // `created_at` adalah RFC 3339 UTC: ambil tanggal lokalnya, bukan 10 karakter pertama
+        // (sesi pukul 05:00 WIB = 22:00 UTC hari sebelumnya).
+        let observed =
+            seg.date.clone().or_else(|| src.occurred_from.clone()).unwrap_or_else(|| memory_core::time::local_day(&src.created_at));
+        let observed_date = parse_date(&observed).unwrap_or_else(|| memory_core::time::today());
         let anchors = &subject.anchors;
 
         // Waktu episode.
@@ -583,8 +586,19 @@ impl Pipeline {
                 .or_else(|| EntityKind::infer_from_name(name))
                 .unwrap_or(EntityKind::Person)
         };
+        // Frasa deskriptif ("Fakta usang", "ambang 0,45") bukan entitas; batasi juga jumlahnya
+        // (satu episode audit pernah menghasilkan 18 entitas, kebanyakan frasa).
+        let mut kept_entities = 0usize;
         for e in &ext.entities {
-            res.resolve(&e.name, EntityKind::parse_with_name(&e.kind, &e.name), &e.aliases, &e.description, e.is_self, ep_id).await?;
+            let kind = EntityKind::parse_with_name(&e.kind, &e.name);
+            if !e.is_self && is_junk_entity(&e.name, kind) {
+                continue;
+            }
+            if !e.is_self && kept_entities >= MAX_ENTITIES_PER_EPISODE {
+                continue;
+            }
+            kept_entities += 1;
+            res.resolve(&e.name, kind, &e.aliases, &e.description, e.is_self, ep_id).await?;
         }
 
         // Kekerabatan.
@@ -649,8 +663,13 @@ impl Pipeline {
                 out.rejected += 1;
                 continue;
             }
+            // Pelaku fakta harus nama diri; "kalimat prinsip berawalan ..." bukan fakta tentang entitas.
+            if is_junk_entity(&fo.subject, kind_of(&fo.subject)) {
+                out.rejected += 1;
+                continue;
+            }
             let ent = res.resolve(&fo.subject, kind_of(&fo.subject), &[], "", false, ep_id).await?;
-            let obj = if fo.object_is_entity {
+            let obj = if fo.object_is_entity && !is_junk_entity(&fo.object, kind_of(&fo.object)) {
                 let k = match kind_of(&fo.object) {
                     EntityKind::Person if fo.category.contains("politik") => EntityKind::Org,
                     k => k,
@@ -696,6 +715,7 @@ impl Pipeline {
                 superseded_by: None,
                 supersedes: None,
                 created_at: now.clone(),
+                verified_at: None,
             };
             if quarantined {
                 out.quarantined += 1;
@@ -726,12 +746,14 @@ impl Pipeline {
         }
 
         // Siklus hidup lintas kategori: versi lama & masalah yang sudah diselesaikan ditutup.
-        let resolver = ext
-            .obs_type
-            .as_deref()
-            .map(|t| t.trim().to_lowercase())
-            .filter(|t| crate::reconcile::RESOLVING_OBS_TYPES.contains(&t.as_str()))
-            .map(|_| format!("{} {}", ext.title, ext.summary));
+        // Penyelesai: episode bugfix/fitur/perubahan, atau episode tanpa jenis (mis. dari `remember`)
+        // yang judul/ringkasannya melaporkan perbaikan.
+        let resolver_text = format!("{} {}", ext.title, ext.summary);
+        let resolver = match ext.obs_type.as_deref().map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty()) {
+            Some(t) => crate::reconcile::RESOLVING_OBS_TYPES.contains(&t.as_str()),
+            None => crate::reconcile::text_reports_resolution(&resolver_text),
+        }
+        .then_some(resolver_text);
         actions.extend(self.lifecycle_actions(&actions, &res, resolver.as_deref(), &iso(observed_date)).await?);
 
         // Keputusan, kutipan, sinyal sifat: hanya kutipan yang ada di teks.
@@ -884,7 +906,10 @@ impl Pipeline {
         for r in &res.reviews {
             tx.upsert("review_item", &r.id, r, None)?;
         }
-        if let Some(cid) = &retelling_of {
+        // Hanya penceritaan ulang sungguhan yang menaikkan hitungan. Snapshot dokumen yang diimpor ulang
+        // (mis. "Folder penting" tiap pembaruan) dan giliran sesi agent bertopik sama bukan penceritaan
+        // ulang; dulu keduanya menaikkan retell_count sampai >10.000 dan mendominasi indeks "sering diceritakan".
+        if let Some(cid) = retelling_of.as_ref().filter(|_| src.kind.counts_as_retelling()) {
             tx.raw(
                 "UPDATE type::record('episode', $retell_cid) SET retell_count += 1, importance = math::min([importance + 0.05, 1]) RETURN NONE;",
                 memory_store::binds! {"retell_cid" => cid},
@@ -926,7 +951,7 @@ impl Pipeline {
             significance: None,
             date: item.occurred_at.clone(),
         };
-        let observed = seg.date.clone().unwrap_or_else(|| item.created_at.chars().take(10).collect());
+        let observed = seg.date.clone().unwrap_or_else(|| memory_core::time::local_day(&item.created_at));
         let known = self.known_entities_prompt(&subject.id).await?;
         let ext = match self.extract(&subject.name, &observed, subject.anchors.birth.map(iso).as_deref(), &known, &seg.text).await {
             Ok(v) => v,
@@ -991,6 +1016,14 @@ impl Pipeline {
             .map(|f| Action::Update(Box::new(f)))
             .collect())
     }
+}
+
+/// Entitas (selain subjek) paling banyak yang disimpan per episode.
+const MAX_ENTITIES_PER_EPISODE: usize = 12;
+
+/// Nama entitas non-manusia yang sebenarnya frasa deskriptif.
+fn is_junk_entity(name: &str, kind: EntityKind) -> bool {
+    !matches!(kind, EntityKind::Person | EntityKind::Org | EntityKind::Place) && memory_core::text::is_descriptive_phrase(name)
 }
 
 /// Entitas paling banyak yang diperiksa siklus hidup faktanya per episode.

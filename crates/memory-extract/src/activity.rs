@@ -112,6 +112,10 @@ pub struct SessionSummary {
 pub struct ActivityFilters {
     pub clients: Vec<String>,
     pub projects: Vec<String>,
+    /// Proyek urut jumlah sesi (terbanyak dulu); ejaan beda huruf besar/kecil digabung ke ejaan
+    /// yang paling sering, nama ID acak dilewati.
+    #[serde(default)]
+    pub project_counts: Vec<(String, usize)>,
     pub sessions: usize,
     #[serde(default)]
     pub from: Option<String>,
@@ -318,6 +322,21 @@ impl Pipeline {
         }
         f.clients.sort();
         f.projects.sort();
+        let mut by_key: std::collections::HashMap<String, std::collections::HashMap<String, usize>> = Default::default();
+        for p in all.iter().filter_map(|s| s.project.as_deref()).filter(|p| !memory_core::project::is_opaque_id(p)) {
+            *by_key.entry(p.to_lowercase()).or_default().entry(p.to_string()).or_default() += 1;
+        }
+        let mut counts: Vec<(String, usize)> = by_key
+            .into_values()
+            .map(|spellings| {
+                let total = spellings.values().sum();
+                let name =
+                    spellings.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|(n, _)| n).unwrap_or_default();
+                (name, total)
+            })
+            .collect();
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        f.project_counts = counts;
         Ok(f)
     }
 

@@ -56,11 +56,11 @@ const USEFUL_BOOST: f32 = 0.05;
 const STALE_EPISODE_PENALTY: f32 = 0.2;
 
 fn today() -> String {
-    chrono::Utc::now().format("%Y-%m-%d").to_string()
+    memory_core::time::today_iso()
 }
 
 fn yesterday() -> String {
-    (chrono::Utc::now().date_naive() - chrono::Duration::days(1)).format("%Y-%m-%d").to_string()
+    (memory_core::time::today() - chrono::Duration::days(1)).format("%Y-%m-%d").to_string()
 }
 
 /// Pisahkan awalan jenis (`f:`, `ls:`, `ep:`, `pr:`) dari ID.
@@ -96,8 +96,9 @@ impl Pipeline {
             let result = match verdict {
                 Verdict::Useful => {
                     let c = (f.confidence + USEFUL_BOOST).min(0.99);
-                    self.store.patch("fact", &id, json!({"confidence": c})).await?;
-                    format!("keyakinan {:.2} → {c:.2}", f.confidence)
+                    let day = memory_core::time::today_iso();
+                    self.store.patch("fact", &id, json!({"confidence": c, "verified_at": day})).await?;
+                    format!("keyakinan {:.2} → {c:.2}, dicek {day}", f.confidence)
                 }
                 Verdict::Wrong => {
                     self.store.patch("fact", &id, json!({"status": "rejected", "ongoing": false})).await?;

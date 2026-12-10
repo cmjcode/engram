@@ -21,15 +21,27 @@ fn default_hub(config: &Path, hub: Option<&str>) -> Option<String> {
     hub.map(str::trim)
         .filter(|h| !h.is_empty())
         .map(str::to_string)
-        .or_else(|| std::fs::read_to_string(config).ok().and_then(|s| memory_core::MemoryConfig::from_toml(&s).ok()).and_then(|c| c.repo_share.hub_url).filter(|h| !h.trim().is_empty()))
+        .or_else(|| {
+            std::fs::read_to_string(config)
+                .ok()
+                .and_then(|s| memory_core::MemoryConfig::from_toml(&s).ok())
+                .and_then(|c| c.repo_share.hub_url)
+                .filter(|h| !h.trim().is_empty())
+        })
         .or_else(|| HubCreds::load().map(|c| c.hub))
 }
 
 pub async fn login(config: &Path, hub: Option<&str>, provider: &str, no_browser: bool, json_mode: bool) -> Result<()> {
-    let hub = default_hub(config, hub).context("sebut hub tim: `engram login --hub https://engram.tim.id` (atau isi [repo_share] hub_url)")?;
+    let hub =
+        default_hub(config, hub).context("sebut hub tim: `engram login --hub https://engram.tim.id` (atau isi [repo_share] hub_url)")?;
     let info = HubClient::anonymous(&hub)?.info().await.with_context(|| format!("hub {hub} tidak bisa dihubungi"))?;
     let provider = provider.trim().to_ascii_lowercase();
-    anyhow::ensure!(info.providers.contains(&provider), "hub {} tidak menyediakan login {provider} (tersedia: {})", info.name, info.providers.join(", "));
+    anyhow::ensure!(
+        info.providers.contains(&provider),
+        "hub {} tidak menyediakan login {provider} (tersedia: {})",
+        info.name,
+        info.providers.join(", ")
+    );
     let flow = LoginFlow::start(&hub, &provider)?;
     let opened = !no_browser && open_browser(&flow.url);
     if opened {
@@ -86,7 +98,12 @@ pub async fn whoami(json_mode: bool) -> Result<()> {
 }
 
 pub async fn health(url: &str) -> Result<()> {
-    let r = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?.get(format!("{}/api/health", url.trim_end_matches('/'))).send().await?;
+    let r = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?
+        .get(format!("{}/api/health", url.trim_end_matches('/')))
+        .send()
+        .await?;
     anyhow::ensure!(r.status().is_success(), "server menjawab {}", r.status());
     println!("ok");
     Ok(())

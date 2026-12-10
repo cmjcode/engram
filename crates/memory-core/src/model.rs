@@ -68,6 +68,13 @@ impl SourceKind {
 
     /// Sumber yang isinya umumnya terjadi pada tanggal sumber direkam/diamati
     /// bila teks tidak menyebut waktu masa lalu secara eksplisit.
+    /// Episode mirip dari sumber ini dihitung sebagai penceritaan ulang (menaikkan `retell_count`).
+    /// Dokumen (snapshot yang diimpor ulang setiap berubah) dan sesi agent (topik kerja yang berulang
+    /// setiap giliran) tidak: kemiripan di sana tidak berarti pengguna menceritakan ulang.
+    pub fn counts_as_retelling(self) -> bool {
+        !matches!(self, SourceKind::Document | SourceKind::AgentSession)
+    }
+
     pub fn defaults_to_observed_date(self) -> bool {
         matches!(
             self,
@@ -229,6 +236,31 @@ impl Decision {
     pub fn is_proposal(&self) -> bool {
         is_proposal_label(self.decided_by.as_deref())
     }
+
+    /// Tindakannya hanya diagnosis ("Mengidentifikasi bahwa ...", "Menemukan akar masalah ..."),
+    /// bukan pilihan tindakan. Ekstraksi lama menyimpannya sebagai keputusan; agent membacanya
+    /// seolah masalah itu masih terbuka.
+    pub fn is_diagnosis(&self) -> bool {
+        const VERBS: &[&str] = &[
+            "mengidentifikasi",
+            "teridentifikasi",
+            "menemukan",
+            "ditemukan",
+            "mendiagnosis",
+            "menganalisis",
+            "menganalisa",
+            "menyelidiki",
+            "mengamati",
+            "mendeteksi",
+            "identified",
+            "found",
+            "diagnosed",
+            "investigated",
+            "discovered",
+        ];
+        let first = crate::text::normalize(&self.action).split_whitespace().next().unwrap_or_default().to_string();
+        VERBS.contains(&first.as_str())
+    }
 }
 
 /// Label `decided_by` yang berarti usulan (toleran ejaan).
@@ -362,9 +394,16 @@ pub fn obs_type_label(t: Option<&str>) -> &'static str {
 }
 
 impl Episode {
-    /// Perkiraan token bila teks penuh episode diambil (karakter / 4).
+    /// Perkiraan token bila episode diambil penuh lewat `get_episodes` (karakter / 4):
+    /// teks, ringkasan, keputusan, dan kutipan, ditambah ~40 token kepala (judul, proyek, konsep).
     pub fn approx_tokens(&self) -> usize {
-        (self.text.chars().count() + self.summary.chars().count()) / 4
+        let decisions: usize = self
+            .decisions
+            .iter()
+            .map(|d| d.situation.chars().count() + d.action.chars().count() + d.reason.as_deref().map_or(0, |r| r.chars().count()))
+            .sum();
+        let quotes: usize = self.quotes.iter().map(|q| q.chars().count()).sum();
+        (self.text.chars().count() + self.summary.chars().count() + decisions + quotes) / 4 + 40
     }
 
     /// Label waktu manusiawi dengan fallback ke `time_start`, `observed_at`, atau `created_at`
@@ -960,6 +999,10 @@ pub struct Fact {
     pub supersedes: Option<String>,
     #[serde(default)]
     pub created_at: String,
+    /// Tanggal (ISO) terakhir agent/pengguna memastikan fakta ini masih benar (`feedback` useful).
+    /// Ditampilkan agar agent tahu fakta mana yang perlu dicek dulu ke kode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
 }
 
 impl Fact {
@@ -1614,6 +1657,7 @@ mod tests {
             superseded_by: None,
             supersedes: None,
             created_at: String::new(),
+            verified_at: None,
         }
     }
 

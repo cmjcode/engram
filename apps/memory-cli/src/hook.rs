@@ -16,7 +16,17 @@ use serde_json::{Value, json};
 use memory_core::project::detect_project;
 
 /// Tool yang tidak pernah layak jadi observasi (termasuk tool engram sendiri: cegah umpan balik).
-const SKIP_TOOLS: &[&str] = &["TodoWrite", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "ToolSearch", "ListMcpResourcesTool", "ReadMcpResourceTool", "Monitor", "ScheduleWakeup"];
+const SKIP_TOOLS: &[&str] = &[
+    "TodoWrite",
+    "AskUserQuestion",
+    "ExitPlanMode",
+    "EnterPlanMode",
+    "ToolSearch",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+    "Monitor",
+    "ScheduleWakeup",
+];
 const PAYLOAD_MAX: usize = 64 * 1024;
 
 struct Conn {
@@ -39,7 +49,10 @@ fn connection(config: &Path) -> Conn {
         && let Ok(v) = serde_json::from_str::<Value>(&s)
     {
         if base.is_none() {
-            base = v["url"].as_str().map(|u| u.trim_end_matches('/').to_string()).or_else(|| v["mcp_url"].as_str().map(|u| u.trim_end_matches("/mcp").to_string()));
+            base = v["url"]
+                .as_str()
+                .map(|u| u.trim_end_matches('/').to_string())
+                .or_else(|| v["mcp_url"].as_str().map(|u| u.trim_end_matches("/mcp").to_string()));
         }
         if token.is_none() {
             token = v["token"].as_str().map(str::to_string).filter(|t| !t.is_empty());
@@ -73,7 +86,8 @@ fn str_of(v: &Value, keys: &[&str]) -> Option<String> {
 }
 
 fn looks_base64(s: &str) -> bool {
-    s.len() > 2000 && s.bytes().take(4000).all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=' || b == b'\n' || b == b'\r')
+    s.len() > 2000
+        && s.bytes().take(4000).all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=' || b == b'\n' || b == b'\r')
 }
 
 /// Buang gambar (base64 / blok image) dari payload tool dan pangkas string raksasa.
@@ -182,7 +196,14 @@ fn claude_transcript(path: &str) -> TranscriptTurn {
                 if parts.iter().any(|p| p["type"] == "tool_result") {
                     continue;
                 }
-                parts.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).map(str::trim).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
+                parts
+                    .iter()
+                    .filter(|p| p["type"] == "text")
+                    .filter_map(|p| p["text"].as_str())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
             }
             _ => String::new(),
         };
@@ -285,7 +306,8 @@ async fn post(http: &reqwest::Client, c: &Conn, client: &str, event: &str, body:
 /// Kirim ulang event yang tertunda (maks 25 per panggilan, best effort).
 async fn drain_spool(http: &reqwest::Client, c: &Conn) {
     let Ok(rd) = std::fs::read_dir(spool_dir(c)) else { return };
-    let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+    let mut files: Vec<PathBuf> =
+        rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     files.sort();
     for f in files.into_iter().take(25) {
         let Ok(s) = std::fs::read_to_string(&f) else { continue };
@@ -328,7 +350,13 @@ pub(crate) fn server(config: &Path) -> (String, Option<String>) {
 /// Jalankan aksi `engram repo ...` lewat server yang sedang berjalan (server memegang kunci
 /// database). `None` bila server tidak bisa dihubungi atau belum mengenal aksi ini; CLI lalu
 /// membuka vault langsung.
-pub async fn repo_via_server(config: &Path, subject: Option<&str>, cwd: &Path, project: Option<&str>, options: Value) -> Option<Result<Value, String>> {
+pub async fn repo_via_server(
+    config: &Path,
+    subject: Option<&str>,
+    cwd: &Path,
+    project: Option<&str>,
+    options: Value,
+) -> Option<Result<Value, String>> {
     let c = connection(config);
     let http = reqwest::Client::builder().connect_timeout(Duration::from_millis(400)).build().ok()?;
     let body = json!({"subject": subject, "cwd": cwd, "project": project, "options": options});
@@ -360,16 +388,26 @@ pub async fn run(config: &Path, client: &str, event: &str) -> anyhow::Result<()>
     let antigravity = client == "antigravity";
     let fallback_out = || if antigravity { json!({"decision": "allow"}) } else { json!({}) };
 
-    let cwd = str_of(&payload, &["cwd", "workspaceRoot", "projectDir"]).or_else(|| payload["workspacePaths"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(str::to_string)).or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string()));
+    let cwd = str_of(&payload, &["cwd", "workspaceRoot", "projectDir"])
+        .or_else(|| payload["workspacePaths"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(str::to_string))
+        .or_else(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().to_string()));
     let (project, worktree) = project_fields(cwd.as_deref());
-    let session_id = str_of(&payload, &["session_id", "sessionId", "conversationId", "conversation_id"]).unwrap_or_else(|| format!("{client}-{}", cwd.as_deref().map(|c| blake3::hash(c.as_bytes()).to_hex()[..12].to_string()).unwrap_or_else(|| "tanpa-cwd".into())));
-    let spool_pending = std::fs::read_dir(spool_dir(&c)).map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|x| x == "json")).count()).unwrap_or(0);
+    let session_id = str_of(&payload, &["session_id", "sessionId", "conversationId", "conversation_id"]).unwrap_or_else(|| {
+        format!(
+            "{client}-{}",
+            cwd.as_deref().map(|c| blake3::hash(c.as_bytes()).to_hex()[..12].to_string()).unwrap_or_else(|| "tanpa-cwd".into())
+        )
+    });
+    let spool_pending = std::fs::read_dir(spool_dir(&c))
+        .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|x| x == "json")).count())
+        .unwrap_or(0);
     let mut body = json!({"session_id": session_id, "project": project, "cwd": cwd, "worktree": worktree, "spool_pending": spool_pending});
 
     let (server_event, timeout) = match event.as_str() {
         "context" | "session-start" => {
             body["max_chars"] = json!(std::env::var("ENGRAM_INJECT_MAX_CHARS").ok().and_then(|v| v.parse::<usize>().ok()));
-            ("context", Duration::from_millis(2500))
+            // Hook SessionStart dipasang dengan batas 5 dtk; sisakan ~1 dtk untuk proses & keluaran.
+            ("context", Duration::from_millis(4000))
         }
         "session-init" | "user-prompt" => {
             let prompt = str_of(&payload, &["prompt", "user_prompt", "lastUserInput"]).map(|p| clean_user_text(&p)).unwrap_or_default();
@@ -393,13 +431,25 @@ pub async fn run(config: &Path, client: &str, event: &str) -> anyhow::Result<()>
             body["tool_name"] = json!(tool_name);
             body["tool_use_id"] = json!(str_of(&payload, &["tool_use_id", "toolUseId"]));
             body["tool_input"] = strip_images(payload.get("tool_input").cloned().unwrap_or(Value::Null), 0);
-            body["tool_response"] = strip_images(payload.get("tool_response").cloned().or_else(|| payload.get("tool_result").cloned()).or_else(|| payload.get("error").cloned()).unwrap_or(Value::Null), 0);
-            body["failed"] = json!(payload["hook_event_name"].as_str() == Some("PostToolUseFailure") || payload.get("error").is_some_and(|e| !e.is_null()));
+            body["tool_response"] = strip_images(
+                payload
+                    .get("tool_response")
+                    .cloned()
+                    .or_else(|| payload.get("tool_result").cloned())
+                    .or_else(|| payload.get("error").cloned())
+                    .unwrap_or(Value::Null),
+                0,
+            );
+            body["failed"] = json!(
+                payload["hook_event_name"].as_str() == Some("PostToolUseFailure") || payload.get("error").is_some_and(|e| !e.is_null())
+            );
             ("observation", Duration::from_millis(2000))
         }
         "summarize" | "stop" | "pre-compact" | "session-end" | "turn" => {
             let mut turn = match client.as_str() {
-                "antigravity" => str_of(&payload, &["transcriptPath", "transcript_path"]).map(|p| antigravity_transcript(&p)).unwrap_or_default(),
+                "antigravity" => {
+                    str_of(&payload, &["transcriptPath", "transcript_path"]).map(|p| antigravity_transcript(&p)).unwrap_or_default()
+                }
                 "gemini-cli" | "gemini" => TranscriptTurn {
                     user: str_of(&payload, &["prompt"]).map(|x| clean_user_text(&x)),
                     assistant: str_of(&payload, &["prompt_response", "response"]),
@@ -505,6 +555,16 @@ pub async fn run(config: &Path, client: &str, event: &str) -> anyhow::Result<()>
             emit(fallback_out());
             drain_spool(&http, &c).await;
         }
+        (Err(_), "context") => {
+            // Jangan diam: tanpa catatan ini agent mengira memang tidak ada memori proyek dan
+            // tidak memanggil project_context (terjadi saat server baru start setelah upgrade).
+            let proj = project.as_deref().unwrap_or("<nama proyek>");
+            let note = format!(
+                "# engram: konteks memori TIDAK termuat\nServer engram tidak merespons dalam {} dtk saat sesi dimulai. Memori proyek tetap ada: panggil `project_context(project=\"{proj}\")` sebelum mulai bekerja.",
+                timeout.as_secs()
+            );
+            emit(json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": note}}));
+        }
         (Err(retry), _) => {
             if *retry && !matches!(server_event, "context" | "file-context" | "repo-sync" | "repo-export") {
                 spool_write(&c, &client, server_event, &body);
@@ -513,7 +573,11 @@ pub async fn run(config: &Path, client: &str, event: &str) -> anyhow::Result<()>
         }
     }
     if std::env::var_os("ENGRAM_HOOK_DEBUG").is_some() {
-        eprintln!("engram hook {client} {event}: {} dalam {} ms", if result.is_ok() { "ok" } else { "gagal" }, started.elapsed().as_millis());
+        eprintln!(
+            "engram hook {client} {event}: {} dalam {} ms",
+            if result.is_ok() { "ok" } else { "gagal" },
+            started.elapsed().as_millis()
+        );
     }
     Ok(())
 }
@@ -571,7 +635,8 @@ mod tests {
                 json!({"type": "PLANNER_RESPONSE", "content": "", "tool_calls": [
                     {"name": "read_file", "arguments": {"Path": "/repo/crates/memory-retrieve/src/recall.rs"}},
                     {"name": "edit_file", "arguments": {"Path": "/repo/crates/memory-retrieve/src/recall.rs"}}
-                ]}).to_string(),
+                ]})
+                .to_string(),
                 json!({"type": "PLANNER_RESPONSE", "content": "Recall sudah dioptimasi dengan batch query."}).to_string(),
             ]
             .join("\n"),

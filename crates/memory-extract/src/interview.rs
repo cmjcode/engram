@@ -63,7 +63,7 @@ impl Pipeline {
             .store
             .list_episodes(subject, &EpisodeFilter { status: Some(EpisodeStatus::Active), limit: 20_000, ..Default::default() })
             .await?;
-        let current_age = subj.anchors.age_at(chrono::Utc::now().date_naive());
+        let current_age = subj.anchors.age_at(memory_core::time::today());
         let has_biographic_phases = subj.anchors.birth.is_some() || eps.iter().any(|e| e.life_phase.is_some());
         let mut gaps = Vec::new();
         if has_biographic_phases {

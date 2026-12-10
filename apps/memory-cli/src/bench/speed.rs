@@ -116,7 +116,13 @@ pub async fn run(cfg: &MemoryConfig, n: usize, queries: usize, index: &str, dir:
     let size = dir_size(&path);
     println!("\nHasil:");
     println!("  tulis          : {:.1} dtk total, {:.0} episode/detik", write_secs, n as f64 / write_secs);
-    println!("  vektor top-10  : p50 {:.1} ms, p95 {:.1} ms, p99 {:.1} ms (rata-rata {:.1} hasil)", pct(&lat, 0.5), pct(&lat, 0.95), pct(&lat, 0.99), found as f64 / queries.max(1) as f64);
+    println!(
+        "  vektor top-10  : p50 {:.1} ms, p95 {:.1} ms, p99 {:.1} ms (rata-rata {:.1} hasil)",
+        pct(&lat, 0.5),
+        pct(&lat, 0.95),
+        pct(&lat, 0.99),
+        found as f64 / queries.max(1) as f64
+    );
     println!("  BM25 top-10    : p50 {:.1} ms, p95 {:.1} ms", pct(&ft, 0.5), pct(&ft, 0.95));
     println!("  ukuran di disk : {:.1} MB", size as f64 / 1e6);
     Ok(())

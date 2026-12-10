@@ -385,6 +385,19 @@ pub async fn serve(state: AppState, bind: &str, shutdown: tokio::sync::watch::Re
 /// Seperti [`serve`], tetapi dengan listener yang sudah dibuka (dipakai aplikasi desktop).
 pub async fn serve_listener(state: AppState, listener: tokio::net::TcpListener, mut shutdown: tokio::sync::watch::Receiver<bool>) -> std::io::Result<()> {
     tracing::info!("UI & API: http://{}", listener.local_addr()?);
+    // Panaskan cache embedding prinsip (ratusan kalimat): tanpa ini permintaan konteks pertama setelah
+    // server start bisa melewati batas waktu hook SessionStart dan agent mulai tanpa memori.
+    {
+        let rt = state.rt.clone();
+        tokio::spawn(async move {
+            let subjects = rt.store.list_subjects().await.unwrap_or_default();
+            for s in subjects {
+                if let Err(e) = rt.retriever.relevant_principles(&s.id, "pemanasan cache", 1).await {
+                    tracing::debug!(error = %e, subject = %s.id, "pemanasan cache prinsip gagal");
+                }
+            }
+        });
+    }
     // ConnectInfo: IP klien untuk pembatas laju & audit hub.
     axum::serve(listener, router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async move {

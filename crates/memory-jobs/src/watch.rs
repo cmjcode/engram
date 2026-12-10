@@ -599,7 +599,7 @@ fn collect_file_excerpts(root: &Path, rel_paths: &[String], max_chars: usize) ->
 fn build_agy_prompt(subject_name: &str, folder: &WatchedFolder, snap: &TreeSnapshot, diff: &TreeDiff) -> String {
     let file_list: Vec<String> = snap.files.keys().take(200).cloned().collect();
     let tree_preview = file_list.join("\n- ");
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let today = memory_core::time::today_iso();
 
     if diff.initial || folder.last_summary.is_none() {
         let all_keys: Vec<String> = snap.files.keys().cloned().collect();
@@ -811,8 +811,8 @@ async fn scan_one_locked(rt: &Runtime, id_or_path: &str, force: bool, min_age_se
         sub_diff.initial = diff.initial || (multi_repo && !seen_before && !sub_snap.files.is_empty());
     }
 
-    let now_iso = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let stamp = chrono::Utc::now().format("%Y-%m-%d %H:%M").to_string();
+    let now_iso = memory_core::time::today_iso();
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
     let mut failed_units: Vec<String> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for (u, (sub_snap, sub_diff)) in &units {
@@ -1584,6 +1584,7 @@ mod tests {
             superseded_by: None,
             supersedes: None,
             created_at: "2026-11-06T00:00:00Z".into(),
+            verified_at: None,
         };
         let f_new = Fact {
             id: "f_new_1".into(),
@@ -1607,6 +1608,7 @@ mod tests {
             superseded_by: None,
             supersedes: None,
             created_at: "2026-11-06T00:00:00Z".into(),
+            verified_at: None,
         };
         rt.store.put_fact(&f_old).await.unwrap();
         rt.store.put_fact(&f_new).await.unwrap();

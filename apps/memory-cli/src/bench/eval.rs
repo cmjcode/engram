@@ -204,7 +204,14 @@ pub async fn eval_pipeline(cfg: &MemoryConfig) -> Result<(Pipeline, tempfile::Te
 
 fn cache_key(cfg: &MemoryConfig, subject: &str, kind: SourceKind, body: &str) -> String {
     let mut h = blake3::Hasher::new();
-    for part in [cfg.llm.light_model.as_str(), prompts::SEGMENT_SYSTEM, subject, &format!("{kind:?}"), &cfg.pipeline.max_window_chars.to_string(), body] {
+    for part in [
+        cfg.llm.light_model.as_str(),
+        prompts::SEGMENT_SYSTEM,
+        subject,
+        &format!("{kind:?}"),
+        &cfg.pipeline.max_window_chars.to_string(),
+        body,
+    ] {
         h.update(part.as_bytes());
         h.update(&[0]);
     }
@@ -354,7 +361,10 @@ pub async fn run(cfg: &MemoryConfig, cases: &[Case], refresh: bool, out: Option<
         "Lapis A — penyaringan (promote {:.2}, gray {:.2}, bio {:.2}, max_noise {:.2}, min_chars {})\n",
         s.promote_threshold, s.gray_threshold, s.biographic_threshold, s.max_noise_ratio, s.min_chars
     );
-    println!("{:<28} {:>6} {:>8} {:>6} | {:>8} {:>9} {:>11} | {:>6} {:>7}", "kasus", "segmen", "episode", "gray", "penting", "recall", "+review", "noise", "bocor");
+    println!(
+        "{:<28} {:>6} {:>8} {:>6} | {:>8} {:>9} {:>11} | {:>6} {:>7}",
+        "kasus", "segmen", "episode", "gray", "penting", "recall", "+review", "noise", "bocor"
+    );
     let line = |name: &str, m: &Metrics| {
         println!(
             "{:<28} {:>6} {:>8} {:>6} | {:>8} {:>9} {:>11} | {:>6} {:>7}",
