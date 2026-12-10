@@ -423,13 +423,16 @@ mod tests {
 
     #[test]
     fn measures_recall_and_leak() {
-        let important = "Akhirnya aku memutuskan keluar dari kantor Pertamina dan pindah ke Jogja, berat sekali meninggalkan Bapak sendirian di Klaten.";
+        // Tanpa istilah bisnis: "keluar dari kantor Pertamina" terdeteksi `business_fact`, yang
+        // sengaja dipromosikan melewati ambang apa pun, sehingga bagian "ambang mustahil" di bawah
+        // tidak bisa diuji dengan kalimat itu.
+        let important = "Akhirnya aku memutuskan pindah ke Jogja, berat sekali meninggalkan Bapak sendirian di Klaten.";
         let c = CaseData {
             name: "t".into(),
             kind: SourceKind::Chat,
             segs: vec![seg(important, 0.9), seg("oke sip wkwk", 0.0)],
             labels: vec![
-                Label { quote: "keluar dari kantor".into(), important: true, seg: Some(0) },
+                Label { quote: "pindah ke Jogja".into(), important: true, seg: Some(0) },
                 Label { quote: "oke sip".into(), important: false, seg: Some(1) },
                 Label { quote: "tidak ada".into(), important: true, seg: None },
             ],

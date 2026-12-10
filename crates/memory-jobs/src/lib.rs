@@ -69,8 +69,11 @@ pub fn legacy_vault_message(root: &std::path::Path) -> String {
         "vault {} masih berformat engram v0.3 (RocksDB di db/), yang tidak bisa dibuka SurrealDB 4. \
          Migrasi: (1) dengan engram 0.3 jalankan `engram backup vault-v3.tar.gz`; \
          (2) dengan engram 0.4 jalankan `engram vault migrate-v3 vault-v3.tar.gz`. \
-         Embedding dihitung ulang dan db/ lama diarsipkan sebagai db-rocksdb-v3.bak/.",
-        root.display()
+         Embedding dihitung ulang dan db/ lama diarsipkan sebagai db-rocksdb-v3.bak/. \
+         Bila ini bukan vault yang dimaksud, periksa `memory.toml` di folder kerja atau beri --config \
+         (konfigurasi aplikasi: {}).",
+        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()).display(),
+        memory_core::paths::data_dir().join("memory.toml").display()
     )
 }
 
@@ -135,6 +138,11 @@ impl Runtime {
 
     async fn open_inner(cfg: MemoryConfig, llm: Arc<dyn LlmProvider>, embedder: Arc<dyn Embedder>, allow_legacy: bool) -> Result<Self> {
         let vault = Vault::new(&cfg.vault.path);
+        // Cek format lama SEBELUM `init`: dulu `init` membuat `db-skv/` kosong lebih dulu, lalu
+        // pembukaan gagal dan meninggalkan folder kosong di vault v0.3.
+        if !allow_legacy && !matches!(cfg.vault.engine.as_str(), "mem") && vault.needs_v3_migration() {
+            return Err(JobError::Invalid(legacy_vault_message(vault.root())));
+        }
         vault.init()?;
         if cfg.vault.engine != "mem"
             && let Some(old) = storage::apply_pending_rebuild(vault.root())?

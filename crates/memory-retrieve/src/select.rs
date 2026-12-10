@@ -5,7 +5,7 @@
 //! terbaru (perilaku sekarang), keputusan & aturan (dalam jendela waktu), dan yang sering
 //! diceritakan ulang/dirujuk. Kuota yang tidak terisi dikembalikan ke keranjang terbaru.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use memory_core::model::Episode;
 
@@ -132,9 +132,25 @@ pub fn dedup_near_duplicates(eps: Vec<Episode>) -> Vec<Episode> {
 ///
 /// Keranjang keputusan & sering dirujuk diisi dari kolamnya masing-masing tanpa episode
 /// yang sudah masuk keranjang terbaru; kuota yang tersisa kembali ke keranjang terbaru.
+/// Observasi "terbaru" paling banyak dari satu sesi/sumber. Satu sesi perbaikan bisa
+/// menghasilkan belasan pecahan mikro (15 baris "Terbaru" semuanya dari sesi 10 Des), sehingga
+/// sesi lain dan keputusan lama tidak terlihat sama sekali.
+pub const MAX_RECENT_PER_SESSION: usize = 3;
+
+/// Kunci pengelompokan observasi per sesi agent, atau per sumber bila bukan dari sesi.
+fn session_key(e: &Episode) -> &str {
+    e.session_id.as_deref().filter(|s| !s.is_empty()).unwrap_or(e.source_id.as_str())
+}
+
 pub fn pick_index(recent: &[Episode], rules: &[Episode], frequent: &[Episode], q: Quotas) -> Picked {
     let mut used: HashSet<&str> = HashSet::new();
     let mut out = Picked::default();
+    let mut per_session: HashMap<String, usize> = HashMap::new();
+    let mut session_room = |e: &Episode| {
+        let n = per_session.entry(session_key(e).to_string()).or_default();
+        *n += 1;
+        *n <= MAX_RECENT_PER_SESSION
+    };
     // Episode yang hampir kembar dengan yang sudah terpilih dilewati (dan ditandai terpakai).
     let fresh = |out: &Picked, e: &Episode| !out.all().any(|k| near_duplicate_episode(k, e));
     let mut recent_iter = recent.iter();
@@ -142,7 +158,8 @@ pub fn pick_index(recent: &[Episode], rules: &[Episode], frequent: &[Episode], q
         if out.recent.len() >= q.recent {
             break;
         }
-        if used.insert(e.id.as_str()) && fresh(&out, e) {
+        if !used.contains(e.id.as_str()) && fresh(&out, e) && session_room(e) {
+            used.insert(e.id.as_str());
             out.recent.push(e.clone());
         }
     }
@@ -167,7 +184,7 @@ pub fn pick_index(recent: &[Episode], rules: &[Episode], frequent: &[Episode], q
         if spare == 0 {
             break;
         }
-        if !used.contains(e.id.as_str()) && fresh(&out, e) {
+        if !used.contains(e.id.as_str()) && fresh(&out, e) && session_room(e) {
             used.insert(e.id.as_str());
             out.recent.push(e.clone());
             spare -= 1;
@@ -252,7 +269,14 @@ mod tests {
 
     #[test]
     fn picks_old_decisions_without_duplicates_and_refills_spare() {
-        let recent: Vec<Episode> = (0..20).map(|i| ep(&format!("r{i}"), Some("change"), 0)).collect();
+        // Tiap observasi dari sesi berbeda (batas per sesi diuji terpisah).
+        let recent: Vec<Episode> = (0..20)
+            .map(|i| {
+                let mut e = ep(&format!("r{i}"), Some("change"), 0);
+                e.session_id = Some(format!("s{i}"));
+                e
+            })
+            .collect();
         let mut old = ep("old-dec", Some("change"), 0);
         old.decisions.push(Decision { situation: "a".into(), action: "b".into(), reason: None, quote: None, decided_by: None });
         // recent[0] sudah di keranjang terbaru; "noise" bukan keputusan.
@@ -267,5 +291,39 @@ mod tests {
         assert_eq!(p.len(), 10);
         let uniq: HashSet<&&str> = ids.iter().collect();
         assert_eq!(uniq.len(), ids.len(), "tanpa duplikat: {ids:?}");
+    }
+
+    #[test]
+    fn one_session_cannot_flood_recent_observations() {
+        // Kasus nyata: 15 baris "Terbaru" semuanya pecahan mikro satu sesi perbaikan.
+        let mut recent: Vec<Episode> = (0..12)
+            .map(|i| {
+                let mut e = ep(&format!("mikro{i}"), Some("bugfix"), 0);
+                let words = [
+                    "parser",
+                    "gudang",
+                    "jaringan",
+                    "kompilasi",
+                    "antrian",
+                    "sertifikat",
+                    "migrasi",
+                    "grafik",
+                    "kunci",
+                    "laporan",
+                    "sensor",
+                    "katalog",
+                ];
+                e.text = format!("{} {}{i} {}{i}", words[i], words[(i + 5) % 12], words[(i + 7) % 12]);
+                e.session_id = Some("sesi-besar".into());
+                e
+            })
+            .collect();
+        let mut other = ep("sesi-lain", Some("decision"), 0);
+        other.session_id = Some("sesi-kecil".into());
+        recent.push(other);
+        let p = pick_index(&recent, &[], &[], Quotas { recent: 8, decisions: 0, frequent: 0 });
+        let ids: Vec<&str> = p.recent.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids.iter().filter(|id| id.starts_with("mikro")).count(), MAX_RECENT_PER_SESSION, "{ids:?}");
+        assert!(ids.contains(&"sesi-lain"), "{ids:?}");
     }
 }

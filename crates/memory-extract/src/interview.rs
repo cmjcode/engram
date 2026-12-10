@@ -55,6 +55,22 @@ fn template(gap: &Gap) -> String {
     }
 }
 
+/// Nama proyek yang layak dijadikan pertanyaan celah: mirip nama proyek, bukan angka/ID,
+/// bukan frasa deskriptif.
+fn is_gap_worthy_project_name(name: &str) -> bool {
+    // "Sistem Hook", "Aplikasi holyangles", "Sistem Manajemen Layanan AC": kata benda umum +
+    // keterangan adalah deskripsi, bukan nama proyek.
+    const GENERIC_HEADS: &[&str] = &["sistem", "aplikasi", "proyek", "layanan", "modul", "fitur", "ekosistem", "platform"];
+    let head = name.split_whitespace().next().unwrap_or("").to_lowercase();
+    if name.split_whitespace().count() > 1 && GENERIC_HEADS.contains(&head.as_str()) {
+        return false;
+    }
+    memory_core::project::is_project_like_alias(name)
+        && !memory_core::project::is_opaque_id(name)
+        && name.chars().any(char::is_alphabetic)
+        && !memory_core::text::is_descriptive_phrase(name)
+}
+
 impl Pipeline {
     /// Daftar celah memori, prioritas tertinggi dulu.
     pub async fn memory_gaps(&self, subject: &str) -> Result<Vec<Gap>> {
@@ -83,7 +99,10 @@ impl Pipeline {
             }
         }
         for e in self.store.list_entities(subject, Some(EntityKind::Project), 500, 0).await? {
-            if e.mention_count <= 1 && !e.is_self {
+            // "Proyek" hasil ekstraksi yang sebenarnya path log, angka tiket, atau frasa
+            // ("/home/DOCKER/.../start.log", "513669", "Service Order berstatus confirmed_fa")
+            // bukan celah yang layak ditanyakan.
+            if e.mention_count <= 1 && !e.is_self && is_gap_worthy_project_name(&e.name) {
                 gaps.push(Gap {
                     gap: "project".into(),
                     target: Some(e.name.clone()),
@@ -142,5 +161,26 @@ impl Pipeline {
             ..Default::default()
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::is_gap_worthy_project_name;
+
+    #[test]
+    fn junk_project_names_are_not_gaps() {
+        for junk in [
+            "/home/DOCKER/V2/api-listener-jimiiot/start.log",
+            "513669",
+            "Service Order berstatus confirmed_fa",
+            "Sistem Hook",
+            "Repository (base_api.dart)",
+        ] {
+            assert!(!is_gap_worthy_project_name(junk), "{junk}");
+        }
+        for ok in ["BACKEND/API-V2/api-v2-data", "JIMIIOT", "FOX ERP", "api-ml-evaluasipakan"] {
+            assert!(is_gap_worthy_project_name(ok), "{ok}");
+        }
     }
 }

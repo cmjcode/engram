@@ -1043,8 +1043,26 @@ impl Fact {
     }
 
     pub fn statement(&self, entity_name: &str) -> String {
-        format!("{entity_name} {} {}", self.predicate, self.object_text)
+        // Ekstraksi sering mengulang kata di sambungan predikat/objek: predikat "mengubah
+        // perilaku recall" + objek "recall dengan project ..." menjadi "recall recall".
+        let s = join_without_seam_repeat(entity_name, &self.predicate);
+        join_without_seam_repeat(&s, &self.object_text)
     }
+}
+
+/// `a + " " + b`, tanpa mengulang kata terakhir `a` bila `b` diawali kata yang sama.
+fn join_without_seam_repeat(a: &str, b: &str) -> String {
+    let (a, b) = (a.trim_end(), b.trim_start());
+    if a.is_empty() || b.is_empty() {
+        return format!("{a}{b}");
+    }
+    let last = a.rsplit(char::is_whitespace).next().unwrap_or("");
+    let first = b.split(char::is_whitespace).next().unwrap_or("");
+    if !last.is_empty() && last.eq_ignore_ascii_case(first) {
+        let rest = b[first.len()..].trim_start();
+        return if rest.is_empty() { a.to_string() } else { format!("{a} {rest}") };
+    }
+    format!("{a} {b}")
 }
 
 /// Edge kekerabatan: `from` adalah `relation` dari `to`.
@@ -1657,6 +1675,17 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statement_drops_word_repeated_at_seam() {
+        assert_eq!(
+            join_without_seam_repeat("Engram mengubah perilaku recall", "recall dengan project"),
+            "Engram mengubah perilaku recall dengan project"
+        );
+        assert_eq!(join_without_seam_repeat("Engram mengutamakan entitas", "Entitas Project"), "Engram mengutamakan entitas Project");
+        assert_eq!(join_without_seam_repeat("Engram memakai", "SurrealDB"), "Engram memakai SurrealDB");
+        assert_eq!(join_without_seam_repeat("Engram", ""), "Engram");
+    }
 
     fn fact(from: Option<&str>, to: Option<&str>) -> Fact {
         Fact {

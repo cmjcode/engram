@@ -247,6 +247,12 @@ pub struct RetrievalConfig {
     /// `project_context` dan konteks awal sesi. Di bawah ini prinsip dianggap tidak terkait
     /// (mis. prinsip UI di proyek backend) dan tidak dirender.
     pub principle_min_relevance: f32,
+    /// Kosinus minimal agar episode yang tidak berbagi kata topik dengan query tetap dianggap
+    /// relevan di `recall`. `min_similarity` (0,35) terlalu rendah untuk bge-m3: teks yang
+    /// sama sekali tak terkait ("resep rendang" vs laporan umur ayam) sudah 0,32-0,43,
+    /// sedangkan yang relevan 0,50-0,62. Di bawah ini episode butuh kecocokan kata topik,
+    /// entitas yang disebut di query, atau (berlingkup proyek) episode proyek itu sendiri.
+    pub relevance_min_similarity: f32,
 }
 
 impl Default for RetrievalConfig {
@@ -261,6 +267,7 @@ impl Default for RetrievalConfig {
             tool_budget_tokens: 2500,
             group_budget_tokens: 3000,
             principle_min_relevance: 0.45,
+            relevance_min_similarity: 0.45,
         }
     }
 }

@@ -328,7 +328,7 @@ fn all_tools() -> Vec<Value> {
                 }),
                 &["ids"],
             ),
-            out_schema::<memory_retrieve::EpisodesDetail>(),
+            out_schema::<GetEpisodesOut>(),
             READ,
         ),
         tool(
@@ -355,9 +355,10 @@ fn all_tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "found": {"type": "boolean"},
+                    "system_prompt": {"type": "string", "description": "The persona system prompt to answer as the subject"},
                     "age_at_reference": {"type": ["integer", "null"], "description": "Subject's age on the reference date, when known"}
                 },
-                "required": ["found"]
+                "required": ["found", "system_prompt"]
             }),
             READ,
         ),
@@ -927,6 +928,22 @@ async fn call_tool(st: &AppState, name: &str, args: &Value) -> Result<Value, Str
     Ok(v)
 }
 
+/// Episode yang ditampilkan `who_is` (teks dan `structuredContent` sama).
+const WHO_IS_EPISODES: usize = 10;
+
+/// Celah memori paling banyak per panggilan `memory_gaps` (urut prioritas).
+const MAX_GAPS: usize = 15;
+
+/// Bentuk `structuredContent` tool `get_episodes`: teks konteks (sudah dalam anggaran) plus ID.
+#[derive(serde::Serialize, JsonSchema)]
+struct GetEpisodesOut {
+    /// ID episode yang tampil di `context`.
+    ids: Vec<String>,
+    /// ID yang diminta tetapi tidak ada / bukan milik subjek ini.
+    missing: Vec<String>,
+    context: String,
+}
+
 /// Lama tunggu bawaan `remember` agar hasil ekstraksi bisa dilaporkan (detik).
 const REMEMBER_WAIT_SECS: u64 = 8;
 
@@ -1045,7 +1062,14 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                 return Err("ids wajib diisi".into());
             }
             let d = r.get_episodes(&subject, &ids, budget_tokens(st, args)).await.map_err(e)?;
-            Ok(text_result(d.context.clone(), Some(json!(d))))
+            // Isi episode cukup sekali: dulu `structuredContent` memuat `episodes` utuh DAN
+            // `context` (teks yang sama), sehingga biayanya dua kali anggaran.
+            let slim = GetEpisodesOut {
+                ids: d.episodes.iter().map(|x| x.id.clone()).collect(),
+                missing: d.missing.clone(),
+                context: d.context.clone(),
+            };
+            Ok(text_result(d.context, Some(json!(slim))))
         }
         "who_is" => {
             let name = s("name").ok_or("name wajib diisi")?;
@@ -1072,9 +1096,14 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                     for k in &w.kin {
                         t.push_str(&format!("\n- {}: {}{}", k.relation, k.name, if k.inferred { " (turunan)" } else { "" }));
                     }
-                    for ep in w.episodes.iter().take(10) {
+                    for ep in w.episodes.iter().take(WHO_IS_EPISODES) {
                         t.push_str(&format!("\n- [ep:{}] ({}) {}", ep.id, ep.time, ep.title));
                     }
+                    // Daftar seluruh ID episode entitas (165 untuk FOX) tidak berguna bagi agen:
+                    // `episodes` sudah memuat yang terbaru beserta judulnya.
+                    let mut w = w;
+                    w.entity.episode_ids.clear();
+                    w.episodes.truncate(WHO_IS_EPISODES);
                     Ok(text_result(t, Some(json!(w))))
                 }
                 None => Ok(text_result(format!("Tidak ada catatan tentang '{name}'."), None)),
@@ -1099,6 +1128,16 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
                     .await
                     .map_err(e)?,
             };
+            // Fase hidup hanya bila diminta, dan tanpa daftar ID episodenya: dulu setiap
+            // `timeline` membawa fase "paruh baya" dengan ratusan `episode_ids`.
+            let mut tl = tl;
+            if s("phase").is_some() {
+                for ph in &mut tl.phases {
+                    ph.episode_ids.clear();
+                }
+            } else {
+                tl.phases.clear();
+            }
             let t = tl
                 .items
                 .iter()
@@ -1152,7 +1191,12 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
         }
         "persona_context" => {
             let pc = r.persona_context(&subject, &s("question").ok_or("question wajib diisi")?, s("as_of").as_deref()).await.map_err(e)?;
-            Ok(text_result(pc.system_prompt.clone(), Some(json!({"found": pc.found, "age_at_reference": pc.age_at_reference}))))
+            // Prompt-nya wajib ada di `structuredContent`: Claude Code hanya menampilkan objek itu,
+            // dan dulu agen hanya menerima `{found, age_at_reference}` tanpa prompt sama sekali.
+            Ok(text_result(
+                pc.system_prompt.clone(),
+                Some(json!({"found": pc.found, "system_prompt": pc.system_prompt, "age_at_reference": pc.age_at_reference})),
+            ))
         }
         "family_tree" => {
             let tree = r.family_tree(&subject).await.map_err(e)?;
@@ -1185,7 +1229,8 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
         }
         "memory_gaps" => {
             let gaps = st.rt.pipeline.memory_gaps(&subject).await.map_err(|e| e.to_string())?;
-            let t = gaps.iter().take(10).map(|g| format!("- {}", g.description)).collect::<Vec<_>>().join("\n");
+            let gaps: Vec<_> = gaps.into_iter().take(MAX_GAPS).collect();
+            let t = gaps.iter().map(|g| format!("- {}", g.description)).collect::<Vec<_>>().join("\n");
             Ok(text_result(t, Some(json!({"gaps": gaps}))))
         }
         "list_subjects" => {

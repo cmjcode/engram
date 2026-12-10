@@ -252,8 +252,21 @@ pub fn arrange_project_facts(facts: Vec<FactView>, is_actor: impl Fn(&FactView) 
 /// Tanpa satu pun token topik yang sama, prinsip baru lolos bila kemiripan embedding-nya
 /// melampaui ambang dengan margin ini (keterkaitan semantik murni yang kuat).
 pub const PRINCIPLE_STRONG_MARGIN: f32 = 0.10;
+/// Episode yang diambil sebelum disaring bila `timeline` diberi jendela waktu.
+const TIMELINE_WINDOW_FETCH: usize = 500;
+
 /// Prinsip yang skornya tertinggal lebih dari ini dari prinsip teratas dibuang.
 pub const PRINCIPLE_RELATIVE_GAP: f32 = 0.08;
+/// Seberapa jauh (dalam simpangan baku, di atas median semua prinsip) sebuah prinsip harus
+/// menonjol agar lolos tanpa kata topik bersama. Kosinus absolut tidak bisa dipercaya: untuk
+/// situasi umum ("menguji kualitas retrieval sistem memori") SEMUA prinsip mendapat 0,53-0,59
+/// (median 0,51, puncak z = 2,5), sedangkan kecocokan sejati hanya 0,54-0,64 tetapi z = 3,2-4,4.
+pub const PRINCIPLE_STANDOUT_Z: f32 = 3.0;
+/// Dengan ≥ 2 kata topik bersama, prinsip cukup menonjol sejauh ini (satu kata: tengah-tengah
+/// antara ini dan [`PRINCIPLE_STANDOUT_Z`]).
+pub const PRINCIPLE_LEXICAL_Z: f32 = 2.0;
+/// Di bawah jumlah prinsip ini distribusi terlalu kecil untuk skor-z; dipakai aturan margin.
+const PRINCIPLE_Z_MIN_POPULATION: usize = 8;
 
 fn topic_stems(s: &str) -> HashSet<String> {
     memory_core::text::content_tokens(s).iter().map(|w| memory_core::text::stem_word(w)).collect()
@@ -299,16 +312,47 @@ pub fn principle_lexical_text(p: &memory_core::model::Principle) -> String {
 /// - cosine tidak tertinggal lebih dari [`PRINCIPLE_RELATIVE_GAP`] dari yang teratas.
 ///
 /// Masukan `(butir, cosine, token_sama)`; keluaran urut cosine menurun.
+///
+/// Dengan cukup banyak prinsip (≥ 8, yaitu semua prinsip subjek), "kuat" diukur relatif:
+/// skor-z terhadap median & simpangan baku seluruh masukan ([`PRINCIPLE_STANDOUT_Z`],
+/// [`PRINCIPLE_LEXICAL_Z`]). Karena itu masukan harus seluruh prinsip, bukan yang sudah disaring.
 pub fn filter_principle_scores<T>(scored: Vec<(T, f32, usize)>, min: f32) -> Vec<(T, f32)> {
+    let z_of = standout_scorer(scored.iter().map(|(_, c, _)| *c).collect());
     let mut pass: Vec<(T, f32)> = scored
         .into_iter()
-        .filter(|(_, c, hits)| *c >= min && (*hits > 0 || *c >= min + PRINCIPLE_STRONG_MARGIN))
+        .filter(|(_, c, hits)| {
+            if *c < min {
+                return false;
+            }
+            match z_of(*c) {
+                // Satu kata bersama ("memori") belum topik yang sama: butuh lebih menonjol.
+                Some(z) => {
+                    z >= PRINCIPLE_STANDOUT_Z
+                        || (*hits >= 2 && z >= PRINCIPLE_LEXICAL_Z)
+                        || (*hits == 1 && z >= (PRINCIPLE_LEXICAL_Z + PRINCIPLE_STANDOUT_Z) / 2.0)
+                }
+                None => *hits > 0 || *c >= min + PRINCIPLE_STRONG_MARGIN,
+            }
+        })
         .map(|(t, c, _)| (t, c))
         .collect();
     pass.sort_by(|a, b| b.1.total_cmp(&a.1));
     let Some(top) = pass.first().map(|p| p.1) else { return pass };
     pass.retain(|(_, c)| *c >= top - PRINCIPLE_RELATIVE_GAP);
     pass
+}
+
+/// Fungsi skor-z (terhadap median dan simpangan baku `scores`), atau `None` bila populasinya
+/// terlalu kecil / tanpa sebaran.
+fn standout_scorer(mut v: Vec<f32>) -> impl Fn(f32) -> Option<f32> {
+    v.sort_by(f32::total_cmp);
+    let stats = (v.len() >= PRINCIPLE_Z_MIN_POPULATION).then(|| {
+        let median = v[v.len() / 2];
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / v.len() as f32).sqrt();
+        (median, sd)
+    });
+    move |c| stats.filter(|(_, sd)| *sd > 1e-4).map(|(m, sd)| (c - m) / sd)
 }
 
 /// Buang judul Markdown yang tidak diikuti isi (anggaran habis tepat setelah judul ditulis,
@@ -372,13 +416,32 @@ fn topic_set(s: &str) -> HashSet<String> {
 /// Satu baris indeks pelajaran yang bisa langsung dipakai: judul saja sering samar
 /// ("Kompleksitas Repointing Entitas"), jadi kalimat pertama `detail` ditambahkan sebagai
 /// aturan bila menambah informasi, plus pemicunya (`applicability`).
+/// Kalimat pertama: berakhir di titik yang diikuti spasi/akhir teks, atau baris baru. Titik di
+/// dalam kode (`root.join(f)`, `lib.rs`) bukan akhir kalimat; dulu pelajaran terpotong di "(root".
+fn first_sentence(text: &str) -> &str {
+    let t = text.trim();
+    let line = t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let end = line.char_indices().find(|(i, c)| *c == '.' && line[i + 1..].chars().next().is_none_or(char::is_whitespace)).map(|(i, _)| i);
+    end.map_or(line, |i| &line[..i]).trim()
+}
+
+/// Potong ke `max` karakter di batas kata (dengan `…`), bukan di tengah kata.
+fn truncate_words(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max).collect();
+    let at_word = cut.rfind(char::is_whitespace).filter(|i| *i > max / 2).map_or(cut.as_str(), |i| &cut[..i]);
+    format!("{}…", at_word.trim_end_matches([',', ';', ':', '(', ' ']))
+}
+
 pub fn lesson_line(l: &Lesson) -> String {
     let n = if l.occurrences > 1 { format!(" (x{})", l.occurrences) } else { String::new() };
-    let first = l.detail.split_inclusive(['.', '\n']).map(str::trim).find(|s| !s.is_empty()).unwrap_or("").trim_end_matches('.').trim();
+    let first = first_sentence(&l.detail);
     let title_t = topic_set(&l.title);
     let first_t = topic_set(first);
     let adds_info = !first_t.is_empty() && first_t.difference(&title_t).count() * 2 >= first_t.len();
-    let rule = if adds_info { format!(": {}", truncate_chars(first, LESSON_RULE_CHARS)) } else { String::new() };
+    let rule = if adds_info { format!(": {}", truncate_words(first, LESSON_RULE_CHARS)) } else { String::new() };
     let when = l.applicability.trim();
     let when = if when.is_empty() { String::new() } else { format!(" (saat: {})", truncate_chars(when, LESSON_WHEN_CHARS)) };
     format!("- [{}] {}{n}{rule}{when} ls:{}", l.kind.label_id(), l.title.trim(), l.id)
@@ -597,28 +660,59 @@ impl Retriever {
         limit: usize,
     ) -> Result<Timeline> {
         let limit = limit.clamp(1, 2000);
+        let windowed = from.is_some() || to.is_some();
+        // Dengan jendela waktu diambil lebih banyak lalu disaring: episode berentang tahun
+        // ("2018–2026") dan episode "berlangsung" memotong hampir semua jendela, dan store
+        // mengurutkan terlama dulu, sehingga dulu `limit` habis sebelum episode di dalam jendela.
+        let fetch = if windowed { (limit * 4).clamp(TIMELINE_WINDOW_FETCH, 2000) } else { limit };
         let mut eps: Vec<Episode> = match entity {
+            // Dulu jalur entitas mengabaikan `from`/`to`/`phase`: timeline ENGRAM "sejak 8 Des"
+            // mengembalikan kejadian Juli-November.
             Some(name) => match self.find_entity(subject, name).await? {
-                Some(e) => self.store.episodes_mentioning(&e.id, limit).await?,
+                Some(e) => self
+                    .store
+                    .episodes_mentioning(&e.id, if windowed || phase.is_some() { 2000 } else { limit })
+                    .await?
+                    .into_iter()
+                    .filter(|ep| crate::recall::episode_in_window(ep, from, to))
+                    .filter(|ep| phase.is_none_or(|ph| ep.life_phase.as_deref() == Some(ph)))
+                    .collect(),
                 None => return Ok(Timeline::default()),
             },
             None => {
-                self.store
-                    .list_episodes(
-                        subject,
-                        &EpisodeFilter {
-                            status: Some(EpisodeStatus::Active),
-                            life_phase: phase.map(str::to_string),
-                            from: from.map(str::to_string),
-                            to: to.map(str::to_string),
-                            limit,
-                            ..Default::default()
-                        },
-                    )
-                    .await?
+                let filter = EpisodeFilter {
+                    status: Some(EpisodeStatus::Active),
+                    life_phase: phase.map(str::to_string),
+                    from: from.map(str::to_string),
+                    to: to.map(str::to_string),
+                    limit: fetch,
+                    ..Default::default()
+                };
+                // Yang dimulai di dalam jendela lebih dulu; episode berentang panjang hanya pengisi.
+                let mut eps = if from.is_some() {
+                    self.store.list_episodes(subject, &EpisodeFilter { starts_within: true, limit, ..filter.clone() }).await?
+                } else {
+                    vec![]
+                };
+                if eps.len() < limit {
+                    for e in self.store.list_episodes(subject, &filter).await? {
+                        if !eps.iter().any(|x| x.id == e.id) {
+                            eps.push(e);
+                        }
+                    }
+                }
+                eps
             }
         };
         eps.retain(|e| e.status == EpisodeStatus::Active);
+        if windowed && eps.len() > limit {
+            // Utamakan episode yang dimulai di dalam jendela; yang dimulai jauh sebelumnya
+            // (rentang tahun) hanya mengisi sisa tempat.
+            let starts_inside = |e: &Episode| from.is_none_or(|f| e.time_start.as_deref().is_some_and(|s| s >= f));
+            // Stabil: di dalam tiap kelompok urutan store (kronologis) dipertahankan.
+            eps.sort_by_key(|e| !starts_inside(e));
+            eps.truncate(limit);
+        }
         let mut items = Vec::new();
         let mut undated = Vec::new();
         for e in &eps {
@@ -642,15 +736,22 @@ impl Retriever {
         if let Some(name) = entity
             && let Some(ent) = self.find_entity(subject, name).await?
         {
+            let in_window = |d: &str| from.is_none_or(|f| d >= f) && to.is_none_or(|t| d <= t);
             for f in self.store.facts_for_entity(&ent.id).await? {
                 if f.status != FactStatus::Active {
                     continue;
                 }
+                // Kejadian fakta di luar jendela tidak ikut (dulu fakta Juli muncul di "sejak 8 Des").
+                let starts = f.valid_from.as_deref().filter(|d| in_window(d));
+                let ends = f.valid_to.as_deref().filter(|d| in_window(d));
+                if starts.is_none() && ends.is_none() {
+                    continue;
+                }
                 let st = f.statement(&ent.name);
-                if let Some(d) = &f.valid_from {
+                if let Some(d) = starts {
                     items.push(TimelineItem {
                         kind: "fact_start".into(),
-                        date: Some(d.clone()),
+                        date: Some(d.to_string()),
                         label: format!("mulai: {st}"),
                         id: f.id.clone(),
                         life_phase: None,
@@ -661,10 +762,10 @@ impl Retriever {
                         anchor: false,
                     });
                 }
-                if let Some(d) = &f.valid_to {
+                if let Some(d) = ends {
                     items.push(TimelineItem {
                         kind: "fact_end".into(),
-                        date: Some(d.clone()),
+                        date: Some(d.to_string()),
                         label: format!("berakhir: {st}"),
                         id: f.id.clone(),
                         life_phase: None,
@@ -678,6 +779,12 @@ impl Retriever {
             }
         }
         items.sort_by(|a, b| a.date.cmp(&b.date));
+        // `limit` berlaku untuk seluruh kronologi, bukan hanya episode: dulu fakta entitas
+        // ditambahkan di luar batas (limit 15 menjadi 40+ butir). Yang terbaru dipertahankan.
+        if items.len() > limit {
+            items.drain(..items.len() - limit);
+        }
+        undated.truncate(limit);
         Ok(Timeline { items, phases: self.store.list_life_phases(subject).await?, undated })
     }
 
@@ -1044,6 +1151,9 @@ impl Retriever {
             dated.sort_by(|a, b| score(b).total_cmp(&score(a)));
         }
         dated.truncate(15);
+        // Relevansi tugas hanya menentukan 15 keputusan yang dipilih; tampilannya tetap terbaru
+        // dulu sesuai judul bagian (dulu urutannya 12-09, 11-09, 11-02, 12-10, 12-05).
+        dated.sort_by(|a, b| b.date.cmp(&a.date));
         let decisions: Vec<Decision> = dated.iter().map(|d| d.decision.clone()).collect();
 
         // Bila ada `task`, prioritaskan pelajaran (`lessons`) yang paling relevan secara semantik dengan tugas.
@@ -1537,6 +1647,29 @@ mod principle_filter_tests {
         let kept = filter_principle_scores(vec![("kuat", 0.60, 0), ("tertinggal", 0.50, 3)], 0.45);
         assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec!["kuat"]);
         assert!(filter_principle_scores::<&str>(vec![("lemah", 0.30, 5)], 0.45).is_empty());
+    }
+
+    #[test]
+    fn lesson_rule_keeps_code_dots_and_cuts_at_words() {
+        let d = "Jika ekstraksi menyimpan basename, fungsi yang memanggil root.join(f) memberi peringatan palsu. Kalimat kedua.";
+        assert_eq!(first_sentence(d), "Jika ekstraksi menyimpan basename, fungsi yang memanggil root.join(f) memberi peringatan palsu");
+        let cut = truncate_words("satu dua tiga empat lima enam tujuh", 20);
+        assert_eq!(cut, "satu dua tiga empat…");
+    }
+
+    #[test]
+    fn principle_filter_uses_standout_over_all_principles() {
+        // Sebaran nyata (bge-m3, 254 prinsip): situasi umum membuat semua prinsip tinggi dan rata.
+        let mut flat: Vec<(&str, f32, usize)> = (0..40).map(|i| ("lain", 0.47 + (i % 8) as f32 * 0.01, 0)).collect();
+        flat.push(("testutil", 0.59, 0));
+        // Satu kata bersama ("memori") pada z ≈ 2,1 juga belum cukup.
+        flat.push(("maps", 0.577, 1));
+        assert!(filter_principle_scores(flat, 0.45).is_empty(), "tanpa prinsip yang menonjol, tidak ada yang lolos");
+        // Kecocokan sejati menonjol jauh dari median walau kosinus absolutnya lebih rendah.
+        let mut peaked: Vec<(&str, f32, usize)> = (0..40).map(|i| ("lain", 0.36 + (i % 8) as f32 * 0.01, 0)).collect();
+        peaked.push(("mimalloc", 0.567, 0));
+        let kept = filter_principle_scores(peaked, 0.45);
+        assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec!["mimalloc"]);
     }
 
     #[test]

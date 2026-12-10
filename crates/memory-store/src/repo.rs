@@ -43,6 +43,9 @@ pub struct EpisodeFilter {
     /// Jendela waktu (ISO date) yang dipotong rentang episode.
     pub from: Option<String>,
     pub to: Option<String>,
+    /// Dengan `from`: hanya episode yang DIMULAI pada/sesudah `from` (bukan sekadar berlangsung
+    /// atau berakhir di dalam jendela).
+    pub starts_within: bool,
     pub limit: usize,
     pub offset: usize,
 }
@@ -217,6 +220,23 @@ impl Store {
         Ok(out)
     }
 
+    /// Kosinus `vector` terhadap embedding episode tertentu; episode tanpa embedding dilewati.
+    /// Dipakai `recall` untuk kandidat yang ditemukan jalur fulltext/graf (di luar k teratas
+    /// jalur vektor), agar gerbang relevansinya tetap punya ukuran semantik.
+    pub async fn episode_similarities(&self, ids: &[String], vector: &[f32]) -> Result<std::collections::HashMap<String, f32>> {
+        if ids.is_empty() || vector.len() != self.dimension() {
+            return Ok(Default::default());
+        }
+        let rows = self
+            .rows(
+                "SELECT id, vector::similarity::cosine(embedding, $v) AS sim \
+                 FROM array::map($ids, |$i| type::record('episode', $i)) WHERE embedding IS NOT NONE;",
+                binds! {"ids" => ids, "v" => vector},
+            )
+            .await?;
+        Ok(rows.into_iter().filter_map(|r| Some((r["id"].as_str()?.to_string(), r["sim"].as_f64()? as f32))).collect())
+    }
+
     pub async fn list_episodes(&self, subject: &str, f: &EpisodeFilter) -> Result<Vec<Episode>> {
         let mut cond = String::from("subject = $s");
         let mut b = binds! {"s" => subject};
@@ -252,7 +272,13 @@ impl Store {
             b.insert("to".into(), json!(to));
         }
         if let Some(from) = &f.from {
-            cond.push_str(" AND (time_ongoing = true OR (time_end != NONE AND time_end >= $from) OR (time_end = NONE AND time_start != NONE AND time_start >= $from))");
+            if f.starts_within {
+                cond.push_str(" AND time_start != NONE AND time_start >= $from");
+            } else {
+                cond.push_str(
+                    " AND (time_ongoing = true OR (time_end != NONE AND time_end >= $from) OR (time_end = NONE AND time_start != NONE AND time_start >= $from))",
+                );
+            }
             b.insert("from".into(), json!(from));
         }
         let limit = if f.limit == 0 { 100 } else { f.limit };

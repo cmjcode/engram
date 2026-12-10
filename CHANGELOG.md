@@ -6,6 +6,38 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
 ## [Unreleased]
 
 ### Fixed
+- **`recall` now says when there is nothing.** Every episode needs real support: cosine ≥
+  `retrieval.relevance_min_similarity` (new, default 0.45), at least half of the query's topic words (by word
+  stem), an entity named in the query, or (project-scoped) being the project's own episode with some support.
+  "resep rendang nenek" used to return eight unrelated episodes (cosine 0.32–0.43) with `found: true`. Facts
+  about the subject need half of the topic words too ("nama istri" no longer matches `u.nama_unit`), and a
+  recall carries at most 3× `limit` facts (one query listed ~330 fact IDs in `refs`).
+- **Project-scoped `recall` ranks the project's own episodes first.** An episode filed under another project
+  no longer counts as "this project" just because it mentions the project's entity (tabular-client, VISVA and
+  VOLTUNES rollups got the ×1.35 project boost and buried "Diagnosis dan Perbaikan Pembengkakan Disk
+  ENGRAM-DATA"). Topic-word overlap now also weighs into the rerank.
+- **`principles(situation)` and principles in `project_context`/`recall` use a standout score.** A principle
+  must stand ≥ 3 standard deviations above the median of all principles (≥ 2 with a shared topic word); the
+  fixed "cosine ≥ min + 0.10" rule let a generic situation pull in five unrelated principles at 0.57–0.59.
+- **`persona_context` returns the prompt in `structuredContent`** (`system_prompt`); clients that read only
+  structured output got `{found, age_at_reference}` and nothing to use.
+- **`timeline` honours `from`/`to`/`phase`/`limit` on the `entity` path**, keeps fact changes inside the window
+  and inside `limit`, prefers episodes that start inside the window over year-long ranges, and returns life
+  phases only when `phase` is given (without their episode ID lists).
+- `get_episodes` no longer sends every episode twice (`episodes` and `context`); `structuredContent` is
+  `{ids, missing, context}`. `who_is` drops the entity's full `episode_ids` list (165 IDs for one org).
+  `memory_gaps` returns at most 15 gaps and skips "projects" that are paths, ticket numbers or phrases.
+- `project_context` lists decisions newest first as its heading says (task relevance still picks which 15).
+- Fact statements no longer repeat the word at the predicate/object seam ("recall recall", "entitas entitas").
+- The session-start index shows at most 3 recent observations per session, so one long fix session cannot
+  fill all 15 "Terbaru" lines. Lesson rules no longer break at a dot inside code (`root.join(f)`) or mid-word.
+- The CLI uses the desktop app's `memory.toml` when the working folder has none (it used to create an empty
+  `./vault`), and refuses a v0.3 vault before creating `db-skv/` in it; the error names the absolute vault path
+  and the app's config.
+
+## [0.9.4] - 2026-12-10
+
+### Fixed
 - **Absence facts no longer outlive the feature that ends them.** "Engram has no manual curation path" stayed
   current although `curate.rs` existed: the implementing episode was typed "discovery" and dated the same day.
   Any episode whose title/summary reports a fix or implementation (not a plan) now resolves same-topic
@@ -30,6 +62,10 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
 - **One date per episode everywhere.** The SessionStart hook showed the UTC ingest time (`created_at`) while
   `project_context` showed the event date; all indexes now use `Episode::index_date` (event date, then
   recorded date, then local ingest date; rollups as `2026-11-02..11-26`).
+
+## [0.9.3] - 2026-12-10
+
+### Fixed
 - **`retell_count` no longer inflates (seen at 10,504).** Re-imported document snapshots ("Folder penting"
   updates) and agent-session turns on the same topic no longer count as retellings; only conversational and
   biographic sources do. `engram repair` recomputes inflated counts (compact rollups still count recursively).
@@ -72,6 +108,10 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
   at render time, and `recall` only shows principles that share a topic word with the query.
 - `recall` boosts recent episodes when the query asks for the latest ("terakhir", "terbaru", "kemarin", "latest").
 - A project's own aliases (e.g. its old name) are no longer listed as sibling repositories in its group.
+
+## [0.9.0] - 2026-12-09
+
+### Changed
 - **`project_context` rewritten for relevance and budget.** Decisions come only from the project's own
   episodes (mentions by other projects get a separate "Disebut oleh entitas/proyek lain" section). Facts are
   actor-first, deduplicated (similarity ≥ 0.85 both ways), and stale bug-fix states are dropped. Principles are
@@ -130,25 +170,7 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
 - CLI `engram recategorize [--apply]`: dry-run (default) or rewrite stored fact categories with the new
   normalisation rules.
 
-- **People & organizations is now plain CRUD with the name as identity.** Entity names and aliases are unique
-  per subject (compared after normalisation). Renaming keeps the ID and turns the old name into an alias;
-  renaming (or adding an alias) to a name another entity already owns merges both into one ID after a
-  preview. The owner of the name survives; the subject's own entity always survives. Merged entities no
-  longer appear anywhere. The old "Merge into…" search box is replaced by the inline editor.
-- The extraction resolver reuses an existing entity with the same name even when the LLM guessed a different
-  kind (e.g. `FOX` as org vs project), and never attaches an alias that another entity owns or that the user
-  removed.
-- Entity merge (manual, review approval, rename) is computed first and written in **one transaction** under
-  the subject lock. It also rejects facts that become self-referential, retracts duplicate or
-  self-referencing kinship edges, and closes or redirects open `entity_merge` reviews.
-
-### Added
-- API: `POST /api/subjects/{s}/entities`, `PATCH /api/subjects/{s}/entities/{id}` (`merge=true` to confirm a
-  name clash), `GET|POST /api/subjects/{s}/entities/duplicates`. MCP `curate` gains `rename_entity`,
-  `create_entity`, `find_duplicates`. CLI: `engram entities rename <id> <name> [--apply]`,
-  `engram entities duplicates [--apply]`.
-- UI: "Duplicate names" panel listing entities that share a name/alias, with one-click merge into the
-  selected entity.
+## [0.7.1] - 2026-12-06
 
 ### Fixed
 - **Vault no longer grows without bound (seen at 38 GB for ~100 MB of data).** A pulled snapshot that still
@@ -161,6 +183,29 @@ versions follow SemVer (pre-1.0: minor bumps may break the MCP surface).
   `schedule.storage_compact_hours` (default 24, 0 = off), and automatic exports keep only the newest
   `schedule.export_keep` folders (default 7, 0 = keep all). New CLI: `engram vault compact` (stop the
   server/desktop app first) compacts the database and prunes old exports right away.
+
+## [0.7.0] - 2026-12-01
+
+### Added
+- **People & organizations is now plain CRUD with the name as identity.** Entity names and aliases are unique
+  per subject (compared after normalisation). Renaming keeps the ID and turns the old name into an alias;
+  renaming (or adding an alias) to a name another entity already owns merges both into one ID after a
+  preview. The owner of the name survives; the subject's own entity always survives. Merged entities no
+  longer appear anywhere. The old "Merge into…" search box is replaced by the inline editor.
+- The extraction resolver reuses an existing entity with the same name even when the LLM guessed a different
+  kind (e.g. `FOX` as org vs project), and never attaches an alias that another entity owns or that the user
+  removed.
+- Entity merge (manual, review approval, rename) is computed first and written in **one transaction** under
+  the subject lock. It also rejects facts that become self-referential, retracts duplicate or
+  self-referencing kinship edges, and closes or redirects open `entity_merge` reviews.
+- API: `POST /api/subjects/{s}/entities`, `PATCH /api/subjects/{s}/entities/{id}` (`merge=true` to confirm a
+  name clash), `GET|POST /api/subjects/{s}/entities/duplicates`. MCP `curate` gains `rename_entity`,
+  `create_entity`, `find_duplicates`. CLI: `engram entities rename <id> <name> [--apply]`,
+  `engram entities duplicates [--apply]`.
+- UI: "Duplicate names" panel listing entities that share a name/alias, with one-click merge into the
+  selected entity.
+
+### Fixed
 - Sync no longer undoes curation: a merged entity stays merged, name/kind/description come from the side with
   the newest `curated_at` (not the side that merely bumped `mention_count`), removed aliases stay removed,
   retracted kinship stays retracted, and references written by a stale computer to a merged entity are

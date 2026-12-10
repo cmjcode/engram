@@ -768,6 +768,13 @@ enum ReviewCmd {
 
 fn load_config(path: &Path) -> Result<MemoryConfig> {
     if !path.exists() {
+        // Tanpa `memory.toml` di folder kerja (dan tanpa --config/MEMORY_CONFIG), pakai konfigurasi
+        // aplikasi desktop: dulu CLI yang dijalankan dari folder sembarang membuat vault kosong
+        // `./vault` alih-alih membuka vault yang sudah dipakai server dan aplikasi.
+        let app = memory_core::paths::data_dir().join("memory.toml");
+        if path == Path::new("memory.toml") && app.exists() {
+            return load_config(&app);
+        }
         return Ok(MemoryConfig::default());
     }
     let s = std::fs::read_to_string(path).with_context(|| format!("membaca {}", path.display()))?;

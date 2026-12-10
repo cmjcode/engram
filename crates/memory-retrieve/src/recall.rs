@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use memory_core::model::*;
-use memory_core::text::{code_symbol_bonus, content_tokens, normalize, semantic_text_similarity, tokens, truncate_chars};
+use memory_core::text::{code_symbol_bonus, content_tokens, normalize, semantic_text_similarity, stem_word, tokens, truncate_chars};
 use memory_llm::cosine;
 use memory_store::VectorIndex;
 
@@ -230,9 +230,10 @@ fn disposition_hits(query_toks: &HashSet<String>, d: &Disposition) -> usize {
     query_toks.iter().filter(|q| t.contains(*q)).count()
 }
 
-/// Query panjang (≥ 4 token topik) butuh ≥ 2 token sama: satu kata bersama bukan topik yang sama.
+/// Query dengan ≥ 3 token topik butuh ≥ 2 token sama: satu kata bersama bukan topik yang sama
+/// ("nama istri anak" cocok dengan sifat "presisi debugging ... nama berkas").
 fn min_disposition_hits(query_tokens: usize) -> usize {
-    if query_tokens >= 4 { 2 } else { 1 }
+    if query_tokens >= 3 { 2 } else { 1 }
 }
 
 /// Episode di atas ukuran ini (perkiraan token penuh) dianggap rollup raksasa.
@@ -250,6 +251,65 @@ fn prune_foreign_hits(hits: &mut Vec<EpisodeHit>) {
     let own = |h: &EpisodeHit| h.via.iter().any(|v| v == "project" || v == "group");
     let Some(best_own) = hits.iter().find(|h| own(h)).map(|h| h.score) else { return };
     hits.retain(|h| own(h) || h.project.is_none() || h.score >= best_own * FOREIGN_MIN_RELATIVE);
+}
+
+/// Porsi kata topik query yang harus muncul di episode agar episode itu didukung secara
+/// leksikal (satu dari dua kata, dua dari tiga, ...). Episode yang hanya ditemukan jalur
+/// vektor tanpa kata bersama dulu tetap tampil untuk query tanpa jawaban ("resep rendang").
+const TOPIC_MIN_OVERLAP: f32 = 0.5;
+/// Fakta paling banyak per `recall` (termasuk riwayat kategori); dulu satu query bisa
+/// membawa ~330 ID fakta di `refs` walau teks hanya menampilkan 10.
+const MAX_FACTS_FACTOR: usize = 3;
+
+/// Porsi kata topik query (tanpa stopword, dibandingkan per akar kata) yang muncul di teks.
+/// Akar kata agar "memperbaikinya" cocok dengan "perbaikan" dan "membengkak" dengan
+/// "pembengkakan".
+pub(crate) fn topic_overlap(query_stems: &HashSet<String>, text: &str) -> f32 {
+    if query_stems.is_empty() {
+        return 0.0;
+    }
+    let t: HashSet<String> = tokens(text).iter().filter(|w| w.chars().count() > 2).map(|w| stem_word(w)).collect();
+    query_stems.iter().filter(|q| t.contains(*q) || t.iter().any(|w| same_root(q, w))).count() as f32 / query_stems.len() as f32
+}
+
+/// Dua akar kata yang berbeda hanya di ekor: stemmer ringan memberi "bengkak" untuk
+/// "membengkak" tetapi "bengka" untuk "pembengkakan" (akhiran "-kan" terkupas lebih dulu).
+/// Sama bila awalan bersama ≥ 5 huruf dan ≥ 80% dari akar yang lebih pendek.
+fn same_root(a: &str, b: &str) -> bool {
+    let common = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+    let shorter = a.chars().count().min(b.chars().count());
+    common >= 5 && common * 5 >= shorter * 4
+}
+
+/// Akar kata topik query (lihat [`topic_overlap`]).
+pub(crate) fn query_stems(query: &str) -> HashSet<String> {
+    content_tokens(query).iter().map(|w| stem_word(w)).collect()
+}
+
+/// Apakah episode cukup didukung untuk tampil: kosinus tinggi, cukup kata topik bersama,
+/// menyebut entitas yang dinamai di query, atau (berlingkup proyek) episode proyek itu
+/// sendiri dengan sedikit dukungan. Hanya ditemukan jalur vektor dengan kosinus rendah, atau
+/// hanya karena milik proyek, tidak cukup.
+/// Kata topik bersama dianggap cukup tanpa dukungan vektor hanya bila hampir semuanya cocok:
+/// dua kata umum ("nama", "anak") dari "nama istri anak" cocok dengan catatan constraint tabel.
+const TOPIC_STRONG_OVERLAP: f32 = 0.75;
+
+/// `sim` = kosinus query terhadap episode, `None` bila embedding query tidak tersedia
+/// (maka kecocokan kata cukup).
+pub(crate) fn episode_supported(
+    sim: Option<f32>,
+    topic: f32,
+    names_query_entity: bool,
+    own_project: bool,
+    min_sim: f32,
+    relevance_sim: f32,
+) -> bool {
+    let lexical = match sim {
+        None => topic >= TOPIC_MIN_OVERLAP,
+        Some(s) => topic >= TOPIC_STRONG_OVERLAP || (topic >= TOPIC_MIN_OVERLAP && s >= (min_sim + relevance_sim) / 2.0),
+    };
+    let s = sim.unwrap_or(0.0);
+    s >= relevance_sim || lexical || names_query_entity || (own_project && (topic > 0.0 || s >= min_sim))
 }
 
 /// Kecocokan kata sederhana antara query dan teks (0..1).
@@ -352,6 +412,11 @@ impl Retriever {
             }
         }
         let in_group = |p: &str| group_names.iter().any(|n| memory_core::project::same_project(p, n));
+        // Entitas yang benar-benar dinamai di query (bukan entitas proyek dari argumen `project`
+        // atau tetangga vektor): episode yang menyebutnya relevan walau kata lainnya berbeda.
+        let query_named: HashSet<String> = entities.iter().filter(|e| !e.is_self).map(|e| e.id.clone()).collect();
+        let mut sims: HashMap<String, f32> = vhits.iter().map(|h| (h.id.clone(), h.similarity)).collect();
+        let qstems = query_stems(&q.query);
 
         let best_sim = vhits.first().map(|h| h.similarity).unwrap_or(0.0);
         let vlist: Vec<String> = vhits.iter().filter(|h| h.similarity >= rc.min_similarity * 0.8).map(|h| h.id.clone()).collect();
@@ -433,6 +498,14 @@ impl Retriever {
         // 2. Muat, saring temporal & rerank lintas-sinyal (RRF + simbol kode + kemiripan semantik judul/konsep + konsensus jalur).
         let ids: Vec<String> = fused.iter().take(rc.candidate_k).map(|(id, _)| id.clone()).collect();
         let eps = self.store.episodes_by_ids(&ids).await?;
+        // Kosinus juga untuk kandidat dari jalur fulltext/graf/proyek (gerbang relevansi di bawah).
+        if let Some(qv) = &qvec {
+            let missing: Vec<String> = ids.iter().filter(|i| !sims.contains_key(i.as_str())).cloned().collect();
+            match self.store.episode_similarities(&missing, qv).await {
+                Ok(m) => sims.extend(m),
+                Err(e) => tracing::warn!(error = %e, "kosinus kandidat recall gagal; gerbang memakai kecocokan kata"),
+            }
+        }
         let by_id: HashMap<&str, &Episode> = eps.iter().map(|e| (e.id.as_str(), e)).collect();
         let ep_belongs_to_project = |e: &Episode, wp: &str| -> bool {
             let nwp = normalize(wp);
@@ -440,7 +513,10 @@ impl Retriever {
                 || e.project.as_deref().is_some_and(|ep| {
                     memory_core::project::same_project(ep, wp) || project_names.iter().any(|n| memory_core::project::same_project(ep, n))
                 })
-                || e.entity_ids.iter().any(|eid| proj_ent_ids.contains(eid))
+                // Menyebut entitas proyek hanya berarti milik proyek bila episode tidak punya proyek
+                // sendiri: dulu rollup tabular-client/VISVA/VOLTUNES yang sekadar menyebut "Engram"
+                // mendapat bobot proyek ×1,35 dan mengalahkan episode ENGRAM yang tepat.
+                || (e.project.is_none() && e.entity_ids.iter().any(|eid| proj_ent_ids.contains(eid)))
                 || (e.project.is_none() && !nwp.is_empty() && normalize(&e.text).contains(&nwp))
         };
         let mut hits: Vec<EpisodeHit> = Vec::new();
@@ -461,6 +537,13 @@ impl Retriever {
             }
             let proj_match = want_project.is_some_and(|wp| ep_belongs_to_project(e, wp));
             let group_match = !proj_match && e.project.as_deref().is_some_and(in_group);
+            let sim = qvec.as_ref().map(|_| sims.get(id.as_str()).copied().unwrap_or(0.0));
+            let topic = topic_overlap(&qstems, &format!("{} {} {} {}", e.title, e.summary, e.concepts.join(" "), e.text));
+            let names_query_entity = e.entity_ids.iter().any(|eid| query_named.contains(eid));
+            if !episode_supported(sim, topic, names_query_entity, proj_match || group_match, rc.min_similarity, rc.relevance_min_similarity)
+            {
+                continue;
+            }
             if proj_match {
                 via.push("project".to_string());
             } else if group_match {
@@ -479,7 +562,9 @@ impl Retriever {
             let sym_bonus = code_symbol_bonus(&q.query, &e.title, &e.text, &touched_files);
             let meta_text = format!("{} {} {}", e.title, e.summary, e.concepts.join(" "));
             let align_bonus = 0.25 * semantic_text_similarity(&q.query, &meta_text);
-            let rerank_mult = consensus_boost * (1.0 + sym_bonus + align_bonus);
+            // Kecocokan kata topik di seluruh episode: episode diagnosis "ENGRAM-DATA membengkak 38GB"
+            // harus menang atas rollup yang hanya ditemukan lewat graf proyek.
+            let rerank_mult = consensus_boost * (1.0 + sym_bonus + align_bonus) * (0.75 + 0.5 * topic);
             // Niat waktu ("sesi terakhir", "kemarin", "latest"): episode baru naik tajam,
             // tanpa ini episode 2026-11-02 mengalahkan episode hari ini untuk "perbaikan terakhir".
             let recency_mult = if recent_intent { recency_boost(&episode_day_of(e), &reference) } else { 1.0 };
@@ -597,15 +682,22 @@ impl Retriever {
                 // Fakta tentang subjek sendiri ("Pamungkas Jayuda memeriksa server engram") ikut
                 // setiap kali buktinya berasal dari episode teratas, walau tidak menyangkut
                 // pertanyaannya. Untuk subjek, wajib ada kecocokan topik sendiri.
-                if about_self && topic < SELF_FACT_MIN_TOPIC {
+                // Kemiripan trigram tidak cukup untuk subjek: "nama istri" cocok dengan "u.nama_unit".
+                if about_self && (topic < SELF_FACT_MIN_TOPIC || topic_overlap(&qstems, &text) < TOPIC_MIN_OVERLAP) {
+                    continue;
+                }
+                let names_entity = |id: &str| named.contains(id) && self_id.as_deref() != Some(id);
+                let names_any = names_entity(&f.entity_id) || f.object_entity.as_deref().is_some_and(names_entity);
+                // Bonus bukti saja tidak cukup: "resep rendang nenek" menarik 18 fakta tentang Engram
+                // hanya karena catatan audit yang menyebut frasa itu masuk hasil teratas.
+                if !names_any && topic_overlap(&qstems, &text) == 0.0 {
                     continue;
                 }
                 let mut s = topic;
                 if f.evidence.iter().any(|e| top_eps.contains(e.episode_id.as_str())) {
                     s += 0.5;
                 }
-                let names_entity = |id: &str| named.contains(id) && self_id.as_deref() != Some(id);
-                if names_entity(&f.entity_id) || f.object_entity.as_deref().is_some_and(names_entity) {
+                if names_any {
                     s += 0.3;
                 }
                 if s >= 0.3 {
@@ -634,6 +726,7 @@ impl Retriever {
                 }
             }
             // Jendela waktu & as_of: buang yang tidak memotong jendela / belum terjadi.
+            facts.truncate(limit * MAX_FACTS_FACTOR);
             facts.retain(|(f, _)| {
                 let after_from = q.from.as_deref().is_none_or(|fr| f.valid_to.as_deref().is_none_or(|t| t >= fr));
                 let before_to = to.as_deref().is_none_or(|t| f.valid_from.as_deref().is_none_or(|v| v <= t));
@@ -675,19 +768,19 @@ impl Retriever {
                     let common = crate::tools::common_stems(
                         all.iter().map(crate::tools::principle_lexical_text).collect::<Vec<_>>().iter().map(String::as_str),
                     );
-                    let scored: Vec<(Principle, f32, usize)> = all
+                    let scored: Vec<((Principle, usize), f32, usize)> = all
                         .into_iter()
                         .zip(vecs)
                         .map(|(p, v)| {
                             let hits = crate::tools::rare_lexical_hits(&q.query, &crate::tools::principle_lexical_text(&p), &common);
-                            (p, cosine(&v, qv), hits)
+                            ((p, hits), cosine(&v, qv), hits)
                         })
                         .collect();
-                    // Di recall prinsip hanya pelengkap: wajib ada token topik yang sama dengan query.
+                    // Saringan butuh SELURUH prinsip (skor-z terhadap median); baru sesudahnya:
+                    // di recall prinsip hanya pelengkap, wajib ada token topik yang sama dengan query.
                     // Tanpa itu, query "perbaikan engram sesi terakhir" memunculkan prinsip "sistem stok".
-                    let scored: Vec<(Principle, f32, usize)> = scored.into_iter().filter(|(_, _, hits)| *hits > 0).collect();
                     let kept = crate::tools::filter_principle_scores(scored, rc.principle_min_relevance);
-                    principles = kept.into_iter().take(MAX_PRINCIPLES).map(|(p, _)| p).collect();
+                    principles = kept.into_iter().filter(|((_, hits), _)| *hits > 0).take(MAX_PRINCIPLES).map(|((p, _), _)| p).collect();
                 } else {
                     let mut scored: Vec<(Principle, f32)> = all
                         .into_iter()
@@ -784,6 +877,14 @@ mod unit {
     }
 
     #[test]
+    fn one_generic_word_does_not_match_a_disposition() {
+        let q = "siapa nama istri dan anak saya";
+        let d = disposition("presisi debugging", "Subjek melaporkan lokasi galat berdasarkan nama berkas dan nomor baris.");
+        let toks = content_tokens(q);
+        assert!(disposition_hits(&toks, &d) < min_disposition_hits(toks.len()));
+    }
+
+    #[test]
     fn single_shared_word_does_not_make_long_query_match_disposition() {
         let q = "kenapa retell_count menggelembung dan bagaimana diperbaiki";
         let d = disposition("ketelitian dalam keamanan", "Subjek memastikan kredensial diperbaiki dan diuji otomatis.");
@@ -821,6 +922,34 @@ mod unit {
         ];
         prune_foreign_hits(&mut hits);
         assert_eq!(hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), vec!["own", "strong-foreign", "no-project", "group"]);
+    }
+
+    #[test]
+    fn vector_only_hits_need_high_similarity_or_shared_topic_words() {
+        // Angka nyata bge-m3: "resep rendang nenek" vs laporan umur ayam = 0,41 tanpa kata sama.
+        assert!(!episode_supported(Some(0.41), 0.0, false, false, 0.35, 0.45));
+        // Episode diagnosis yang relevan: kosinus 0,59.
+        assert!(episode_supported(Some(0.59), 0.0, false, false, 0.35, 0.45));
+        // Kasus nyata: "nama" + "anak" cocok dengan catatan constraint tabel (kosinus 0,36): kata umum
+        // tanpa dukungan vektor tidak cukup; semua kata cocok cukup.
+        let q = query_stems("nama istri anak");
+        let constraint = topic_overlap(&q, "generator nama unik untuk baris anak dan master");
+        assert!(constraint >= TOPIC_MIN_OVERLAP);
+        assert!(!episode_supported(Some(0.36), constraint, false, false, 0.35, 0.45));
+        assert!(episode_supported(Some(0.30), topic_overlap(&q, "nama istri dan anak pertama"), false, false, 0.35, 0.45));
+        // Tanpa embedding query, kecocokan kata separuh sudah cukup.
+        assert!(episode_supported(None, constraint, false, false, 0.35, 0.45));
+        // Entitas yang dinamai di query, atau episode proyek sendiri dengan sedikit dukungan.
+        assert!(episode_supported(Some(0.2), 0.0, true, false, 0.35, 0.45));
+        assert!(episode_supported(Some(0.38), 0.0, false, true, 0.35, 0.45));
+        assert!(!episode_supported(Some(0.30), 0.0, false, true, 0.35, 0.45));
+    }
+
+    #[test]
+    fn topic_overlap_matches_word_stems() {
+        let q = query_stems("kenapa vault membengkak dan bagaimana memperbaikinya");
+        assert!(topic_overlap(&q, "Diagnosis dan perbaikan pembengkakan vault ENGRAM-DATA") >= TOPIC_MIN_OVERLAP);
+        assert_eq!(topic_overlap(&q, "Refactor kalkulasi umur ayam"), 0.0);
     }
 
     #[test]

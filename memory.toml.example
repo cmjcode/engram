@@ -72,6 +72,7 @@ group_budget_tokens = 3000    # tambahan untuk bagian "Ekosistem grup" project_c
 min_similarity = 0.35
 graph_hops = 2
 principle_min_relevance = 0.45  # prinsip kerja di bawah relevansi ini tidak tampil di project_context/konteks awal sesi
+relevance_min_similarity = 0.45  # recall: episode tanpa kata topik yang sama dengan query butuh kemiripan setinggi ini
 
 [privacy]                    # penyaring sebelum teks disimpan (hook agent, remember, import)
 redact = true               # ganti rahasia (API key, token, kunci privat, kredensial URL) dengan <redacted type='…'/>
