@@ -79,6 +79,19 @@ fn llm(req: &ChatRequest) -> memory_llm::Result<String> {
                     "saya tinggal di Paris sejak lahir",
                 ));
             }
+            if text.contains("ambang kemiripan") {
+                out["entities"].as_array_mut().unwrap().push(json!({"name": "Engram", "kind": "project"}));
+                let facts = out["facts"].as_array_mut().unwrap();
+                facts.push(json!({"subject": "Budi", "predicate": "menambahkan", "object": "tombol ekspor",
+                                  "object_is_entity": false, "category": "lainnya", "kind": "fact", "exclusive": false,
+                                  "time": {"kind": "unknown"}, "quote": "menambahkan tombol ekspor", "confidence": 0.9}));
+                facts.push(json!({"subject": "Engram", "predicate": "konfigurasi retrieval", "object": "ambang kemiripan bawaan 0,45",
+                                  "object_is_entity": false, "category": "lainnya", "kind": "fact", "exclusive": false,
+                                  "time": {"kind": "unknown"}, "quote": "ambang kemiripan bawaan 0,45", "confidence": 0.9}));
+                facts.push(json!({"subject": "Budi", "predicate": "merilis", "object": "versi uji ke tim",
+                                  "object_is_entity": false, "category": "peristiwa", "kind": "fact", "exclusive": false,
+                                  "time": {"kind": "unknown"}, "quote": "merilis versi uji ke tim", "confidence": 0.9}));
+            }
             if text.contains("Pakde Karno") {
                 out["entities"].as_array_mut().unwrap().push(json!({"name": "Pakde Karno", "kind": "person", "aliases": ["Karno"]}));
                 out["kin"] = json!([{"person": "Pakde Karno", "term": "pakde", "quote": "Pakde Karno"}]);
@@ -251,6 +264,58 @@ async fn decisions_and_trait_signals_keep_only_supported_quotes() {
     assert_eq!(eps[0].decisions.len(), 1);
     assert_eq!(eps[0].trait_signals.len(), 1);
     assert!(eps[0].emotions.is_empty());
+}
+
+#[tokio::test]
+async fn untimed_state_fact_from_agent_session_stays_current() {
+    // Fakta keadaan tanpa waktu sendiri dari sesi agent hari ini = berlaku sejak hari itu.
+    // Dulu ia mewarisi tanggal titik episode (valid_from = valid_to = hari itu), sehingga
+    // "ambang bawaan 0,45" sudah menjadi riwayat besoknya dan digantikan fakta tanpa nilai.
+    let (p, _d) = setup().await;
+    ingest(
+        &p,
+        SourceKind::AgentConversation,
+        "Kami menetapkan ambang kemiripan bawaan 0,45, menambahkan tombol ekspor, lalu merilis versi uji ke tim.",
+    )
+    .await;
+    let facts = p.store.list_facts("budi", Some(FactStatus::Active), 100).await.unwrap();
+    let state = facts.iter().find(|f| f.predicate == "konfigurasi retrieval").expect("fakta konfigurasi tersimpan");
+    assert!(state.valid_from.is_some());
+    assert_eq!((state.valid_to.as_deref(), state.ongoing), (None, true), "{state:?}");
+    let event = facts.iter().find(|f| f.predicate == "merilis").expect("fakta peristiwa tersimpan");
+    assert_eq!(event.valid_to, event.valid_from, "peristiwa tetap satu titik waktu: {event:?}");
+    // Tindakan subjek sendiri ("menambahkan tombol ekspor") adalah kejadian hari itu, bukan
+    // keadaan: di vault nyata ribuan fakta seperti ini akan ikut "berlaku sekarang".
+    let action = facts.iter().find(|f| f.predicate == "menambahkan").expect("fakta tindakan tersimpan");
+    assert_eq!(action.valid_to, action.valid_from, "{action:?}");
+}
+
+#[tokio::test]
+async fn repair_reopens_point_state_facts_only_when_applied() {
+    let (p, _d) = setup().await;
+    let point = |id: &str, entity: &str, pred: &str, obj: &str| {
+        let mut f = fact_on(id, entity, pred, obj, None, "2026-12-11");
+        f.category = "lainnya".into();
+        f.valid_from = Some("2026-12-11".into());
+        f.valid_to = Some("2026-12-11".into());
+        f.ongoing = false;
+        f
+    };
+    p.store.put_fact(&point("f_point", "engram", "konfigurasi retrieval", "ambang kemiripan bawaan 0,45")).await.unwrap();
+    p.store.put_fact(&point("f_action", &self_id(&p).await, "menambahkan", "tombol ekspor")).await.unwrap();
+
+    let preview = p.repair_memory("budi", false).await.unwrap();
+    assert_eq!(preview.facts_reopened, 1);
+    assert!(preview.fact_samples.iter().any(|[id, _, why]| id == "f_point" && why.contains("dibuka")), "{:?}", preview.fact_samples);
+    assert_eq!(p.store.get_fact("f_point").await.unwrap().unwrap().valid_to.as_deref(), Some("2026-12-11"), "pratinjau tidak menulis");
+
+    let applied = p.repair_memory("budi", true).await.unwrap();
+    assert_eq!(applied.facts_reopened, 1);
+    let after = p.store.get_fact("f_point").await.unwrap().unwrap();
+    assert_eq!((after.valid_to.as_deref(), after.ongoing), (None, true));
+    let action = p.store.get_fact("f_action").await.unwrap().unwrap();
+    assert_eq!(action.valid_to.as_deref(), Some("2026-12-11"), "tindakan subjek tetap kejadian hari itu");
+    assert_eq!(p.repair_memory("budi", false).await.unwrap().facts_reopened, 0, "idempoten");
 }
 
 #[tokio::test]

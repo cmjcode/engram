@@ -1297,8 +1297,8 @@ async fn main() -> Result<()> {
             print(j, &r, || {
                 let verb = if r.dry_run { "akan" } else { "telah" };
                 let mut s = format!(
-                    "Fakta: {} dari {} fakta aktif {verb} ditutup menjadi riwayat.\nPenceritaan ulang: {} dari {} episode {verb} diturunkan hitungannya.",
-                    r.facts_closed, r.facts_scanned, r.retell_fixed, r.episodes_scanned
+                    "Fakta: {} dari {} fakta aktif {verb} ditutup menjadi riwayat, {} fakta keadaan satu hari {verb} dibuka lagi.\nPenceritaan ulang: {} dari {} episode {verb} diturunkan hitungannya.",
+                    r.facts_closed, r.facts_scanned, r.facts_reopened, r.retell_fixed, r.episodes_scanned
                 );
                 for [id, st, why] in &r.fact_samples {
                     s.push_str(&format!("\n  f:{id}  {st}  ({why})"));

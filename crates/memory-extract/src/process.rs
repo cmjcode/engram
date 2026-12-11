@@ -680,16 +680,27 @@ impl Pipeline {
             };
             let kind = if fo.kind.trim().eq_ignore_ascii_case("preference") { FactKind::Preference } else { FactKind::Fact };
             let mut ftime = fo.time.to_time_ref();
-            if ftime == TimeRef::Unknown {
+            let untimed = ftime == TimeRef::Unknown;
+            if untimed {
                 ftime = time.clone();
             }
             let frt = ftime.resolve(anchors, observed_date);
+            // Kategori dari LLM divalidasi terhadap daftar baku & jenis pelaku (F2).
+            let cat = normalize_fact_category(&category_key(&fo.category, &fo.predicate), &fo.predicate, kind_of(&fo.subject));
             // Pernyataan preferensi pada satu titik waktu ("umur 20 saya dukung A")
             // berarti "sejak saat itu"; akhirnya ditentukan fakta yang menggantikannya.
             let point_preference = kind == FactKind::Preference && !matches!(ftime, TimeRef::Range { .. } | TimeRef::Past);
-            let (valid_to, ongoing) = if point_preference || frt.ongoing { (None, frt.start.is_some()) } else { (frt.end.map(iso), false) };
-            // Kategori dari LLM divalidasi terhadap daftar baku & jenis pelaku (F2).
-            let cat = normalize_fact_category(&category_key(&fo.category, &fo.predicate), &fo.predicate, kind_of(&fo.subject));
+            // Fakta keadaan tanpa waktu sendiri dari episode bertanggal hari pencatatan (sesi
+            // agent hari ini) menggambarkan keadaan sekarang: "Engram: ambang bawaan 0,45" berlaku
+            // sejak hari itu, bukan peristiwa satu hari yang sudah menjadi riwayat besoknya.
+            // Tindakan subjek sendiri ("menambahkan tombol ekspor") tetap kejadian hari itu.
+            let present_state = untimed
+                && ent != res.self_id()
+                && cat.category != FactCategory::Peristiwa
+                && frt.start == Some(observed_date)
+                && frt.end.is_none_or(|e| e == observed_date);
+            let (valid_to, ongoing) =
+                if point_preference || present_state || frt.ongoing { (None, frt.start.is_some()) } else { (frt.end.map(iso), false) };
             let confidence = (fo.confidence.unwrap_or(0.7).clamp(0.0, 1.0) * conf_factor * cat.confidence_factor).clamp(0.0, 1.0);
             let quarantined = confidence < self.cfg.pipeline.min_fact_confidence;
             let fact = Fact {

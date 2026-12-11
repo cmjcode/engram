@@ -61,6 +61,20 @@ fn llm(req: &ChatRequest) -> memory_llm::Result<String> {
                 out["decisions"] =
                     json!([{"situation": "Butuh database lokal", "action": "Memakai SurrealDB embedded", "reason": "Satu binary"}]);
             }
+            if text.contains("stemmer ringan") {
+                out["facts"].as_array_mut().unwrap().push(json!({
+                    "subject": "LLM-MEMORY", "predicate": "menggunakan", "object": "stemmer ringan",
+                    "object_is_entity": false, "category": "arsitektur", "kind": "fact", "exclusive": false,
+                    "time": {"kind": "unknown"}, "quote": "stemmer ringan", "confidence": 0.9
+                }));
+            }
+            if text.contains("merilis versi uji") {
+                out["facts"].as_array_mut().unwrap().push(json!({
+                    "subject": "LLM-MEMORY", "predicate": "merilis", "object": "versi uji",
+                    "object_is_entity": false, "category": "peristiwa", "kind": "fact", "exclusive": false,
+                    "time": {"kind": "unknown"}, "quote": "merilis versi uji", "confidence": 0.9
+                }));
+            }
             if text.contains("Kandang__unit_id") {
                 out["title"] = json!("Filter kandang di tracker");
                 out["entities"].as_array_mut().unwrap().push(json!({"name": "FRONTEND/TRACKER", "kind": "project"}));
@@ -150,6 +164,88 @@ async fn unrelated_question_returns_no_record() {
     let res = r.recall(&RecallQuery::new("budi", "resep rendang padang yang enak")).await.unwrap();
     assert!(!res.found, "{:?}", res.episodes.iter().map(|e| &e.title).collect::<Vec<_>>());
     assert!(res.context.contains("Tidak ada catatan"));
+}
+
+#[tokio::test]
+async fn unrelated_question_scoped_to_project_returns_no_record() {
+    // Agent hampir selalu mengirim `project`. Dulu filter proyek melonggarkan gerbang relevansi
+    // (episode proyek lolos dengan kosinus ≥ min_similarity, yang masih di rentang derau) dan
+    // entitas proyek dihitung "disebut query", sehingga semua fakta proyek ikut.
+    let (r, p, _d) = setup().await;
+    let out = p
+        .ingest(IngestDoc {
+            subject: "budi".into(),
+            kind: SourceKind::AgentConversation,
+            title: "Diingat agent: claude-code:LLM-MEMORY".into(),
+            text: "Pada project LLM-MEMORY tahun ini kita memutuskan memakai SurrealDB dan stemmer ringan untuk penyimpanan vektor.".into(),
+            meta: json!({"source": "claude-code:LLM-MEMORY"}),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    p.process_source(&out.source.id, None).await.unwrap();
+
+    // Satu kata kebetulan sama ("tahun") bukan bukti topik yang sama.
+    let q = RecallQuery { project: Some("LLM-MEMORY".into()), ..RecallQuery::new("budi", "resep rendang nenek di Padang tahun 1975") };
+    let res = r.recall(&q).await.unwrap();
+    assert!(
+        !res.found,
+        "episode={:?} fakta={:?}",
+        res.episodes.iter().map(|e| &e.title).collect::<Vec<_>>(),
+        res.facts.iter().map(|f| &f.statement).collect::<Vec<_>>()
+    );
+    assert!(res.facts.is_empty());
+
+    // Pertanyaan yang memang tentang proyek tetap terjawab.
+    let q = RecallQuery {
+        project: Some("LLM-MEMORY".into()),
+        ..RecallQuery::new("budi", "database penyimpanan vektor SurrealDB di LLM-MEMORY")
+    };
+    let res = r.recall(&q).await.unwrap();
+    assert!(res.found);
+    assert!(res.episodes.iter().any(|e| e.project.as_deref() == Some("LLM-MEMORY")));
+    // Menyebut entitas proyek filter bukan jalur graf tersendiri: dulu setiap episode yang
+    // menyebut ENGRAM (terutama rollup raksasa) mendapat skor RRF graf + bonus konsensus
+    // dan mengalahkan episode keputusan "Gaya rustfmt" yang spesifik.
+    assert!(
+        res.episodes.iter().all(|e| !e.via.contains(&"graph".to_string())),
+        "{:?}",
+        res.episodes.iter().map(|e| &e.via).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn entity_timeline_limit_keeps_episodes_before_fact_events() {
+    // Dulu `limit` dipotong dari kronologi gabungan: perubahan fakta di tanggal yang sama
+    // mengisi semua tempat sehingga timeline ENGRAM limit 5 tidak berisi satu episode pun.
+    let (r, p, _d) = setup().await;
+    for text in [
+        "Pada project LLM-MEMORY kita memakai SurrealDB dan stemmer ringan, lalu merilis versi uji.",
+        "Pada project LLM-MEMORY kita menguji ulang SurrealDB dengan stemmer ringan.",
+    ] {
+        let out = p
+            .ingest(IngestDoc {
+                subject: "budi".into(),
+                kind: SourceKind::AgentConversation,
+                title: "Diingat agent: claude-code:LLM-MEMORY".into(),
+                text: text.into(),
+                meta: json!({"source": "claude-code:LLM-MEMORY"}),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        p.process_source(&out.source.id, None).await.unwrap();
+    }
+    let full = r.timeline("budi", Some("LLM-MEMORY"), None, None, None, 50).await.unwrap();
+    let kinds = |t: &crate::Timeline| t.items.iter().map(|i| (i.kind.clone(), i.label.clone())).collect::<Vec<_>>();
+    assert!(full.items.iter().filter(|i| i.kind == "episode").count() >= 2, "{:?}", kinds(&full));
+    assert!(full.items.iter().any(|i| i.kind != "episode"), "{:?}", kinds(&full));
+    let tl = r.timeline("budi", Some("LLM-MEMORY"), None, None, None, 2).await.unwrap();
+    assert_eq!(tl.items.len(), 2);
+    assert!(tl.items.iter().all(|i| i.kind == "episode"), "{:?}", kinds(&tl));
+    // Fakta satu hari (mulai = berakhir) cukup satu butir, bukan "mulai" + "berakhir".
+    let rilis: Vec<&str> = full.items.iter().filter(|i| i.label.contains("versi uji")).map(|i| i.kind.as_str()).collect();
+    assert_eq!(rilis, vec!["fact_start"], "{:?}", kinds(&full));
 }
 
 #[tokio::test]

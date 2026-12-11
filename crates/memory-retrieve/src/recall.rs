@@ -281,6 +281,14 @@ fn same_root(a: &str, b: &str) -> bool {
     common >= 5 && common * 5 >= shorter * 4
 }
 
+/// Bonus konsensus multi-jalur: hanya jalur pencarian (vektor/fulltext/graf) yang dihitung.
+/// "project"/"group" adalah label lingkup yang sudah diberi bobotnya sendiri; dulu ikut
+/// dihitung sehingga episode proyek mendapat +0,08 ganda.
+pub(crate) fn consensus_boost(via: &[String]) -> f32 {
+    let paths = via.iter().filter(|v| matches!(v.as_str(), "vector" | "fulltext" | "graph")).count();
+    1.0 + 0.08 * paths.saturating_sub(1) as f32
+}
+
 /// Akar kata topik query (lihat [`topic_overlap`]).
 pub(crate) fn query_stems(query: &str) -> HashSet<String> {
     content_tokens(query).iter().map(|w| stem_word(w)).collect()
@@ -288,8 +296,10 @@ pub(crate) fn query_stems(query: &str) -> HashSet<String> {
 
 /// Apakah episode cukup didukung untuk tampil: kosinus tinggi, cukup kata topik bersama,
 /// menyebut entitas yang dinamai di query, atau (berlingkup proyek) episode proyek itu
-/// sendiri dengan sedikit dukungan. Hanya ditemukan jalur vektor dengan kosinus rendah, atau
-/// hanya karena milik proyek, tidak cukup.
+/// sendiri dengan separuh kata topik query. Hanya ditemukan jalur vektor dengan kosinus
+/// rendah, atau hanya karena milik proyek, tidak cukup: dulu episode proyek lolos dengan
+/// kosinus ≥ `min_sim` (0,35) atau satu kata kebetulan, padahal derau bge-m3 0,32-0,43,
+/// sehingga query apa pun berlingkup proyek selalu `found:true`.
 /// Kata topik bersama dianggap cukup tanpa dukungan vektor hanya bila hampir semuanya cocok:
 /// dua kata umum ("nama", "anak") dari "nama istri anak" cocok dengan catatan constraint tabel.
 const TOPIC_STRONG_OVERLAP: f32 = 0.75;
@@ -309,7 +319,7 @@ pub(crate) fn episode_supported(
         Some(s) => topic >= TOPIC_STRONG_OVERLAP || (topic >= TOPIC_MIN_OVERLAP && s >= (min_sim + relevance_sim) / 2.0),
     };
     let s = sim.unwrap_or(0.0);
-    s >= relevance_sim || lexical || names_query_entity || (own_project && (topic > 0.0 || s >= min_sim))
+    s >= relevance_sim || lexical || names_query_entity || (own_project && topic >= TOPIC_MIN_OVERLAP)
 }
 
 /// Kecocokan kata sederhana antara query dan teks (0..1).
@@ -439,7 +449,12 @@ impl Retriever {
         }
 
         // Ekspansi graph (batch): episode yang menyebut entitas + tetangga kekerabatan (hop 2) + episode proyek.
-        let non_self_ids: Vec<String> = entities.iter().filter(|e| !e.is_self).map(|e| e.id.clone()).collect();
+        // Benih graf tanpa entitas proyek filter (walau query menyebutnya, "rustfmt di ENGRAM"):
+        // proyek sudah tercakup jalur proyek (`plist`) dan bobot proyek. Dulu ia ikut menjadi
+        // benih sehingga setiap episode yang menyebut ENGRAM (rollup raksasa terbanyak) mendapat
+        // skor RRF graf + bonus konsensus.
+        let non_self_ids: Vec<String> =
+            entities.iter().filter(|e| !e.is_self && !proj_ent_ids.contains(&e.id)).map(|e| e.id.clone()).collect();
         let graph_fut = self.store.episodes_mentioning_any(&non_self_ids, (non_self_ids.len() * 20).clamp(20, 100));
         let kin_fut = async {
             if rc.graph_hops >= 2 && !non_self_ids.is_empty() { self.store.kin_touching_any(&non_self_ids).await } else { Ok(vec![]) }
@@ -539,7 +554,8 @@ impl Retriever {
             let group_match = !proj_match && e.project.as_deref().is_some_and(in_group);
             let sim = qvec.as_ref().map(|_| sims.get(id.as_str()).copied().unwrap_or(0.0));
             let topic = topic_overlap(&qstems, &format!("{} {} {} {}", e.title, e.summary, e.concepts.join(" "), e.text));
-            let names_query_entity = e.entity_ids.iter().any(|eid| query_named.contains(eid));
+            // Menyebut proyek yang sudah menjadi filter bukan bukti topik: semua episodenya menyebutnya.
+            let names_query_entity = e.entity_ids.iter().any(|eid| query_named.contains(eid) && !proj_ent_ids.contains(eid));
             if !episode_supported(sim, topic, names_query_entity, proj_match || group_match, rc.min_similarity, rc.relevance_min_similarity)
             {
                 continue;
@@ -556,7 +572,7 @@ impl Retriever {
                 _ => 1.0,
             };
             // Reranker lintas-sinyal: konsensus multi-jalur + simbol kode/berkas + keselarasan judul/konsep
-            let consensus_boost = 1.0 + 0.08 * via.len().saturating_sub(1) as f32;
+            let consensus_boost = consensus_boost(&via);
             let mut touched_files = e.files_modified.clone();
             touched_files.extend(e.files_read.iter().cloned());
             let sym_bonus = code_symbol_bonus(&q.query, &e.title, &e.text, &touched_files);
@@ -632,7 +648,10 @@ impl Retriever {
             ent_ids.truncate(30);
 
             let top_eps: HashSet<&str> = hits.iter().map(|h| h.id.as_str()).collect();
-            let named: HashSet<&str> = entities.iter().map(|e| e.id.as_str()).collect();
+            // Entitas proyek filter ikut `entities` (untuk mengambil faktanya), tetapi bukan
+            // "disebut query": dulu itu memberi setiap fakta proyek bonus nama, sehingga
+            // "resep rendang nenek" berlingkup ENGRAM tetap memunculkan "Engram memakai stemmer".
+            let named: HashSet<&str> = entities.iter().map(|e| e.id.as_str()).filter(|id| !proj_ent_ids.contains(*id)).collect();
             let raw_facts = self.store.facts_for_entities(&ent_ids).await?;
 
             // Bila difilter berdasarkan proyek (`want_project`), muat episode bukti fakta yang belum ada di `by_id`
@@ -939,10 +958,31 @@ mod unit {
         assert!(episode_supported(Some(0.30), topic_overlap(&q, "nama istri dan anak pertama"), false, false, 0.35, 0.45));
         // Tanpa embedding query, kecocokan kata separuh sudah cukup.
         assert!(episode_supported(None, constraint, false, false, 0.35, 0.45));
-        // Entitas yang dinamai di query, atau episode proyek sendiri dengan sedikit dukungan.
+        // Entitas yang dinamai di query.
         assert!(episode_supported(Some(0.2), 0.0, true, false, 0.35, 0.45));
-        assert!(episode_supported(Some(0.38), 0.0, false, true, 0.35, 0.45));
-        assert!(!episode_supported(Some(0.30), 0.0, false, true, 0.35, 0.45));
+    }
+
+    #[test]
+    fn consensus_counts_only_retrieval_paths() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(consensus_boost(&v(&["vector"])), 1.0);
+        // "project"/"group" adalah label lingkup, bukan jalur pencarian yang setuju.
+        assert_eq!(consensus_boost(&v(&["vector", "project"])), 1.0);
+        assert_eq!(consensus_boost(&v(&["graph", "group"])), 1.0);
+        assert!((consensus_boost(&v(&["vector", "fulltext", "project"])) - 1.08).abs() < 1e-6);
+    }
+
+    #[test]
+    fn own_project_episode_needs_real_topic_support() {
+        // Kosinus derau bge-m3 (0,32-0,43) atau satu kata kebetulan ("tahun" dari 6 kata
+        // "resep rendang nenek di Padang tahun 1975") tidak cukup walau episodenya milik proyek.
+        assert!(!episode_supported(Some(0.38), 0.0, false, true, 0.35, 0.45));
+        assert!(!episode_supported(Some(0.43), 1.0 / 6.0, false, true, 0.35, 0.45));
+        // Separuh kata topik cukup untuk episode proyek sendiri tanpa dukungan vektor,
+        // sedangkan episode proyek lain masih butuh kosinus menengah.
+        assert!(episode_supported(Some(0.30), 0.5, false, true, 0.35, 0.45));
+        assert!(!episode_supported(Some(0.30), 0.5, false, false, 0.35, 0.45));
+        assert!(episode_supported(Some(0.46), 0.0, false, true, 0.35, 0.45));
     }
 
     #[test]

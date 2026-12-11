@@ -263,8 +263,10 @@ pub const PRINCIPLE_RELATIVE_GAP: f32 = 0.08;
 /// (median 0,51, puncak z = 2,5), sedangkan kecocokan sejati hanya 0,54-0,64 tetapi z = 3,2-4,4.
 pub const PRINCIPLE_STANDOUT_Z: f32 = 3.0;
 /// Dengan ≥ 2 kata topik bersama, prinsip cukup menonjol sejauh ini (satu kata: tengah-tengah
-/// antara ini dan [`PRINCIPLE_STANDOUT_Z`]).
-pub const PRINCIPLE_LEXICAL_Z: f32 = 2.0;
+/// antara ini dan [`PRINCIPLE_STANDOUT_Z`]). Tetap di atas puncak derau (z ≈ 2,5): dulu 2,0,
+/// sehingga "mengembalikan found true" memunculkan prinsip multi-tenant "mengembalikan
+/// 'record not found'" (z 2,63, dua kata kebetulan). Prinsip relevan nyata: z 3,3-4,3.
+pub const PRINCIPLE_LEXICAL_Z: f32 = 2.75;
 /// Di bawah jumlah prinsip ini distribusi terlalu kecil untuk skor-z; dipakai aturan margin.
 const PRINCIPLE_Z_MIN_POPULATION: usize = 8;
 
@@ -762,7 +764,8 @@ impl Retriever {
                         anchor: false,
                     });
                 }
-                if let Some(d) = ends {
+                // Fakta satu hari: butir "mulai" sudah cukup, "berakhir" di hari yang sama hanya derau.
+                if let Some(d) = ends.filter(|d| starts != Some(*d)) {
                     items.push(TimelineItem {
                         kind: "fact_end".into(),
                         date: Some(d.to_string()),
@@ -780,9 +783,23 @@ impl Retriever {
         }
         items.sort_by(|a, b| a.date.cmp(&b.date));
         // `limit` berlaku untuk seluruh kronologi, bukan hanya episode: dulu fakta entitas
-        // ditambahkan di luar batas (limit 15 menjadi 40+ butir). Yang terbaru dipertahankan.
+        // ditambahkan di luar batas (limit 15 menjadi 40+ butir). Yang terbaru dipertahankan,
+        // episode lebih dulu: perubahan fakta hanya pelengkap. Dulu fakta di tanggal yang sama
+        // mengisi semua tempat sehingga timeline ENGRAM limit 5 tanpa satu episode pun.
         if items.len() > limit {
-            items.drain(..items.len() - limit);
+            let episodes = items.iter().filter(|i| i.kind == "episode").count();
+            let mut keep_eps = episodes.min(limit);
+            let mut keep_facts = limit - keep_eps;
+            let mut kept: Vec<TimelineItem> = Vec::with_capacity(limit);
+            for it in items.into_iter().rev() {
+                let slot = if it.kind == "episode" { &mut keep_eps } else { &mut keep_facts };
+                if *slot > 0 {
+                    *slot -= 1;
+                    kept.push(it);
+                }
+            }
+            kept.reverse();
+            items = kept;
         }
         undated.truncate(limit);
         Ok(Timeline { items, phases: self.store.list_life_phases(subject).await?, undated })
@@ -1670,6 +1687,21 @@ mod principle_filter_tests {
         peaked.push(("mimalloc", 0.567, 0));
         let kept = filter_principle_scores(peaked, 0.45);
         assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec!["mimalloc"]);
+    }
+
+    #[test]
+    fn shared_words_never_lower_the_bar_below_the_noise_peak() {
+        // Kasus nyata (vault 2026-12-11): "kenapa recall tetap mengembalikan found true ..."
+        // memunculkan prinsip multi-tenant "mengembalikan error 'record not found'" pada z 2,63
+        // dengan 2 kata kebetulan, padahal derau untuk query yang sama sampai z 2,49. Prinsip
+        // yang memang relevan berada di z 3,3-4,3.
+        let mut v: Vec<(&str, f32, usize)> = (0..60).map(|i| ("derau", 0.40 + (i % 11) as f32 * 0.01, 0)).collect();
+        v.push(("kebetulan", 0.545, 2));
+        v.push(("relevan", 0.57, 1));
+        let z = standout_scorer(v.iter().map(|x| x.1).collect());
+        assert!((2.5..2.75).contains(&z(0.545).unwrap()) && z(0.57).unwrap() > 3.2);
+        let kept = filter_principle_scores(v, 0.45);
+        assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec!["relevan"]);
     }
 
     #[test]

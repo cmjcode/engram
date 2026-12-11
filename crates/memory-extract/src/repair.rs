@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use memory_core::model::{Episode, EpisodeStatus, Fact, FactStatus, SourceKind};
+use memory_core::model::{Episode, EpisodeStatus, Fact, FactCategory, FactKind, FactStatus, SourceKind};
 use memory_store::repo::EpisodeFilter;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,9 @@ pub struct RepairReport {
     pub facts_scanned: usize,
     /// Fakta "berlaku" yang ditutup menjadi riwayat.
     pub facts_closed: usize,
+    /// Fakta keadaan "satu hari" yang dibuka lagi menjadi "berlaku sejak hari itu".
+    #[serde(default)]
+    pub facts_reopened: usize,
     /// Contoh (maks. 30): `[id, pernyataan, alasan]`.
     pub fact_samples: Vec<[String; 3]>,
     pub episodes_scanned: usize,
@@ -116,6 +119,36 @@ pub fn backfill_lifecycle(facts: &[Fact], resolvers: &[ResolverEp]) -> Vec<(Fact
     out
 }
 
+/// Fakta keadaan yang tersimpan sebagai "satu hari" padahal maksudnya "sejak hari itu" (fakta
+/// tanpa waktu sendiri dari sesi agent dulu mewarisi tanggal titik episodenya). Dibuka lagi
+/// hanya bila: pelakunya bukan subjek sendiri (tindakan subjek, "Pamungkas menambahkan X",
+/// memang kejadian hari itu: di vault nyata ada 6.000+), aktif, jenis fakta (bukan
+/// preferensi), bukan peristiwa, bukan masalah (masalah
+/// yang ditutup penyelesai di hari yang sama juga berbentuk satu hari), tidak digantikan fakta
+/// lain, dan mulai = akhir = tanggal pengamatan. Fungsi murni; hasilnya salinan yang dibuka.
+pub fn reopen_point_state_facts(facts: &[Fact], self_id: Option<&str>) -> Vec<Fact> {
+    facts
+        .iter()
+        .filter(|f| {
+            let observed: String = f.observed_at.chars().take(10).collect();
+            f.status == FactStatus::Active
+                && f.kind == FactKind::Fact
+                && f.category != FactCategory::Peristiwa.as_str()
+                && f.superseded_by.is_none()
+                && self_id != Some(f.entity_id.as_str())
+                && f.valid_from.as_deref() == Some(observed.as_str())
+                && f.valid_to.as_deref() == Some(observed.as_str())
+                && !is_problem_fact(f)
+        })
+        .map(|f| {
+            let mut c = f.clone();
+            c.valid_to = None;
+            c.ongoing = true;
+            c
+        })
+        .collect()
+}
+
 /// `retell_count` yang benar untuk tiap episode yang dirujuk lewat `retelling_of`.
 /// - Anggota rollup `compact` (status `Retelling`) selalu dihitung: 1 + hitungan anggota itu sendiri
 ///   (rollup bertingkat menjumlahkan anggotanya, sama seperti `rollup_episodes`).
@@ -169,15 +202,43 @@ impl Pipeline {
         let _g = lock.lock().await;
         let mut rep = RepairReport { dry_run: !apply, ..Default::default() };
 
-        // --- 1. Siklus hidup fakta, per entitas.
-        let facts = self.store.list_facts(subject, Some(FactStatus::Active), 1_000_000).await?;
+        // --- 0. Fakta keadaan "satu hari" dibuka lagi, SEBELUM siklus hidup: versi yang dibuka
+        //        masih bisa ditutup versi lebih baru di langkah 1.
+        let mut facts = self.store.list_facts(subject, Some(FactStatus::Active), 1_000_000).await?;
         rep.facts_scanned = facts.len();
+        let self_id = self.store.get_subject(subject).await?.and_then(|s| s.self_entity);
+        let mut reopened: HashMap<String, Fact> =
+            reopen_point_state_facts(&facts, self_id.as_deref()).into_iter().map(|f| (f.id.clone(), f)).collect();
+        rep.facts_reopened = reopened.len();
+        for f in facts.iter_mut() {
+            if let Some(r) = reopened.get(&f.id) {
+                *f = r.clone();
+            }
+        }
+
+        // --- 1. Siklus hidup fakta, per entitas.
         let mut by_entity: BTreeMap<String, Vec<Fact>> = BTreeMap::new();
         for f in facts {
             by_entity.entry(f.entity_id.clone()).or_default().push(f);
         }
         let mut names: HashMap<String, String> = HashMap::new();
         for (entity_id, list) in &by_entity {
+            let reopened_here: Vec<Fact> = list.iter().filter(|f| reopened.contains_key(&f.id)).cloned().collect();
+            if !reopened_here.is_empty() {
+                let name = match names.get(entity_id) {
+                    Some(n) => n.clone(),
+                    None => {
+                        let n = self.store.get_entity(entity_id).await?.map(|e| e.name).unwrap_or_default();
+                        names.insert(entity_id.clone(), n.clone());
+                        n
+                    }
+                };
+                for f in &reopened_here {
+                    if rep.fact_samples.len() < 30 {
+                        rep.fact_samples.push([f.id.clone(), f.statement(&name), "dibuka: keadaan sejak hari itu".into()]);
+                    }
+                }
+            }
             let has_problem = list.iter().any(|f| f.is_current() && is_problem_fact(f));
             if list.len() < 2 && !has_problem {
                 continue;
@@ -208,9 +269,16 @@ impl Pipeline {
                 if rep.fact_samples.len() < 30 {
                     rep.fact_samples.push([f.id.clone(), f.statement(&name), why.to_string()]);
                 }
+                // Ditutup lagi oleh siklus hidup: tulisan ini yang final.
+                reopened.remove(&f.id);
                 if apply {
                     self.store.put_fact(&f).await?;
                 }
+            }
+        }
+        if apply {
+            for f in reopened.values() {
+                self.store.put_fact(f).await?;
             }
         }
 
@@ -308,6 +376,37 @@ mod tests {
         own.evidence = vec![memory_core::model::Evidence { episode_id: "impl2".into(), quote: String::new() }];
         let r = res("impl2", "2026-11-30", "2026-12-09T09:01:21Z", "Implementasi kurasi manual jalur baru");
         assert!(backfill_lifecycle(&[own], &[r]).is_empty());
+    }
+
+    #[test]
+    fn point_state_facts_from_observed_day_are_reopened() {
+        // Kasus nyata 2026-12-11: "ambang bawaan 0,45" (lainnya) dan "profil MCP coding" tersimpan
+        // dengan valid_from = valid_to = hari sesi, sehingga menjadi riwayat keesokan harinya.
+        let point = |id: &str, pred: &str, obj: &str, cat: &str| {
+            let mut f = fact(id, pred, obj, "2026-12-11");
+            f.category = cat.into();
+            f.valid_to = Some("2026-12-11".into());
+            f.observed_at = "2026-12-11".into();
+            f
+        };
+        let state = point("s", "konfigurasi retrieval", "ambang kemiripan bawaan 0,45", "lainnya");
+        let event = point("e", "merilis", "versi uji", "peristiwa");
+        // Masalah yang ditutup episode penyelesai di hari yang sama juga berbentuk satu hari.
+        let problem = point("p", "memiliki bug", "timeline mengabaikan limit", "bug");
+        let mut replaced = point("r", "memakai", "Caddy", "infrastruktur");
+        replaced.superseded_by = Some("nginx".into());
+        let mut biography = point("b", "tinggal di", "Solo", "tempat_tinggal");
+        biography.valid_from = Some("2005-01-01".into());
+        biography.valid_to = Some("2005-01-01".into());
+        let mut closed_later = point("c", "memakai", "RocksDB", "arsitektur");
+        closed_later.valid_to = Some("2026-12-20".into());
+        // Tindakan subjek sendiri (vault nyata: 6.000+ fakta "Pamungkas menambahkan X") tetap kejadian.
+        let mut action = point("a", "menambahkan", "open_problems", "lainnya");
+        action.entity_id = "self".into();
+
+        let out = reopen_point_state_facts(&[state, event, problem, replaced, biography, closed_later, action], Some("self"));
+        assert_eq!(out.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), vec!["s"]);
+        assert_eq!((out[0].valid_to.as_deref(), out[0].ongoing), (None, true));
     }
 
     #[test]
