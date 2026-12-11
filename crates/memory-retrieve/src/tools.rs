@@ -267,6 +267,11 @@ pub const PRINCIPLE_STANDOUT_Z: f32 = 3.0;
 /// sehingga "mengembalikan found true" memunculkan prinsip multi-tenant "mengembalikan
 /// 'record not found'" (z 2,63, dua kata kebetulan). Prinsip relevan nyata: z 3,3-4,3.
 pub const PRINCIPLE_LEXICAL_Z: f32 = 2.75;
+/// Tanpa kata topik bersama, menonjol secara skor-z saja belum cukup: kosinus absolut juga
+/// harus setinggi ini. Untuk situasi yang jauh dari semua prinsip median-nya rendah (0,33),
+/// sehingga kosinus derau 0,45 sudah z 3,4 ("export PDF Tauri" → prinsip kunci versi Docker).
+/// Kecocokan sejati di vault nyata: kosinus 0,50-0,64; derau teratas tanpa kata bersama: 0,445-0,48.
+pub const PRINCIPLE_SEMANTIC_FLOOR: f32 = 0.50;
 /// Di bawah jumlah prinsip ini distribusi terlalu kecil untuk skor-z; dipakai aturan margin.
 const PRINCIPLE_Z_MIN_POPULATION: usize = 8;
 
@@ -329,7 +334,7 @@ pub fn filter_principle_scores<T>(scored: Vec<(T, f32, usize)>, min: f32) -> Vec
             match z_of(*c) {
                 // Satu kata bersama ("memori") belum topik yang sama: butuh lebih menonjol.
                 Some(z) => {
-                    z >= PRINCIPLE_STANDOUT_Z
+                    (z >= PRINCIPLE_STANDOUT_Z && (*hits > 0 || *c >= PRINCIPLE_SEMANTIC_FLOOR))
                         || (*hits >= 2 && z >= PRINCIPLE_LEXICAL_Z)
                         || (*hits == 1 && z >= (PRINCIPLE_LEXICAL_Z + PRINCIPLE_STANDOUT_Z) / 2.0)
                 }
@@ -479,7 +484,13 @@ pub fn dedup_principles(views: impl IntoIterator<Item = PrincipleView>, max: usi
             break;
         }
         let core = |p: &PrincipleView| memory_core::text::principle_core(&p.principle.statement).to_string();
-        if out.iter().any(|o| similar_both_ways(&core(o), &core(&v)) >= PRINCIPLE_DUP_SIMILARITY) {
+        // Dua redaksi distilasi dari episode yang persis sama adalah prinsip yang sama, walau
+        // kalimatnya cukup berbeda untuk lolos pembanding teks dan kosinus.
+        fn evidence(p: &PrincipleView) -> HashSet<&str> {
+            p.principle.evidence.iter().map(|e| e.episode_id.as_str()).collect()
+        }
+        let same_evidence = |o: &PrincipleView| !v.principle.evidence.is_empty() && evidence(o) == evidence(&v);
+        if out.iter().any(|o| same_evidence(o) || similar_both_ways(&core(o), &core(&v)) >= PRINCIPLE_DUP_SIMILARITY) {
             continue;
         }
         out.push(v);
@@ -671,14 +682,21 @@ impl Retriever {
             // Dulu jalur entitas mengabaikan `from`/`to`/`phase`: timeline ENGRAM "sejak 8 Des"
             // mengembalikan kejadian Juli-November.
             Some(name) => match self.find_entity(subject, name).await? {
-                Some(e) => self
+                Some(e) if windowed || phase.is_some() => self
                     .store
-                    .episodes_mentioning(&e.id, if windowed || phase.is_some() { 2000 } else { limit })
+                    .episodes_mentioning(&e.id, 2000)
                     .await?
                     .into_iter()
                     .filter(|ep| crate::recall::episode_in_window(ep, from, to))
                     .filter(|ep| phase.is_none_or(|ph| ep.life_phase.as_deref() == Some(ph)))
                     .collect(),
+                // Tanpa jendela: `limit` episode TERBARU. Dulu store memberi yang terlama
+                // (`time_start ASC LIMIT`), sehingga timeline ENGRAM limit 5 berisi rollup lama.
+                Some(e) => {
+                    let mut eps = self.store.episodes_mentioning_latest(&e.id, limit).await?;
+                    eps.reverse();
+                    eps
+                }
                 None => return Ok(Timeline::default()),
             },
             None => {
@@ -688,11 +706,15 @@ impl Retriever {
                     from: from.map(str::to_string),
                     to: to.map(str::to_string),
                     limit: fetch,
+                    // Tanpa jendela, `limit` dipotong di store: ambil yang terbaru, bukan terlama.
+                    latest_time_first: !windowed,
                     ..Default::default()
                 };
-                // Yang dimulai di dalam jendela lebih dulu; episode berentang panjang hanya pengisi.
+                // Yang dimulai di dalam jendela lebih dulu (yang terbaru); episode berentang
+                // panjang hanya pengisi.
                 let mut eps = if from.is_some() {
-                    self.store.list_episodes(subject, &EpisodeFilter { starts_within: true, limit, ..filter.clone() }).await?
+                    let within = EpisodeFilter { starts_within: true, latest_time_first: true, limit, ..filter.clone() };
+                    self.store.list_episodes(subject, &within).await?
                 } else {
                     vec![]
                 };
@@ -711,9 +733,15 @@ impl Retriever {
             // Utamakan episode yang dimulai di dalam jendela; yang dimulai jauh sebelumnya
             // (rentang tahun) hanya mengisi sisa tempat.
             let starts_inside = |e: &Episode| from.is_none_or(|f| e.time_start.as_deref().is_some_and(|s| s >= f));
-            // Stabil: di dalam tiap kelompok urutan store (kronologis) dipertahankan.
-            eps.sort_by_key(|e| !starts_inside(e));
-            eps.truncate(limit);
+            // Di tiap kelompok yang terbaru yang disimpan: dulu dipotong dari depan, sehingga
+            // "sejak 9 Des" limit 6 memberi episode 9 Des dan membuang 11 Des.
+            let latest = |a: &Episode, b: &Episode| b.time_start.cmp(&a.time_start).then_with(|| b.created_at.cmp(&a.created_at));
+            let (mut inside, mut outside): (Vec<Episode>, Vec<Episode>) = eps.into_iter().partition(|e| starts_inside(e));
+            inside.sort_by(latest);
+            outside.sort_by(latest);
+            inside.extend(outside);
+            inside.truncate(limit);
+            eps = inside;
         }
         let mut items = Vec::new();
         let mut undated = Vec::new();
@@ -945,7 +973,9 @@ impl Retriever {
             let evidence = self.store.episodes_by_ids(&ids).await?.iter().map(EpisodeRef::from).collect();
             out.push(PrincipleView { principle: p, evidence, relevance: r });
         }
-        out.sort_by(|a, b| b.relevance.total_cmp(&a.relevance));
+        // Seri (tanpa situasi semua prinsip vault ber-confidence 1): yang didukung lebih banyak
+        // episode lebih dulu. Dulu seri jatuh ke urutan ID dari store, alias acak.
+        out.sort_by(|a, b| b.relevance.total_cmp(&a.relevance).then_with(|| b.principle.evidence.len().cmp(&a.principle.evidence.len())));
         Ok((out, ranked))
     }
 
@@ -1687,6 +1717,52 @@ mod principle_filter_tests {
         peaked.push(("mimalloc", 0.567, 0));
         let kept = filter_principle_scores(peaked, 0.45);
         assert_eq!(kept.iter().map(|k| k.0).collect::<Vec<_>>(), vec!["mimalloc"]);
+    }
+
+    #[test]
+    fn semantic_standout_without_shared_words_needs_an_absolute_floor() {
+        // Vault nyata 2026-12-11 (bge-m3): "menambah tombol export PDF di aplikasi desktop Tauri"
+        // memunculkan prinsip "mengunci versi dependensi dalam kontainer Docker" pada kosinus
+        // 0,455 (z 3,39 karena median situasi itu hanya 0,33), tanpa satu kata topik bersama.
+        // Kecocokan sejati berada di kosinus ≥ 0,53 (mis. "skema database granular" untuk
+        // query SQL: 0,553, z 3,26).
+        let noise = |base: f32| (0..60).map(move |i| ("derau", base + (i % 9) as f32 * 0.01, 0usize));
+        let mut v: Vec<(&str, f32, usize)> = noise(0.29).collect();
+        v.push(("docker", 0.455, 0));
+        assert!(filter_principle_scores(v, 0.45).is_empty());
+
+        let mut v: Vec<(&str, f32, usize)> = noise(0.34).collect();
+        v.push(("skema", 0.553, 0));
+        assert_eq!(filter_principle_scores(v, 0.45).iter().map(|k| k.0).collect::<Vec<_>>(), vec!["skema"]);
+    }
+
+    #[test]
+    fn dedup_drops_twin_principles_with_identical_evidence() {
+        // Vault nyata: dua redaksi distilasi dari tiga episode yang sama lolos bersama untuk
+        // "mengurutkan hasil timeline dari yang terbaru" (f05d5038 dan 16022dca).
+        let view = |id: &str, statement: &str, rel: f32| PrincipleView {
+            principle: serde_json::from_value(serde_json::json!({
+                "id": id, "subject": "s", "statement": statement, "confidence": 1.0,
+                "evidence": [{"episode_id": "e1", "quote": ""}, {"episode_id": "e2", "quote": ""}, {"episode_id": "e3", "quote": ""}],
+            }))
+            .unwrap(),
+            evidence: vec![],
+            relevance: rel,
+        };
+        let a = view(
+            "f05d",
+            "Dalam pengembangan sistem memori LLM, ia memprioritaskan integritas data dengan menerapkan mekanisme timestamp \
+             (`updated_at`) dan jalur kurasi manual eksplisit untuk mencegah konflik sinkronisasi otomatis yang dapat menimpa hasil kurasi lokal.",
+            0.565,
+        );
+        let b = view(
+            "16022",
+            "Dalam pengembangan sistem memori, ia memprioritaskan integritas data dengan memastikan setiap entitas memiliki metadata \
+             waktu (`updated_at`) dan menyediakan jalur kurasi manual eksplisit untuk mencegah konflik sinkronisasi otomatis menimpa hasil intervensi pengguna.",
+            0.547,
+        );
+        let kept: Vec<String> = dedup_principles([a, b], 10).into_iter().map(|v| v.principle.id).collect();
+        assert_eq!(kept, vec!["f05d"]);
     }
 
     #[test]

@@ -248,6 +248,95 @@ async fn entity_timeline_limit_keeps_episodes_before_fact_events() {
     assert_eq!(rilis, vec!["fact_start"], "{:?}", kinds(&full));
 }
 
+/// Tiga episode LLM-MEMORY bertanggal 1, 5, dan 10 Desember 2026 (judul = tanggalnya).
+async fn dated_project_episodes(r: &Retriever, p: &Pipeline) {
+    for (day, text) in [
+        ("2026-12-10", "Pada project LLM-MEMORY kita memakai SurrealDB untuk indeks vektor terbaru."),
+        ("2026-12-01", "Pada project LLM-MEMORY kita mulai mencoba SurrealDB embedded."),
+        ("2026-12-05", "Pada project LLM-MEMORY kita mengukur latensi SurrealDB."),
+    ] {
+        let out = p
+            .ingest(IngestDoc {
+                subject: "budi".into(),
+                kind: SourceKind::AgentConversation,
+                title: "Diingat agent: claude-code:LLM-MEMORY".into(),
+                text: text.into(),
+                meta: json!({"source": "claude-code:LLM-MEMORY"}),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        p.process_source(&out.source.id, None).await.unwrap();
+        let eps = r
+            .store
+            .list_episodes("budi", &memory_store::EpisodeFilter { source_id: Some(out.source.id.clone()), ..Default::default() })
+            .await
+            .unwrap();
+        for mut e in eps {
+            e.title = day.into();
+            e.time_start = Some(day.into());
+            e.time_end = Some(day.into());
+            e.time_ongoing = false;
+            r.store.put_episode(&e, None).await.unwrap();
+        }
+    }
+}
+
+fn episode_labels(t: &crate::Timeline) -> Vec<String> {
+    t.items.iter().filter(|i| i.kind == "episode").map(|i| i.label.clone()).collect()
+}
+
+#[tokio::test]
+async fn entity_timeline_limit_keeps_the_newest_episodes() {
+    // Vault nyata 2026-12-11: timeline ENGRAM limit 5 mengembalikan rollup terlama
+    // (VOLTUNES, HISTO3D, ...) karena store mengurutkan `time_start ASC` lalu LIMIT.
+    let (r, p, _d) = setup().await;
+    dated_project_episodes(&r, &p).await;
+    let tl = r.timeline("budi", Some("LLM-MEMORY"), None, None, None, 2).await.unwrap();
+    assert_eq!(episode_labels(&tl), vec!["2026-12-05", "2026-12-10"], "{:?}", tl.items);
+}
+
+#[tokio::test]
+async fn windowed_entity_timeline_limit_keeps_the_newest_episodes() {
+    // "Sejak 9 Des" limit 6 dulu memberi episode 9 Des, bukan 11 Des: jendela dipotong dari depan.
+    let (r, p, _d) = setup().await;
+    dated_project_episodes(&r, &p).await;
+    let tl = r.timeline("budi", Some("LLM-MEMORY"), None, Some("2026-11-30"), None, 2).await.unwrap();
+    assert_eq!(episode_labels(&tl), vec!["2026-12-05", "2026-12-10"], "{:?}", tl.items);
+}
+
+#[tokio::test]
+async fn timeline_without_entity_limit_keeps_the_newest_episodes() {
+    let (r, p, _d) = setup().await;
+    dated_project_episodes(&r, &p).await;
+    let tl = r.timeline("budi", None, None, None, None, 2).await.unwrap();
+    assert_eq!(episode_labels(&tl), vec!["2026-12-05", "2026-12-10"], "{:?}", tl.items);
+}
+
+#[tokio::test]
+async fn principles_without_situation_rank_ties_by_evidence() {
+    // Semua prinsip vault ber-confidence 1, sehingga dulu urutannya hanya urutan ID.
+    let (r, _p, _d) = setup().await;
+    for (id, n) in [("a-tipis", 1), ("b-tebal", 5), ("c-sedang", 3)] {
+        let p = memory_core::model::Principle {
+            id: id.into(),
+            subject: "budi".into(),
+            statement: format!("Prinsip {id}"),
+            domain: "engineering".into(),
+            origin: None,
+            confidence: 1.0,
+            evidence: (0..n).map(|i| memory_core::model::Evidence { episode_id: format!("{id}-{i}"), quote: String::new() }).collect(),
+            valid_from: None,
+            valid_to: None,
+            status: Default::default(),
+            derived_at: String::new(),
+        };
+        r.store.put_principle(&p).await.unwrap();
+    }
+    let got: Vec<String> = r.principles("budi", None).await.unwrap().into_iter().map(|p| p.principle.id).collect();
+    assert_eq!(got, vec!["b-tebal", "c-sedang", "a-tipis"]);
+}
+
 #[tokio::test]
 async fn who_is_pakde_and_family_tree() {
     let (r, _p, _d) = setup().await;

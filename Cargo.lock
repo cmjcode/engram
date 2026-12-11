@@ -3953,7 +3953,7 @@ dependencies = [
 
 [[package]]
 name = "memory-cli"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3982,7 +3982,7 @@ dependencies = [
 
 [[package]]
 name = "memory-core"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "chrono",
  "regex",
@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "memory-desktop"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "memory-extract"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "blake3",
  "chrono",
@@ -4040,7 +4040,7 @@ dependencies = [
 
 [[package]]
 name = "memory-hub"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -4062,7 +4062,7 @@ dependencies = [
 
 [[package]]
 name = "memory-import"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "chrono",
  "memory-core",
@@ -4079,7 +4079,7 @@ dependencies = [
 
 [[package]]
 name = "memory-jobs"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "age",
  "async-trait",
@@ -4107,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "memory-llm"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -4124,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "memory-retrieve"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "chrono",
  "memory-core",
@@ -4142,7 +4142,7 @@ dependencies = [
 
 [[package]]
 name = "memory-server"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "axum",
  "chrono",
@@ -4169,7 +4169,7 @@ dependencies = [
 
 [[package]]
 name = "memory-store"
-version = "0.10.0"
+version = "0.10.5"
 dependencies = [
  "async-trait",
  "chrono",

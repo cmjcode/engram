@@ -39,6 +39,9 @@ pub struct EpisodeFilter {
     pub session_id: Option<String>,
     /// Urutkan dari yang terbaru dibuat (bukan kronologi cerita).
     pub newest_first: bool,
+    /// Urutkan dari waktu kejadian terbaru (`time_start` menurun), mis. timeline dengan `limit`
+    /// yang harus menyimpan episode terakhir, bukan yang terlama.
+    pub latest_time_first: bool,
     pub life_phase: Option<String>,
     /// Jendela waktu (ISO date) yang dipotong rentang episode.
     pub from: Option<String>,
@@ -283,7 +286,13 @@ impl Store {
         }
         let limit = if f.limit == 0 { 100 } else { f.limit };
         // `id` = pemutus seri: SurrealDB 4 tidak lagi menjamin urutan kunci untuk nilai ORDER BY yang sama.
-        let order = if f.newest_first { "created_at DESC, id" } else { "time_start ASC, created_at ASC, id" };
+        let order = if f.newest_first {
+            "created_at DESC, id"
+        } else if f.latest_time_first {
+            "time_start DESC, created_at DESC, id"
+        } else {
+            "time_start ASC, created_at ASC, id"
+        };
         self.rows_as(
             &format!("{EP} WHERE {cond} ORDER BY {order} LIMIT {limit} START {};", f.offset),
             b,
@@ -454,6 +463,16 @@ impl Store {
                 "SELECT id, project, title, summary, obs_type, created_at FROM episode WHERE subject = $s AND status = 'active' AND project IN $projs ORDER BY created_at DESC LIMIT {limit};"
             ),
             binds! {"s" => subject, "projs" => projects},
+        )
+        .await
+    }
+
+    /// Seperti [`Self::episodes_mentioning`], tetapi `limit` episode dengan waktu kejadian
+    /// terbaru (urut `time_start` menurun): untuk timeline entitas dengan batas.
+    pub async fn episodes_mentioning_latest(&self, entity_id: &str, limit: usize) -> Result<Vec<Episode>> {
+        self.rows_as(
+            &format!("{EP} WHERE entity_ids CONTAINS $e AND status != 'retelling' ORDER BY time_start DESC, id LIMIT {limit};"),
+            binds! {"e" => entity_id},
         )
         .await
     }
