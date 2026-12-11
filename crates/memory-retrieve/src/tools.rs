@@ -607,7 +607,8 @@ impl Retriever {
                 inferred: e.inferred,
             })
             .collect();
-        let episodes = self.store.episodes_mentioning(&entity.id, 20).await?.iter().map(EpisodeRef::from).collect();
+        // Terbaru dulu: pemanggil (MCP) memotong ke 10 teratas. Dulu yang terambil 20 terlama.
+        let episodes = self.store.episodes_mentioning_latest(&entity.id, 20).await?.iter().map(EpisodeRef::from).collect();
         Ok(WhoIs { entity, relation_to_subject, current_facts: current, history, kin, episodes })
     }
 
@@ -905,9 +906,16 @@ impl Retriever {
     /// tersedia relevansi tidak bisa diukur, jadi hasilnya kosong (lebih baik tidak ada
     /// daripada prinsip tak terkait); pemanggil boleh memakai fallback sendiri.
     pub async fn relevant_principles(&self, subject: &str, situation: &str, max: usize) -> Result<Vec<PrincipleView>> {
+        Ok(self.relevant_principles_measured(subject, situation, max).await?.unwrap_or_default())
+    }
+
+    /// Seperti [`Self::relevant_principles`], tetapi `None` bila relevansi tidak bisa diukur
+    /// (embedding gagal/timeout), agar tool bisa memberi tahu agen bahwa hasil kosong itu
+    /// bukan "tidak ada prinsip relevan". Dulu keduanya sama-sama `[]`.
+    pub async fn relevant_principles_measured(&self, subject: &str, situation: &str, max: usize) -> Result<Option<Vec<PrincipleView>>> {
         let (all, ranked) = self.principles_scored(subject, Some(situation)).await?;
         if !ranked {
-            return Ok(vec![]);
+            return Ok(if all.is_empty() { Some(vec![]) } else { None });
         }
         let texts: Vec<String> = all.iter().map(|p| principle_lexical_text(&p.principle)).collect();
         let common = common_stems(texts.iter().map(String::as_str));
@@ -922,7 +930,7 @@ impl Retriever {
             .collect();
         let kept = filter_principle_scores(scored, self.cfg.retrieval.principle_min_relevance);
         let lexical = dedup_principles(kept.into_iter().map(|(p, _)| p), usize::MAX);
-        self.dedup_principles_semantic(lexical, max).await
+        Ok(Some(self.dedup_principles_semantic(lexical, max).await?))
     }
 
     /// Buang prinsip yang maknanya sama dengan prinsip yang sudah dipilih (cosine inti kalimat

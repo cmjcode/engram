@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use crate::{ChatRequest, LlmProvider, Result};
+use crate::{ChatRequest, Embedder, LlmError, LlmProvider, Result};
 
 type Handler = dyn Fn(&ChatRequest) -> Result<String> + Send + Sync;
 
@@ -24,6 +24,22 @@ impl LlmProvider for ScriptedLlm {
     }
     fn describe(&self) -> String {
         "scripted".into()
+    }
+}
+
+/// Embedder yang selalu gagal (layanan embedding mati atau timeout), untuk menguji jalur
+/// degradasi pemanggil.
+pub struct FailingEmbedder {
+    pub dim: usize,
+}
+
+#[async_trait]
+impl Embedder for FailingEmbedder {
+    async fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Err(LlmError::Other("layanan embedding tidak tersedia".into()))
+    }
+    fn dimension(&self) -> usize {
+        self.dim
     }
 }
 

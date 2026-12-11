@@ -1166,7 +1166,17 @@ async fn call_tool_inner(st: &AppState, name: &str, args: &Value) -> Result<Valu
             // Dengan situasi: hanya yang relevan (tanpa kembar). Tanpa situasi: urutan keyakinan.
             // Dulu seluruh prinsip (ratusan, beserta bukti) masuk `structuredContent` (~1,6 MB).
             let ps = match situation.as_deref() {
-                Some(sit) => r.relevant_principles(&subject, sit, limit).await.map_err(e)?,
+                Some(sit) => match r.relevant_principles_measured(&subject, sit, limit).await.map_err(e)? {
+                    Some(ps) => ps,
+                    // Dulu sama-sama `[]` dengan "tidak ada yang relevan": agen menyimpulkan
+                    // subjek tak punya prinsip untuk situasi itu, padahal embedding sedang gagal.
+                    None => {
+                        let note = "Relevansi prinsip tidak bisa diukur: layanan embedding tidak merespons. Hasil kosong ini \
+                                    BUKAN berarti tidak ada prinsip yang relevan; coba lagi nanti, atau panggil principles \
+                                    tanpa situation untuk daftar menurut keyakinan.";
+                        return Ok(text_result(note.into(), Some(json!({"principles": [], "unavailable": true, "note": note}))));
+                    }
+                },
                 None => memory_retrieve::dedup_principles(r.principles(&subject, None).await.map_err(e)?, limit),
             };
             let out: Vec<PrincipleOut> = ps.iter().map(PrincipleOut::from_view).collect();

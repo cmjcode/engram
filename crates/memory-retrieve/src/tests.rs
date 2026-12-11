@@ -338,6 +338,45 @@ async fn principles_without_situation_rank_ties_by_evidence() {
 }
 
 #[tokio::test]
+async fn who_is_lists_the_newest_episodes_first() {
+    // MCP memotong `episodes` ke 10 dengan asumsi isinya yang terbaru, padahal store
+    // memberi 20 yang TERLAMA (`time_start ASC`): entitas ramai (ENGRAM, FOX) tanpa sesi terkini.
+    let (r, p, _d) = setup().await;
+    dated_project_episodes(&r, &p).await;
+    let w = r.who_is("budi", "LLM-MEMORY").await.unwrap().unwrap();
+    let titles: Vec<&str> = w.episodes.iter().map(|e| e.title.as_str()).collect();
+    assert_eq!(titles, vec!["2026-12-10", "2026-12-05", "2026-12-01"]);
+}
+
+#[tokio::test]
+async fn relevant_principles_tell_when_relevance_cannot_be_measured() {
+    // Vault nyata 2026-12-11: saat build release membebani server bge-m3, principles(situasi)
+    // mengembalikan [] tanpa keterangan, sehingga agen mengira memang tidak ada prinsip relevan.
+    let (r, _p, _d) = setup().await;
+    let p = memory_core::model::Principle {
+        id: "crash".into(),
+        subject: "budi".into(),
+        statement: "Dalam pengembangan backend, ia melarang unwrap agar aplikasi tidak pernah crash karena panic.".into(),
+        domain: "engineering".into(),
+        origin: None,
+        confidence: 1.0,
+        evidence: vec![],
+        valid_from: None,
+        valid_to: None,
+        status: Default::default(),
+        derived_at: String::new(),
+    };
+    r.store.put_principle(&p).await.unwrap();
+    let situation = "menangani panic supaya aplikasi tidak crash";
+    assert!(r.relevant_principles_measured("budi", situation, 5).await.unwrap().is_some());
+
+    let down = Retriever::new(r.store.clone(), Arc::new(memory_llm::mock::FailingEmbedder { dim: DIM }), r.llm.clone(), r.cfg.clone());
+    assert!(down.relevant_principles_measured("budi", situation, 5).await.unwrap().is_none());
+    // API lama tetap aman bagi pemanggil yang memang ingin kosong (project_context, inject).
+    assert!(down.relevant_principles("budi", situation, 5).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn who_is_pakde_and_family_tree() {
     let (r, _p, _d) = setup().await;
     let w = r.who_is("budi", "Karno").await.unwrap().unwrap();
